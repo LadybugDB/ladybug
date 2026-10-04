@@ -3408,7 +3408,8 @@ TEST_F(OptimizerTest, FilterPushDownGroupKeyFunctionCastAndInPredicates) {
         memConn->query("CREATE NODE TABLE Person(id INT64, PRIMARY KEY(id));")->isSuccess());
     ASSERT_TRUE(memConn->query("UNWIND range(1, 500) AS i CREATE (:Person {id: i});")->isSuccess());
 
-    // 1) IN over literals pushes all the way below AGGREGATE into the p1 scan branch.
+    // 1) IN over literals pushes all the way below AGGREGATE into the p1 scan branch, where it
+    // becomes a primary-key lookup.
     {
         const std::string q = "MATCH (p0:Person) WITH p0.id AS entity_id, COUNT(p0.id) AS m0 "
                               "MATCH (p1:Person) WITH entity_id, m0, p1.id AS e1, AVG(p1.id) AS m1 "
@@ -3417,8 +3418,13 @@ TEST_F(OptimizerTest, FilterPushDownGroupKeyFunctionCastAndInPredicates) {
         auto* agg =
             findOperator(plan->getLastOperator().get(), planner::LogicalOperatorType::AGGREGATE);
         ASSERT_NE(agg, nullptr);
-        EXPECT_TRUE(hasOperatorType(agg->getChild(0).get(), planner::LogicalOperatorType::FILTER))
-            << plan->getLastOperator()->toString();
+        std::vector<planner::LogicalOperator*> scans;
+        collectOperators(agg->getChild(0).get(), planner::LogicalOperatorType::SCAN_NODE_TABLE,
+            scans);
+        EXPECT_TRUE(std::any_of(scans.begin(), scans.end(), [](planner::LogicalOperator* op) {
+            return op->constCast<planner::LogicalScanNodeTable>().getScanType() ==
+                   planner::LogicalScanNodeTableType::PRIMARY_KEY_SCAN;
+        })) << plan->getLastOperator()->toString();
         auto res = memConn->query(q);
         ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
         EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 1500);
@@ -3639,6 +3645,85 @@ TEST_F(OptimizerTest, FilterPushDownMarkCountInnerBuildAndPackedExtend) {
         ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
         EXPECT_EQ(res->getNumTuples(), 3u);
     }
+}
+
+TEST_F(OptimizerTest, InListIndexScanTest) {
+    ASSERT_STREQ(getEncodedPlan("MATCH (a:person) WHERE a.ID IN [0, 2] RETURN a.fName;").c_str(),
+        "IndexScan(a)");
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (a:person) WHERE a.ID IN [0, 2] OR a.age = 1 RETURN a.fName;")
+            .c_str(),
+        "Filter()S(a)");
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (a:person) WHERE a.fName IN ['Alice', 'Bob'] RETURN a.ID;").c_str(),
+        "Filter()S(a)");
+    // Not through a secondary ART index, whose lookups see other connections' uncommitted changes
+    // (#1318).
+    ASSERT_TRUE(
+        conn->query("CREATE ART INDEX person_fname FOR (a:person) ON (a.fName);")->isSuccess());
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (a:person) WHERE a.fName IN ['Alice', 'Bob'] RETURN a.ID;").c_str(),
+        "Filter()S(a)");
+
+    auto prepared = conn->prepare("MATCH (a:person) WHERE a.ID IN $ids RETURN count(*);");
+    auto idsParam = [](std::vector<int64_t> ids) {
+        std::vector<std::unique_ptr<common::Value>> children;
+        for (auto id : ids) {
+            children.push_back(std::make_unique<common::Value>(id));
+        }
+        return common::Value(common::LogicalType::LIST(common::LogicalType::INT64()),
+            std::move(children));
+    };
+    auto result = conn->execute(prepared.get(),
+        std::make_pair(std::string("ids"), idsParam({0, 2, 3, 1000})));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 3);
+    result = conn->execute(prepared.get(), std::make_pair(std::string("ids"), idsParam({5})));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 1);
+
+    // DOUBLE keys take the primary-key index as other keys do, hash or ART.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE hash_double(id DOUBLE, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (d:hash_double) WHERE d.id IN [0.0, 2.5] RETURN d.id;").c_str(),
+        "IndexScan(d)");
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE art_double(id DOUBLE, v DOUBLE, PRIMARY KEY(id));")
+                    ->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE ART INDEX art_double_pk FOR (d:art_double) ON (d.id);")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE ART INDEX art_double_v FOR (d:art_double) ON (d.v);")->isSuccess());
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (d:art_double) WHERE d.id IN [0.0, 2.5] RETURN d.v;").c_str(),
+        "IndexScan(d)");
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (d:art_double) WHERE d.v IN [0.0, 2.5] RETURN d.id;").c_str(),
+        "Filter()S(d)");
+}
+
+TEST_F(OptimizerTest, InListIndexScanFollowsDroppedIndexes) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE indexed_in(id INT64, u INT64, PRIMARY KEY(id));")
+                    ->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(1, 10) AS i CREATE (:indexed_in {id: i, u: i});")->isSuccess());
+    const auto byKey = "MATCH (n:indexed_in) WHERE n.id IN [2, 3, 99] RETURN n.u;";
+    auto preparedByKey = conn->prepare(byKey);
+    // Executes the statement and returns the plan it ran with.
+    auto execute = [&](main::PreparedStatement& prepared) {
+        auto result = conn->execute(&prepared);
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(result->getNumTuples(), 2u);
+        auto* cached =
+            conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+                prepared.getName());
+        return planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan);
+    };
+    ASSERT_EQ(execute(*preparedByKey), "IndexScan(n)");
+    // The cached plan names the dropped index; executing it again re-plans as a scan.
+    ASSERT_TRUE(conn->query("DROP INDEX indexed_in._PK;")->isSuccess());
+    ASSERT_EQ(execute(*preparedByKey), "Filter()S(n)");
 }
 
 } // namespace testing

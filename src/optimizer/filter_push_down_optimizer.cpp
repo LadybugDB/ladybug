@@ -821,6 +821,37 @@ popSecondaryARTEqualityComparison(PredicateSet& predicateSet, const Expression& 
     return std::nullopt;
 }
 
+static bool isListContains(const Expression& expression) {
+    if (expression.expressionType != ExpressionType::FUNCTION) {
+        return false;
+    }
+    auto& name = expression.constCast<ScalarFunctionExpression>().getFunction().name;
+    return name == function::ListContainsFunction::name || name == function::ListHasFunction::name;
+}
+
+// Pops `n.property IN <constant list>` for a property accepted by canUseIndex and returns the
+// list. The list must already have the property's type, so its elements are usable as index keys.
+static std::shared_ptr<Expression> popInListComparison(PredicateSet& predicateSet,
+    const Expression& nodeID, const std::function<bool(const PropertyExpression&)>& canUseIndex) {
+    auto& predicates = predicateSet.nonEqualityPredicates;
+    for (auto i = 0u; i < predicates.size(); ++i) {
+        if (!isListContains(*predicates[i])) {
+            continue;
+        }
+        auto list = predicates[i]->getChild(0);
+        auto element = predicates[i]->getChild(1);
+        if (!isNodeProperty(*element, nodeID) || !isConstantExpression(list) ||
+            list->getDataType().getLogicalTypeID() != LogicalTypeID::LIST ||
+            ListType::getChildType(list->getDataType()) != element->getDataType() ||
+            !canUseIndex(element->constCast<PropertyExpression>())) {
+            continue;
+        }
+        predicates.erase(predicates.begin() + i);
+        return list;
+    }
+    return nullptr;
+}
+
 std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableReplace(
     const std::shared_ptr<LogicalOperator>& op) {
     auto& scan = op->cast<LogicalScanNodeTable>();
@@ -867,8 +898,19 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
     } else if (tableIDs.size() == 1) {
         auto* table = getResolvedTable(tableIDs[0]);
         auto* pkIndex = table->tryGetPrimaryKeyIndex();
-        if (pkIndex != nullptr && pkIndex->getIndexInfo().indexType ==
-                                      storage::ArtPrimaryKeyIndex::getIndexType().typeName) {
+        std::shared_ptr<Expression> primaryKeyList = nullptr;
+        if (pkIndex != nullptr && dynamic_cast<storage::ColumnarNodeTableBase*>(table) == nullptr) {
+            primaryKeyList =
+                popInListComparison(predicateSet, *nodeID, [&](const PropertyExpression& property) {
+                    return property.isPrimaryKey(tableIDs[0]);
+                });
+        }
+        if (primaryKeyList != nullptr) {
+            scan.setScanType(LogicalScanNodeTableType::PRIMARY_KEY_SCAN);
+            scan.setExtraInfo(PrimaryKeyScanInfo::createKeyList(std::move(primaryKeyList)));
+            scan.computeFlatSchema();
+        } else if (pkIndex != nullptr && pkIndex->getIndexInfo().indexType ==
+                                             storage::ArtPrimaryKeyIndex::getIndexType().typeName) {
             auto primaryKeyRangeComparison =
                 predicateSet.popNodePKRangeComparison(*nodeID, tableIDs[0]);
             if (primaryKeyRangeComparison.hasBound()) {
