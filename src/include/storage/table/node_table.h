@@ -10,6 +10,7 @@
 #include "storage/predicate/column_predicate.h"
 #include "storage/table/node_group_collection.h"
 #include "storage/table/table.h"
+#include <span>
 
 namespace lbug {
 namespace evaluator {
@@ -176,6 +177,9 @@ public:
         common::idx_t maxResults, std::vector<common::offset_t>& results) const;
     bool lookupIndex(const transaction::Transaction* transaction, const std::string& indexName,
         common::ValueVector* keyVector, uint64_t keyPos,
+        std::vector<common::offset_t>& results) const;
+    bool lookupIndex(const transaction::Transaction* transaction, const std::string& indexName,
+        common::ValueVector* keyVector, std::span<const uint64_t> keyPositions,
         std::vector<common::offset_t>& results) const;
 
     void addIndex(std::unique_ptr<Index> index);

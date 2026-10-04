@@ -174,12 +174,25 @@ uint64_t CardinalityEstimator::estimateScanNode(const LogicalOperator& op) const
     switch (scan.getScanType()) {
     case LogicalScanNodeTableType::PRIMARY_KEY_SCAN: {
         auto& primaryKeyScanInfo = scan.getExtraInfo()->constCast<PrimaryKeyScanInfo>();
-        return primaryKeyScanInfo.isRange ?
-                   atLeastOne(getNodeIDDom(scan.getNodeID()->getUniqueName())) :
-                   1;
+        if (primaryKeyScanInfo.isSingleKey()) {
+            return 1;
+        }
+        auto dom = atLeastOne(getNodeIDDom(scan.getNodeID()->getUniqueName()));
+        auto& keyList = primaryKeyScanInfo.keyList;
+        if (keyList != nullptr && keyList->expressionType == ExpressionType::LITERAL) {
+            auto numKeys = keyList->constCast<LiteralExpression>().getValue().getChildrenSize();
+            return atLeastOne(std::min<uint64_t>(numKeys, dom));
+        }
+        return dom;
     }
-    case LogicalScanNodeTableType::SECONDARY_INDEX_SCAN:
-        return atLeastOne(getNodeIDDom(scan.getNodeID()->getUniqueName()));
+    case LogicalScanNodeTableType::SECONDARY_INDEX_SCAN: {
+        auto dom = atLeastOne(getNodeIDDom(scan.getNodeID()->getUniqueName()));
+        // A key list replaces an IN or OR filter, so it keeps that filter's estimate.
+        if (scan.getExtraInfo()->constCast<SecondaryIndexScanInfo>().isKeyList) {
+            return atLeastOne(dom * PlannerKnobs::NON_EQUALITY_PREDICATE_SELECTIVITY);
+        }
+        return dom;
+    }
     default:
         return atLeastOne(getNodeIDDom(scan.getNodeID()->getUniqueName()));
     }

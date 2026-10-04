@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <set>
 
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
@@ -1230,18 +1231,33 @@ bool NodeTable::lookupRange(const Transaction* transaction, Index& index,
 
 bool NodeTable::lookupIndex(const Transaction* transaction, const std::string& indexName,
     ValueVector* keyVector, uint64_t keyPos, std::vector<offset_t>& results) const {
+    return lookupIndex(transaction, indexName, keyVector, std::span{&keyPos, 1}, results);
+}
+
+bool NodeTable::lookupIndex(const Transaction* transaction, const std::string& indexName,
+    ValueVector* keyVector, std::span<const uint64_t> keyPositions,
+    std::vector<offset_t>& results) const {
     auto index = getIndex(indexName);
     if (!index.has_value()) {
         return false;
     }
-    index.value()->lookupAll(transaction, keyVector, keyPos, results,
-        [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
-    const auto key = ArtKey::encode(keyVector, keyPos);
-    const auto otherZero = ArtKey::encodeOtherZero(keyVector, keyPos);
+    for (const auto keyPos : keyPositions) {
+        index.value()->lookupAll(transaction, keyVector, keyPos, results,
+            [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
+    }
+    std::optional<std::set<std::vector<uint8_t>>> keys;
     lookupUncommittedRows(
         transaction, *index.value(),
-        [&](const ArtKey& rowKey) {
-            return rowKey.getBytes() == key.getBytes() || rowKey.getBytes() == otherZero.getBytes();
+        [&](const ArtKey& key) {
+            if (!keys.has_value()) {
+                keys.emplace();
+                for (const auto keyPos : keyPositions) {
+                    keys->insert(ArtKey::encode(keyVector, keyPos).getBytes());
+                    // An empty key for anything but a FLOAT or DOUBLE zero; no row has one.
+                    keys->insert(ArtKey::encodeOtherZero(keyVector, keyPos).getBytes());
+                }
+            }
+            return keys->contains(key.getBytes());
         },
         results);
     return !results.empty();
