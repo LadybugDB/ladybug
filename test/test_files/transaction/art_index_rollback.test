@@ -1,0 +1,238 @@
+-DATASET CSV empty
+
+--
+
+-CASE RollbackRestoresSecondaryArtIndex
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 20) AS i CREATE (:P {ID: i, name: 'n' + cast(i % 5 AS STRING)});
+---- ok
+-STATEMENT CREATE ART INDEX p_name FOR (p:P) ON (p.name);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:P {ID: 100, name: 'n1'});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 100 SET p.name = 'zz';
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 3 SET p.name = 'zz';
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 3 SET p.name = 'yy';
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 8 DELETE p;
+---- ok
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'yy' RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH (p:P) WHERE p.name = 'n3' RETURN p.ID ORDER BY p.ID;
+---- 4
+3
+8
+13
+18
+-STATEMENT CREATE (:P {ID: 200, name: 'qq'});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'zz' RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH (p:P) WHERE p.name = 'qq' RETURN p.ID;
+---- 1
+200
+
+-CASE RolledBackCopyLeavesSecondaryArtIndexClean
+-STATEMENT CREATE NODE TABLE C (ID INT64, g INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT CREATE ART INDEX c_g FOR (c:C) ON (c.g);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT COPY C FROM (UNWIND range(1, 200000) AS i RETURN i, i % 10);
+---- ok
+-STATEMENT MATCH (c:C) WHERE c.g = 3 RETURN count(*);
+---- 1
+20000
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (c:C) WHERE c.g = 3 RETURN count(*);
+---- 1
+0
+-STATEMENT CREATE (:C {ID: 7, g: 99});
+---- ok
+-STATEMENT MATCH (c:C) WHERE c.g = 3 RETURN c.ID;
+---- 0
+-STATEMENT MATCH (c:C) WHERE c.g = 99 RETURN c.ID;
+---- 1
+7
+
+-CASE ConcurrentWritersRollBackOnlyTheirOwnIndexChanges
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 20) AS i CREATE (:P {ID: i, name: 'n' + cast(i % 5 AS STRING)});
+---- ok
+-STATEMENT CREATE ART INDEX p_name FOR (p:P) ON (p.name);
+---- ok
+-CREATE_CONNECTION conn1
+-CREATE_CONNECTION conn2
+-STATEMENT [conn1] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn1] MATCH (p:P) WHERE p.ID = 1 SET p.name = 'a1';
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] MATCH (p:P) WHERE p.ID = 2 SET p.name = 'b2';
+---- ok
+-STATEMENT [conn1] ROLLBACK;
+---- ok
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'b2' RETURN p.ID;
+---- 1
+2
+-STATEMENT MATCH (p:P) WHERE p.name = 'a1' RETURN p.ID;
+---- 0
+-STATEMENT MATCH (p:P) WHERE p.name = 'n1' RETURN p.ID ORDER BY p.ID;
+---- 4
+1
+6
+11
+16
+
+-CASE RollbackAfterReloadRestoresSecondaryArtIndex
+-SKIP_IN_MEM
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 20) AS i CREATE (:P {ID: i, name: 'n' + cast(i % 5 AS STRING)});
+---- ok
+-STATEMENT CREATE ART INDEX p_name FOR (p:P) ON (p.name);
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-RELOADDB
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 3 SET p.name = 'zz';
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 8 DELETE p;
+---- ok
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'n3' RETURN p.ID ORDER BY p.ID;
+---- 4
+3
+8
+13
+18
+-STATEMENT MATCH (p:P) WHERE p.name = 'zz' RETURN p.ID;
+---- 0
+
+-CASE ConflictingWritersOnOneRowKeepTheIndexInStep
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 20) AS i CREATE (:P {ID: i, name: 'n' + cast(i % 5 AS STRING)});
+---- ok
+-STATEMENT CREATE ART INDEX p_name FOR (p:P) ON (p.name);
+---- ok
+-CREATE_CONNECTION conn1
+-CREATE_CONNECTION conn2
+-STATEMENT [conn1] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn1] MATCH (p:P) WHERE p.ID = 1 SET p.name = 'aa';
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] MATCH (p:P) WHERE p.ID = 1 SET p.name = 'bb';
+---- error(regex)
+.*Write-write conflict.*
+-STATEMENT [conn1] ROLLBACK;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'n1' RETURN p.ID ORDER BY p.ID;
+---- 4
+1
+6
+11
+16
+-STATEMENT MATCH (p:P) WHERE p.name = 'aa' RETURN p.ID;
+---- 0
+-STATEMENT MATCH (p:P) WHERE p.name = 'bb' RETURN p.ID;
+---- 0
+-STATEMENT [conn1] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn1] MATCH (p:P) WHERE p.ID = 2 DELETE p;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] MATCH (p:P) WHERE p.ID = 2 DELETE p;
+---- error(regex)
+.*Write-write conflict.*
+-STATEMENT [conn1] ROLLBACK;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'n2' RETURN p.ID ORDER BY p.ID;
+---- 4
+2
+7
+12
+17
+
+-CASE UniqueConstraintAndSecondaryArtIndexStayInStep
+-STATEMENT CREATE NODE TABLE U (ID INT64, u STRING, g INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 9) AS i CREATE (:U {ID: i, u: 'u' + cast(i AS STRING), g: i % 3});
+---- ok
+-STATEMENT CREATE CONSTRAINT uu FOR (x:U) REQUIRE x.u IS UNIQUE;
+---- ok
+-STATEMENT CREATE ART INDEX u_g FOR (x:U) ON (x.g);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (x:U) WHERE x.ID = 3 DELETE x;
+---- ok
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (x:U) WHERE x.g = 0 RETURN x.ID ORDER BY x.ID;
+---- 3
+3
+6
+9
+-STATEMENT CREATE (:U {ID: 50, u: 'u3', g: 0});
+---- error(regex)
+.*Unique constraint uu violated.*
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:U {ID: 100, u: 'new', g: 0});
+---- ok
+-STATEMENT MATCH (x:U) WHERE x.ID = 100 DELETE x;
+---- ok
+-STATEMENT CREATE (:U {ID: 101, u: 'new', g: 0});
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (x:U) WHERE x.g = 0 RETURN x.ID ORDER BY x.ID;
+---- 4
+3
+6
+9
+101
+-CREATE_CONNECTION conn1
+-CREATE_CONNECTION conn2
+-STATEMENT [conn1] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn1] MATCH (x:U) WHERE x.ID = 6 DELETE x;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] MATCH (x:U) WHERE x.ID = 6 DELETE x;
+---- error(regex)
+.*Write-write conflict.*
+-STATEMENT [conn1] ROLLBACK;
+---- ok
+-STATEMENT MATCH (x:U) WHERE x.g = 0 RETURN x.ID ORDER BY x.ID;
+---- 4
+3
+6
+9
+101
+-STATEMENT CREATE (:U {ID: 51, u: 'u6', g: 0});
+---- error(regex)
+.*Unique constraint uu violated.*
