@@ -33,19 +33,21 @@ using namespace lbug::evaluator;
 namespace lbug {
 namespace storage {
 namespace {
+bool isSecondaryArtIndex(const Index& index) {
+    return index.getIndexInfo().indexType == ArtPrimaryKeyIndex::getIndexType().typeName &&
+           !index.getIndexInfo().isPrimary;
+}
+
 // Whether index maintenance for an update must run AFTER the new value has been written to
 // the node table. The HNSW index re-scans the updated node's embedding from the node table
 // during re-insertion (see OnDiskHNSWIndex), so it must observe the NEW value. All other
 // index kinds (e.g. FTS, which re-tokenizes the OLD document from the node table while
 // deleting its entries) must run before the write. We key on the serialized index type
 // name to avoid extending the extension-facing Index API.
+// A secondary ART index also changes after the write, once it has passed the write-write
+// conflict check, because a rollback restores it from its undo log.
 bool updatesAfterTableWrite(const Index& index) {
-    return index.getIndexInfo().indexType == "HNSW";
-}
-
-bool isSecondaryArtIndex(const Index& index) {
-    return index.getIndexInfo().indexType == ArtPrimaryKeyIndex::getIndexType().typeName &&
-           !index.getIndexInfo().isPrimary;
+    return index.getIndexInfo().indexType == "HNSW" || isSecondaryArtIndex(index);
 }
 } // namespace
 
@@ -602,8 +604,7 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
             continue;
         }
         auto index = indexes[i].getIndex();
-        if (!nodeUpdateState.needToUpdateIndex(i) || updatesAfterTableWrite(*index) ||
-            (skipArt && isSecondaryArtIndex(*index))) {
+        if (!nodeUpdateState.needToUpdateIndex(i) || updatesAfterTableWrite(*index)) {
             continue;
         }
         index->update(transaction, nodeUpdateState.nodeIDVector, nodeUpdateState.propertyVector,
@@ -629,7 +630,8 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
             continue;
         }
         auto index = indexes[i].getIndex();
-        if (!nodeUpdateState.needToUpdateIndex(i) || !updatesAfterTableWrite(*index)) {
+        if (!nodeUpdateState.needToUpdateIndex(i) || !updatesAfterTableWrite(*index) ||
+            (skipArt && isSecondaryArtIndex(*index))) {
             continue;
         }
         index->update(transaction, nodeUpdateState.nodeIDVector, nodeUpdateState.propertyVector,
@@ -662,16 +664,20 @@ bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState)
             transaction->getClientContext(), this, nodeOffset, nodeDeleteState.constraintHelper);
     }
     const auto skipArt = transaction->isUnCommitted(*this, nodeOffset);
-    for (auto& index : indexes) {
-        // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
-        // and delete_() would segfault. See insert().
-        if (!index.isLoaded() || (skipArt && isSecondaryArtIndex(*index.getIndex()))) {
-            continue;
+    // Secondary ART indexes change after the table write, as in update().
+    auto deleteFromIndexes = [&](bool secondaryArt) {
+        for (auto& index : indexes) {
+            // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
+            // and delete_() would segfault. See insert().
+            if (!index.isLoaded() || isSecondaryArtIndex(*index.getIndex()) != secondaryArt) {
+                continue;
+            }
+            auto indexDeleteState = index.getIndex()->initDeleteState(transaction, memoryManager,
+                getVisibleFunc(transaction));
+            index.getIndex()->delete_(transaction, nodeDeleteState.nodeIDVector, *indexDeleteState);
         }
-        auto indexDeleteState = index.getIndex()->initDeleteState(transaction, memoryManager,
-            getVisibleFunc(transaction));
-        index.getIndex()->delete_(transaction, nodeDeleteState.nodeIDVector, *indexDeleteState);
-    }
+    };
+    deleteFromIndexes(false);
 
     if (transaction->isUnCommitted(*this, nodeOffset)) {
         const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
@@ -684,6 +690,9 @@ bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState)
         if (transaction->shouldAppendToUndoBuffer()) {
             transaction->pushDeleteInfo(nodeGroupIdx, rowIdxInGroup, 1, &versionRecordHandler);
         }
+    }
+    if (isDeleted && !skipArt) {
+        deleteFromIndexes(true);
     }
     if (isDeleted) {
         UniqueConstraintChecker::commitPreparedDelete(transaction->getClientContext(),
