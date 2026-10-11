@@ -554,9 +554,7 @@ std::optional<std::vector<uint8_t>> ArtKey::encodeCompositeSelected(
     return out;
 }
 
-// For a FLOAT or DOUBLE zero at vectorPos, the other zero's key (see setOtherZeroKey); other values
-// have no second key.
-static ArtKey getOtherZeroKey(ValueVector* vector, uint64_t vectorPos) {
+ArtKey ArtKey::encodeOtherZero(ValueVector* vector, uint64_t vectorPos) {
     ArtKey otherZero;
     if (!vector->isNull(vectorPos)) {
         TypeUtils::visit(vector->dataType.getPhysicalType(), [&]<typename T>(T) {
@@ -568,8 +566,7 @@ static ArtKey getOtherZeroKey(ValueVector* vector, uint64_t vectorPos) {
     return otherZero;
 }
 
-// The key of a range bound, moved to the right side of the two zeros (see setZeroBoundKey).
-static ArtKey getBoundKey(ValueVector* vector, uint64_t vectorPos, bool inclusive,
+ArtKey ArtKey::encodeBound(ValueVector* vector, uint64_t vectorPos, bool inclusive,
     bool isLowerBound) {
     auto bound = ArtKey::encode(vector, vectorPos);
     if (!vector->isNull(vectorPos)) {
@@ -972,7 +969,7 @@ bool ArtPrimaryKeyIndex::lookupPrimaryKey(const transaction::Transaction* transa
     // WAL replay re-applies inserts that were accepted when committed; a WAL written before zeros
     // were checked against each other may hold both.
     const auto isReplay = transaction != nullptr && transaction->isRecovery();
-    const auto otherKey = isReplay ? ArtKey{} : getOtherZeroKey(keyVector, vectorPos);
+    const auto otherKey = isReplay ? ArtKey{} : ArtKey::encodeOtherZero(keyVector, vectorPos);
     auto lookupKey = [&](const ArtKey& key) {
         if (!diskBacked) {
             return lookup(key, result, isVisible);
@@ -1345,7 +1342,7 @@ void ArtPrimaryKeyIndex::commitInsert(transaction::Transaction* transaction,
         }
         // A FLOAT or DOUBLE zero also clashes with the other zero (see setOtherZeroKey), except in
         // WAL replay (see lookupPrimaryKey).
-        const auto otherKey = isReplay ? ArtKey{} : getOtherZeroKey(&keyVector, keyPos);
+        const auto otherKey = isReplay ? ArtKey{} : ArtKey::encodeOtherZero(&keyVector, keyPos);
         offset_t existingOffset = INVALID_OFFSET;
         if ((!otherKey.empty() && lookup(otherKey, existingOffset, artInsertState.isVisible)) ||
             !insertInternal(key, offset, artInsertState.isVisible)) {
@@ -1397,7 +1394,7 @@ void ArtPrimaryKeyIndex::delete_(transaction::Transaction*, const ValueVector& n
 bool ArtPrimaryKeyIndex::lookupAll(const transaction::Transaction*, ValueVector* keyVector,
     uint64_t vectorPos, std::vector<offset_t>& results, visible_func isVisible) {
     std::lock_guard lck{mutex};
-    const auto otherKey = getOtherZeroKey(keyVector, vectorPos);
+    const auto otherKey = ArtKey::encodeOtherZero(keyVector, vectorPos);
     auto appendKeyOffsets = [&](const ArtKey& key) {
         if (key.empty()) {
             return;
@@ -1607,12 +1604,14 @@ bool ArtPrimaryKeyIndex::scanPrimaryKeyRange(ValueVector* lowerBoundVector, uint
     bool lowerInclusive, ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive,
     idx_t maxResults, std::vector<offset_t>& results, visible_func isVisible) {
     std::lock_guard lck{mutex};
-    auto lowerBound = lowerBoundVector == nullptr ? ArtKey{} :
-                                                    getBoundKey(lowerBoundVector, lowerBoundPos,
-                                                        lowerInclusive, true /* isLowerBound */);
-    auto upperBound = upperBoundVector == nullptr ? ArtKey{} :
-                                                    getBoundKey(upperBoundVector, upperBoundPos,
-                                                        upperInclusive, false /* isLowerBound */);
+    auto lowerBound = lowerBoundVector == nullptr ?
+                          ArtKey{} :
+                          ArtKey::encodeBound(lowerBoundVector, lowerBoundPos, lowerInclusive,
+                              true /* isLowerBound */);
+    auto upperBound = upperBoundVector == nullptr ?
+                          ArtKey{} :
+                          ArtKey::encodeBound(upperBoundVector, upperBoundPos, upperInclusive,
+                              false /* isLowerBound */);
     const auto* lowerBoundPtr = lowerBoundVector == nullptr ? nullptr : &lowerBound;
     const auto* upperBoundPtr = upperBoundVector == nullptr ? nullptr : &upperBound;
     if ((lowerBoundVector != nullptr && lowerBound.empty()) ||
