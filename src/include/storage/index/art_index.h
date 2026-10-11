@@ -32,6 +32,13 @@ public:
     const std::vector<uint8_t>& getBytes() const { return bytes; }
 
     static ArtKey encode(common::ValueVector* vector, uint64_t vectorPos);
+    // For a FLOAT or DOUBLE zero, the other zero's key (see setOtherZeroKey); empty for other
+    // values.
+    static ArtKey encodeOtherZero(common::ValueVector* vector, uint64_t vectorPos);
+    // The key of a range bound, moved to the side of the two zeros its comparison includes (see
+    // setZeroBoundKey).
+    static ArtKey encodeBound(common::ValueVector* vector, uint64_t vectorPos, bool inclusive,
+        bool isLowerBound);
 
     // Exact, prefix-free, order-preserving (for scalar/string/id/interval types) key part
     // encoding used by composite UNIQUE constraint ART indexes. Normalizes -0.0 to +0.0 and

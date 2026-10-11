@@ -26,6 +26,8 @@ class Transaction;
 
 namespace storage {
 
+class ArtKey;
+
 struct LBUG_API NodeTableScanState : TableScanState {
     NodeTableScanState(common::ValueVector* nodeIDVector,
         std::vector<common::ValueVector*> outputVectors,
@@ -162,6 +164,8 @@ public:
 
     virtual bool lookupPK(const transaction::Transaction* transaction,
         common::ValueVector* keyVector, uint64_t vectorPos, common::offset_t& result) const;
+    // The range and index lookups append the visible matching offsets to results, including the
+    // transaction's uncommitted rows for an ART index, and return whether results is non-empty.
     bool lookupPKRange(const transaction::Transaction* transaction,
         common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos, bool lowerInclusive,
         common::ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive,
@@ -282,6 +286,15 @@ private:
         const std::vector<common::column_id_t>& columnIDs) const;
     bool scanPKColumn(const transaction::Transaction* transaction, const common::Value& keyToLookup,
         std::vector<ColumnPredicateSet> columnPredicateSets, common::offset_t& result) const;
+    bool lookupRange(const transaction::Transaction* transaction, Index& index,
+        common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos, bool lowerInclusive,
+        common::ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive,
+        common::idx_t maxResults, std::vector<common::offset_t>& results) const;
+    // For an ART index, appends the transaction's local rows whose ART-encoded key satisfies
+    // matches(const ArtKey&).
+    template<typename MATCHES>
+    void lookupUncommittedRows(const transaction::Transaction* transaction, const Index& index,
+        MATCHES&& matches, std::vector<common::offset_t>& results) const;
     void scanIndexColumns(main::ClientContext* context, IndexScanHelper& scanHelper,
         const NodeGroupCollection& nodeGroups_,
         std::optional<uint64_t> queryID = std::nullopt) const;
