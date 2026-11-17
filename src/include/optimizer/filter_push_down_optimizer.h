@@ -13,6 +13,9 @@ namespace planner {
 class CardinalityEstimator;
 class LogicalScanNodeTable;
 } // namespace planner
+namespace storage {
+class Index;
+} // namespace storage
 namespace optimizer {
 
 struct PrimaryKeyRangePredicate {
@@ -129,8 +132,13 @@ private:
     bool isSecondaryARTLookupCheaper(common::table_id_t tableID, const std::string& dbName,
         const binder::PropertyExpression& property, const std::string& indexName,
         const binder::Expression& key) const;
+    // Counts the range's entries in the ART primary-key index, up to the number at which the scan
+    // becomes cheaper.
+    bool isPrimaryKeyRangeLookupCheaper(common::table_id_t tableID, storage::Index& index,
+        const PrimaryKeyRangePredicate& range) const;
     // A scan that filters each row at rowCost.
     double estimateScanCost(double numRows, double rowCost) const;
+    double getNumUncommittedRows(common::table_id_t tableID) const;
 
 private:
     PredicateSet predicateSet;

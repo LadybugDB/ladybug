@@ -1798,7 +1798,9 @@ bool ArtPrimaryKeyIndex::scanPrimaryKeyRange(ValueVector* lowerBoundVector, uint
     }
     std::vector<uint8_t> key;
     if (diskBacked) {
-        DASSERT(diskFileHandle != nullptr);
+        if (diskFileHandle == nullptr || diskTreeSize == 0) {
+            return true;
+        }
         ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
         collectDiskRange(reader, key, lowerBoundPtr, lowerInclusive, upperBoundPtr, upperInclusive,
             maxResults, results, std::move(isVisible));

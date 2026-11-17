@@ -5,6 +5,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -732,6 +733,104 @@ TEST_F(OptimizerTest, IndexScanCostGuardCountsUncommittedRows) {
     ASSERT_STREQ(getEncodedPlan(equality).c_str(), "Filter()S(p)");
     ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
     ASSERT_STREQ(getEncodedPlan(equality).c_str(), "IndexScan(p)");
+}
+
+TEST_F(OptimizerTest, IndexScanCostGuardPrimaryKeyRange) {
+    // The scan estimate divides by the thread count, which the test environment sets.
+    ASSERT_TRUE(conn->query("CALL threads=4;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE ranged(id INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX ranged_pk FOR (r:ranged) ON (r.id);")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("COPY ranged FROM (UNWIND range(0, 99999) AS i RETURN i);")->isSuccess());
+    auto plan = [&](const std::string& predicate) {
+        return getEncodedPlan("MATCH (r:ranged) WHERE " + predicate + " RETURN r.id;");
+    };
+    ASSERT_STREQ(plan("r.id < 100").c_str(), "IndexScan(r)");
+    ASSERT_STREQ(plan("r.id >= 99900").c_str(), "IndexScan(r)");
+    ASSERT_STREQ(plan("r.id >= 5000 AND r.id < 5100").c_str(), "IndexScan(r)");
+    // A range filter costs the scan more per row than an equality, so the index wins wider ranges.
+    ASSERT_STREQ(plan("r.id < 500").c_str(), "IndexScan(r)");
+    // Half the table matches: scanning is cheaper.
+    ASSERT_STREQ(plan("r.id >= 50000").c_str(), "Filter()S(r)");
+    ASSERT_STREQ(plan("r.id > 0 AND r.id <= 50000").c_str(), "Filter()Filter()S(r)");
+    // A parameter bound that scans is planned again for each execution, counting the range's
+    // entries each time; the estimate counts both, so a parameter keeps the index for a wider range
+    // than a literal.
+    ASSERT_STREQ(plan("r.id < 2500").c_str(), "Filter()S(r)");
+    ASSERT_EQ(executedPlan("MATCH (r:ranged) WHERE r.id < $k RETURN r.id;", int64_t{2500}),
+        "IndexScan(r)");
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(100000, 199999) AS i CREATE (:ranged {id: i});")->isSuccess());
+    // The range lookup would also check all 100000 uncommitted rows.
+    ASSERT_STREQ(plan("r.id < 100").c_str(), "Filter()S(r)");
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+    ASSERT_STREQ(plan("r.id < 100").c_str(), "IndexScan(r)");
+}
+
+TEST_F(OptimizerTest, IndexScanCostGuardPrimaryKeyRangeResults) {
+    // The scan estimate divides by the thread count, which the test environment sets.
+    ASSERT_TRUE(conn->query("CALL threads=4;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE rr(id INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX rr_pk FOR (r:rr) ON (r.id);")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY rr FROM (UNWIND range(0, 99999) AS i RETURN i);")->isSuccess());
+    auto count = [&](const std::string& predicate) {
+        auto result = conn->query("MATCH (r:rr) WHERE " + predicate + " RETURN count(*);");
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return result->getNext()->getValue(0)->getValue<int64_t>();
+    };
+    auto plan = [&](const std::string& predicate) {
+        return getEncodedPlan("MATCH (r:rr) WHERE " + predicate + " RETURN r.id;");
+    };
+    ASSERT_STREQ(plan("r.id >= 50000").c_str(), "Filter()S(r)");
+    ASSERT_EQ(count("r.id >= 50000"), 50000);
+    ASSERT_TRUE(conn->query("MATCH (r:rr) WHERE r.id < 100 DELETE r;")->isSuccess());
+    // A parameter bound is baked into the plan only when the scan wins: a plan that keeps the index
+    // serves every later value, as it always has.
+    auto prepared = conn->prepare("MATCH (r:rr) WHERE r.id >= $x RETURN count(*);");
+    auto explained = conn->prepare("EXPLAIN MATCH (r:rr) WHERE r.id >= $x RETURN count(*);");
+    for (const auto& [x, expected, usesIndex] : std::vector<std::tuple<int64_t, int64_t, bool>>{
+             {0, 99900, false}, {99900, 100, true}, {0, 99900, true}}) {
+        auto result = conn->execute(prepared.get(), std::make_pair(std::string("x"), x));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), expected);
+        auto plan = conn->execute(explained.get(), std::make_pair(std::string("x"), x));
+        ASSERT_TRUE(plan->isSuccess()) << plan->getErrorMessage();
+        ASSERT_EQ(plan->toString().find("PRIMARY_KEY_SCAN") != std::string::npos, usesIndex);
+    }
+    // A bound on a SERIAL key is a cast of the literal, evaluated for the estimate.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE rs(id SERIAL, v INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX rs_pk FOR (r:rs) ON (r.id);")->isSuccess());
+    ASSERT_TRUE(conn->query("UNWIND range(0, 99999) AS i CREATE (:rs {v: i});")->isSuccess());
+    auto serialPlan = [&](const std::string& predicate) {
+        return getEncodedPlan("MATCH (r:rs) WHERE " + predicate + " RETURN r.v;");
+    };
+    ASSERT_STREQ(serialPlan("r.id < 100").c_str(), "IndexScan(r)");
+    ASSERT_STREQ(serialPlan("r.id >= 50000").c_str(), "Filter()S(r)");
+    // A DOUBLE key keeps the index for a range of any width, as on main (see hasFloatingPointKey).
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE rd(id DOUBLE, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX rd_pk FOR (r:rd) ON (r.id);")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY rd FROM (UNWIND range(1, 100000) AS i RETURN cast(i AS DOUBLE));")
+                    ->isSuccess());
+    ASSERT_STREQ(getEncodedPlan("MATCH (r:rd) WHERE r.id >= 0.0 RETURN r.id;").c_str(),
+        "IndexScan(r)");
+    // A range kept as a filter leaves a DOUBLE equality as a filter too, as it was when the range
+    // took the index.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE rf(id INT64, d DOUBLE, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX rf_pk FOR (r:rf) ON (r.id);")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY rf FROM (UNWIND range(0, 99999) AS i RETURN i, CASE WHEN i < 2 "
+                            "THEN cast('nan' AS DOUBLE) ELSE i * 1.0 END);")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX rf_d FOR (r:rf) ON (r.d);")->isSuccess());
+    const std::string nanQuery = "MATCH (r:rf) WHERE r.id >= 1 AND r.d = cast('nan' AS DOUBLE) ";
+    ASSERT_STREQ(getEncodedPlan(nanQuery + "RETURN r.id;").c_str(), "Filter()Filter()S(r)");
+    auto result = conn->query(nanQuery + "RETURN count(*);");
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 0);
 }
 
 TEST_F(OptimizerTest, IndexScanCostGuardArtPrimaryKeyList) {
