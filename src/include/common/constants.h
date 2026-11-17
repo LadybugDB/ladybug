@@ -197,8 +197,14 @@ struct PlannerKnobs {
     // Per level of an ART lookup, counted as log2 of the table's rows.
     static constexpr double ART_INDEX_LEVEL_COST = 175;
     static constexpr double INDEX_ROW_FETCH_COST = 150;
-    // A secondary ART lookup also checks every uncommitted row of the transaction.
+    // A secondary ART lookup or an ART range lookup also checks every uncommitted row of the
+    // transaction.
     static constexpr double UNCOMMITTED_ROW_MATCH_COST = 63;
+    // Entries counted when costing an ART primary-key range; a range with more entries is scanned.
+    static constexpr uint64_t MAX_PROBED_RANGE_ENTRIES = 100000;
+    // Counting one entry of an ART primary-key range while planning, measured as planning time per
+    // counted entry on a 10M-row table; less than fetching its row.
+    static constexpr double RANGE_ENTRY_COUNT_COST = 90;
     // Planning a statement again for each execution, as one whose plan holds only for its
     // parameter values is.
     static constexpr double REPLAN_COST = 120000;
@@ -208,9 +214,10 @@ struct PlannerKnobs {
     static constexpr double MAX_REPLAN_SHARE_OF_SCAN = 0.1;
     // What a scan costs on top of a lookup's fixed cost.
     static constexpr double SCAN_STARTUP_COST = 28000;
-    // Per row and thread, for a scan filtering on an equality or on an IN list; the IN list also
-    // pays per row and thread for each halving of its binary search.
+    // Per row and thread, for a scan filtering on an equality, a range or an IN list; the IN list
+    // also pays per row and thread for each halving of its binary search.
     static constexpr double SCAN_ROW_COST = 1.4;
+    static constexpr double RANGE_SCAN_ROW_COST = 3.2;
     static constexpr double IN_LIST_SCAN_ROW_COST = 4.4;
     static constexpr double IN_LIST_SCAN_PROBE_COST = 0.5;
     // Per list element, for sorting the IN list.
