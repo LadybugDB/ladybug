@@ -20,6 +20,7 @@
 #include "common/data_chunk/data_chunk_state.h"
 #include "common/string_utils.h"
 #include "common/vector/value_vector.h"
+#include "expression_evaluator/expression_evaluator_utils.h"
 #include "function/arithmetic/vector_arithmetic_functions.h"
 #include "function/list/vector_list_functions.h"
 #include "function/sequence/sequence_functions.h"
@@ -933,18 +934,96 @@ bool FilterPushDownOptimizer::isSecondaryARTLookupCheaper(table_id_t tableID,
         numMatchedRows = std::max(1.0, numRows / static_cast<double>(numDistinct));
     }
     numMatchedRows = std::min(numRows, numMatchedRows);
-    // The ART index lacks this transaction's inserts, so each lookup also checks all of the
-    // transaction's uncommitted rows.
-    double numUncommittedRows = 0;
-    if (auto* localStorage = transaction::Transaction::Get(*context)->getLocalStorage()) {
-        if (auto* localTable = localStorage->getLocalTable(*table)) {
-            numUncommittedRows = static_cast<double>(localTable->getNumTotalRows());
-        }
-    }
     const auto indexCost = getARTLookupCost(numRows) +
                            numMatchedRows * PlannerKnobs::INDEX_ROW_FETCH_COST +
-                           numUncommittedRows * PlannerKnobs::UNCOMMITTED_ROW_MATCH_COST;
+                           getNumUncommittedRows(*table) * PlannerKnobs::UNCOMMITTED_ROW_MATCH_COST;
     return indexCost < estimateScanCost(numRows, PlannerKnobs::SCAN_ROW_COST);
+}
+
+// The ART index lacks this transaction's inserts, so each lookup also checks all of the
+// transaction's uncommitted rows.
+double FilterPushDownOptimizer::getNumUncommittedRows(const Table& table) const {
+    auto* localStorage = transaction::Transaction::Get(*context)->getLocalStorage();
+    if (localStorage == nullptr) {
+        return 0;
+    }
+    auto* localTable = localStorage->getLocalTable(table);
+    return localTable == nullptr ? 0 : static_cast<double>(localTable->getNumTotalRows());
+}
+
+// A constant range bound (a literal, a parameter, or a cast of a literal, as the binder writes a
+// bound on a SERIAL key) as a single-value vector, or nullptr if its value isn't known while
+// planning or is NULL (a NULL bound matches no rows, and the index returns none at once).
+static std::unique_ptr<ValueVector> evaluateRangeBound(const std::shared_ptr<Expression>& bound,
+    main::ClientContext* context, MemoryManager* memoryManager) {
+    std::optional<Value> value;
+    if (bound->expressionType == ExpressionType::PARAMETER) {
+        value = bound->constCast<ParameterExpression>().getValue();
+    } else {
+        // The constant evaluator has no parameter values, so a cast of a parameter stays unknown.
+        try {
+            value = evaluator::ExpressionEvaluatorUtils::evaluateConstantExpression(bound, context);
+        } catch (const Exception&) {
+            return nullptr;
+        }
+    }
+    if (value->isNull() || value->getDataType() != bound->getDataType()) {
+        return nullptr;
+    }
+    auto vector = std::make_unique<ValueVector>(bound->getDataType().copy(), memoryManager);
+    vector->state = DataChunkState::getSingleValueDataChunkState();
+    vector->copyFromValue(0, *value);
+    return vector;
+}
+
+bool FilterPushDownOptimizer::isPrimaryKeyRangeLookupCheaper(const NodeTable& table, Index& index,
+    const PrimaryKeyRangePredicate& range) const {
+    auto* stats = getStorageStats(cardinalityEstimator, table.getTableID());
+    if (stats == nullptr) {
+        return true;
+    }
+    auto* memoryManager = MemoryManager::Get(*context);
+    std::unique_ptr<ValueVector> lowerBound, upperBound;
+    if (range.lowerBound != nullptr) {
+        lowerBound = evaluateRangeBound(range.lowerBound, context, memoryManager);
+        if (lowerBound == nullptr) {
+            return true;
+        }
+    }
+    if (range.upperBound != nullptr) {
+        upperBound = evaluateRangeBound(range.upperBound, context, memoryManager);
+        if (upperBound == nullptr) {
+            return true;
+        }
+    }
+    const auto numRows = static_cast<double>(stats->getTableCard());
+    // The index costs fixedCost plus a fetch per entry, so it wins up to maxRows entries.
+    auto maxIndexCost = estimateScanCost(numRows, PlannerKnobs::RANGE_SCAN_ROW_COST);
+    auto entryCost = PlannerKnobs::INDEX_ROW_FETCH_COST;
+    // A range that scans is baked into the plan when a bound is a parameter, so every execution
+    // plans it again and counts maxRows entries, which moves the break-even out.
+    static_assert(PlannerKnobs::INDEX_ROW_FETCH_COST > PlannerKnobs::RANGE_ENTRY_COUNT_COST,
+        "a counted entry must cost less than a fetched row");
+    for (const auto& bound : {range.lowerBound, range.upperBound}) {
+        if (bound != nullptr && isParameter(*bound)) {
+            maxIndexCost += PlannerKnobs::REPLAN_COST;
+            entryCost -= PlannerKnobs::RANGE_ENTRY_COUNT_COST;
+            break;
+        }
+    }
+    const auto fixedCost = getARTLookupCost(numRows) +
+                           getNumUncommittedRows(table) * PlannerKnobs::UNCOMMITTED_ROW_MATCH_COST;
+    if (fixedCost >= maxIndexCost) {
+        return false;
+    }
+    const auto maxRows = static_cast<uint64_t>((maxIndexCost - fixedCost) / entryCost);
+    // Counting stops at MAX_PROBED_RANGE_ENTRIES and a longer range is scanned, which caps the
+    // planning cost.
+    const auto probeLimit = std::min<uint64_t>(maxRows, PlannerKnobs::MAX_PROBED_RANGE_ENTRIES);
+    std::vector<offset_t> entries;
+    index.scanPrimaryKeyRange(lowerBound.get(), 0, range.lowerInclusive, upperBound.get(), 0,
+        range.upperInclusive, probeLimit + 1, entries, [](offset_t) { return true; });
+    return entries.size() <= probeLimit;
 }
 
 static std::optional<std::pair<std::shared_ptr<Expression>, std::string>>
@@ -1081,15 +1160,27 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
             scan.computeFlatSchema();
         } else if (pkIndex != nullptr && pkIndex->getIndexInfo().indexType ==
                                              storage::ArtPrimaryKeyIndex::getIndexType().typeName) {
+            auto remainingPredicates = predicateSet.copy();
             auto primaryKeyRangeComparison =
-                predicateSet.popNodePKRangeComparison(*nodeID, tableIDs[0]);
-            if (primaryKeyRangeComparison.hasBound()) {
+                remainingPredicates.popNodePKRangeComparison(*nodeID, tableIDs[0]);
+            if (primaryKeyRangeComparison.hasBound() &&
+                isPrimaryKeyRangeLookupCheaper(*table, *pkIndex, primaryKeyRangeComparison)) {
+                predicateSet = std::move(remainingPredicates);
                 auto extraInfo = std::make_unique<PrimaryKeyScanInfo>(
                     primaryKeyRangeComparison.lowerBound, primaryKeyRangeComparison.lowerInclusive,
                     primaryKeyRangeComparison.upperBound, primaryKeyRangeComparison.upperInclusive);
                 scan.setScanType(LogicalScanNodeTableType::PRIMARY_KEY_SCAN);
                 scan.setExtraInfo(std::move(extraInfo));
                 scan.computeFlatSchema();
+            } else if (primaryKeyRangeComparison.hasBound()) {
+                // A plan that keeps the index serves every parameter value; one that scans holds
+                // only for the values it was planned with.
+                for (const auto& bound :
+                    {primaryKeyRangeComparison.lowerBound, primaryKeyRangeComparison.upperBound}) {
+                    if (bound != nullptr) {
+                        markParameterBakedIntoPlan(*bound);
+                    }
+                }
             }
         }
     }
