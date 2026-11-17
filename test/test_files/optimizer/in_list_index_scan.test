@@ -139,3 +139,17 @@
 -STATEMENT MATCH (h:H) WHERE h.ID IN [cast('nan' AS DOUBLE), 2.5] RETURN h.ID;
 ---- 1
 2.500000
+
+-CASE FloatingPointEqualityAfterARejectedLookup
+-STATEMENT CREATE NODE TABLE G (ID INT64, flag INT64, d DOUBLE, PRIMARY KEY(ID));
+---- ok
+-STATEMENT COPY G FROM (UNWIND range(1, 100000) AS i RETURN i, i % 2, CASE WHEN i <= 2 THEN cast('nan' AS DOUBLE) ELSE i * 1.0 END);
+---- ok
+-STATEMENT CREATE ART INDEX g_flag FOR (g:G) ON (g.flag);
+---- ok
+-STATEMENT CREATE ART INDEX g_d FOR (g:G) ON (g.d);
+---- ok
+-LOG EitherOrderMatchesItsPlanWithoutTheGuard
+-STATEMENT MATCH (g:G) WHERE g.flag = 1 AND g.d = cast('nan' AS DOUBLE) RETURN g.ID UNION ALL MATCH (g:G) WHERE g.d = cast('nan' AS DOUBLE) AND g.flag = 1 RETURN g.ID;
+---- 1
+1
