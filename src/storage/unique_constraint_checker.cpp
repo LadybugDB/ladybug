@@ -44,6 +44,9 @@ namespace {
         std::format("Unique constraint {} violated: duplicate key.", constraintName));
 }
 
+// UNIQUE keys share ArtKey::appendExactKeyPart with the ART index, so float keys get the
+// same treatment there: -0.0 encodes as +0.0 and every NaN encodes as the quiet NaN
+// (see appendFloat in art_index.cpp), matching Value::operator==.
 bool encodeRowKey(const std::vector<ValueVector*>& vectors, sel_t pos, std::vector<uint8_t>& out) {
     out.clear();
     for (auto* vec : vectors) {
