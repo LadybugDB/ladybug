@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "common/assert.h"
@@ -219,15 +220,29 @@ struct ArtDiskNodeHeader {
     uint64_t numChildren = 0;
 };
 
+struct ArtDiskNodePrefix {
+    std::vector<uint8_t> prefix;
+    uint64_t numOffsets = 0;
+};
+
+// Reads a node's prefix and number of offsets, leaving the reader at its first offset.
+template<class READER>
+ArtDiskNodePrefix readArtDiskNodePrefix(READER& reader) {
+    ArtDiskNodePrefix result;
+    const auto prefixSize = readArtVarUint(reader);
+    result.prefix.resize(prefixSize);
+    if (prefixSize > 0) {
+        reader.read(result.prefix.data(), prefixSize);
+    }
+    result.numOffsets = readArtVarUint(reader);
+    return result;
+}
+
 template<class READER>
 ArtDiskNodeHeader readArtDiskNodeHeader(READER& reader) {
+    auto [prefix, numOffsets] = readArtDiskNodePrefix(reader);
     ArtDiskNodeHeader header;
-    const auto prefixSize = readArtVarUint(reader);
-    header.prefix.resize(prefixSize);
-    if (prefixSize > 0) {
-        reader.read(header.prefix.data(), prefixSize);
-    }
-    const auto numOffsets = readArtVarUint(reader);
+    header.prefix = std::move(prefix);
     header.offsets.reserve(numOffsets);
     for (auto i = 0u; i < numOffsets; ++i) {
         header.offsets.push_back(readArtVarUint(reader));
