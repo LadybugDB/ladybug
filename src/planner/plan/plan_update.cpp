@@ -52,25 +52,26 @@ void Planner::planInsertClause(const BoundUpdatingClause& updatingClause, Logica
     }
 }
 
-// Follows the pipeline that ends at `op` through probe sides, up to any pipeline breaker
-// (accumulate, aggregation, distinct, sort, union, etc.).
-static bool pipelineLooksUpTable(const LogicalOperator* op, const table_id_set_t& tableIDs) {
-    while (true) {
-        if (analyzeOperator(*op).pipelineBehavior == PipelineBehavior::PIPELINE_BREAKER) {
-            return false;
-        }
-        if (op->getOperatorType() == LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP) {
-            for (const auto tid : op->constCast<LogicalQueryPrimaryKeyLookup>().getTableIDs()) {
-                if (tableIDs.contains(tid)) {
-                    return true;
-                }
+// Searches below `op` down to any pipeline breaker (accumulate, aggregation, distinct, sort, union,
+// etc.). Build sides are searched too: RemoveUnnecessaryJoinOptimizer can drop a join whose probe
+// side is a bare scan, which moves the build side into the MERGE's pipeline.
+static bool pipelineLooksUpTable(const LogicalOperator& op, const table_id_set_t& tableIDs) {
+    if (analyzeOperator(op).pipelineBehavior == PipelineBehavior::PIPELINE_BREAKER) {
+        return false;
+    }
+    if (op.getOperatorType() == LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP) {
+        for (const auto tid : op.constCast<LogicalQueryPrimaryKeyLookup>().getTableIDs()) {
+            if (tableIDs.contains(tid)) {
+                return true;
             }
         }
-        if (op->getNumChildren() == 0) {
-            return false;
-        }
-        op = op->getChild(0).get();
     }
+    for (auto& child : op.getChildren()) {
+        if (pipelineLooksUpTable(*child, tableIDs)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static table_id_set_t getWrittenNodeTables(const BoundMergeClause& mergeClause) {
@@ -118,7 +119,7 @@ void Planner::planMergeClause(const BoundUpdatingClause& updatingClause, Logical
         nullptr /* hint */);
     // A per-row primary-key lookup in the MERGE's pipeline would see what the MERGE of an earlier
     // row wrote.
-    if (pipelineLooksUpTable(plan.getLastOperator().get(), getWrittenNodeTables(mergeClause))) {
+    if (pipelineLooksUpTable(*plan.getLastOperator(), getWrittenNodeTables(mergeClause))) {
         appendAccumulate(plan);
     }
     auto merge = std::make_shared<LogicalMerge>(existenceMark, keys, plan.getLastOperator());
