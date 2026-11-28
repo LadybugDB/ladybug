@@ -136,7 +136,9 @@ bool RelTableData::update(Transaction* transaction, ValueVector& boundNodeIDVect
 
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
 bool RelTableData::delete_(Transaction* transaction, ValueVector& boundNodeIDVector,
-    const ValueVector& relIDVector) {
+    const ValueVector& relIDVector,
+    const std::function<void(const CSRNodeGroup&, CSRNodeGroupScanSource, row_idx_t)>&
+        beforeDelete) {
     const auto boundNodePos = boundNodeIDVector.state->getSelVector()[0];
     const auto relIDPos = relIDVector.state->getSelVector()[0];
     if (boundNodeIDVector.isNull(boundNodePos) || relIDVector.isNull(relIDPos)) {
@@ -152,6 +154,9 @@ bool RelTableData::delete_(Transaction* transaction, ValueVector& boundNodeIDVec
         return false;
     }
     auto& csrNodeGroup = getNodeGroup(nodeGroupIdx)->cast<CSRNodeGroup>();
+    if (beforeDelete != nullptr) {
+        beforeDelete(csrNodeGroup, source, rowIdx);
+    }
     bool isDeleted = csrNodeGroup.delete_(transaction, source, rowIdx);
     if (isDeleted && transaction->shouldAppendToUndoBuffer()) {
         transaction->pushDeleteInfo(nodeGroupIdx, rowIdx, 1, getVersionRecordHandler(source));

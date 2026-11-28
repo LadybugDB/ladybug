@@ -66,7 +66,9 @@ public:
         const common::ValueVector& relIDVector, common::column_id_t columnID,
         const common::ValueVector& dataVector) const;
     bool delete_(transaction::Transaction* transaction, common::ValueVector& boundNodeIDVector,
-        const common::ValueVector& relIDVector);
+        const common::ValueVector& relIDVector,
+        const std::function<void(const CSRNodeGroup&, CSRNodeGroupScanSource, common::row_idx_t)>&
+            beforeDelete = nullptr);
     void addColumn(TableAddColumnState& addColumnState, PageAllocator& pageAllocator);
 
     bool checkIfNodeHasRels(transaction::Transaction* transaction,

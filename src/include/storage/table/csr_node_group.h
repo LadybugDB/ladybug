@@ -257,6 +257,9 @@ public:
     void update(const transaction::Transaction* transaction, CSRNodeGroupScanSource source,
         common::row_idx_t rowIdxInGroup, common::column_id_t columnID,
         const common::ValueVector& propertyVector);
+    bool lookupRow(const transaction::Transaction* transaction, CSRNodeGroupScanSource source,
+        common::row_idx_t rowIdxInGroup, const TableScanState& state,
+        NodeGroupScanState& nodeGroupScanState, common::sel_t posInOutput) const;
     bool delete_(const transaction::Transaction* transaction, CSRNodeGroupScanSource source,
         common::row_idx_t rowIdxInGroup);
 

@@ -11,6 +11,7 @@
 #include "processor/execution_context.h"
 #include "storage/storage_manager.h"
 #include "storage/table/table.h"
+#include "storage/unique_constraint_checker.h"
 #include "transaction/transaction.h"
 #include "transaction/transaction_manager.h"
 #include <format>
@@ -437,6 +438,11 @@ void Alter::alterTable(main::ClientContext* clientContext, const TableCatalogEnt
         auto relEntryInfo =
             relGroupEntry->getRelEntryInfo(connectionInfo->fromTableID, connectionInfo->toTableID);
         storageManager->addRelTable(relGroupEntry, *relEntryInfo, clientContext);
+    } break;
+    case AlterType::DROP_FROM_TO_CONNECTION: {
+        auto* relGroupEntry = catalog->getTableCatalogEntry(transaction, alterInfo.tableName);
+        storage::UniqueConstraintChecker::rebuildTableConstraintIndexes(clientContext,
+            relGroupEntry, true /* registerUndo */);
     } break;
     default:
         break;

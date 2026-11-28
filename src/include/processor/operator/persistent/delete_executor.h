@@ -8,6 +8,7 @@
 #include "processor/result/result_set.h"
 #include "storage/table/node_table.h"
 #include "storage/table/rel_table.h"
+#include "storage/unique_constraint_checker.h"
 
 namespace lbug {
 namespace processor {
@@ -125,6 +126,7 @@ public:
 
 private:
     NodeTableDeleteInfo tableInfo;
+    std::unique_ptr<storage::NodeDeleteConstraintHelper> constraintHelper;
 };
 
 class MultiLabelNodeDeleteExecutor final : public NodeDeleteExecutor {
@@ -151,6 +153,7 @@ private:
 
     common::table_id_map_t<NodeTableDeleteInfo> tableInfos;
     common::table_id_map_t<DataPos> parentPKPositions;
+    common::table_id_map_t<std::unique_ptr<storage::NodeDeleteConstraintHelper>> constraintHelpers;
     const ResultSet* resultSet = nullptr;
 };
 
@@ -216,6 +219,7 @@ public:
     SingleLabelRelDeleteExecutor(const SingleLabelRelDeleteExecutor& other)
         : RelDeleteExecutor{other}, table{other.table} {}
 
+    void init(ResultSet* resultSet, ExecutionContext* context) override;
     void delete_(ExecutionContext* context) override;
 
     std::unique_ptr<RelDeleteExecutor> copy() const override {
@@ -224,6 +228,7 @@ public:
 
 private:
     storage::RelTable* table;
+    std::unique_ptr<storage::RelDeleteConstraintHelper> constraintHelper;
 };
 
 class MultiLabelRelDeleteExecutor final : public RelDeleteExecutor {
@@ -234,6 +239,7 @@ public:
     MultiLabelRelDeleteExecutor(const MultiLabelRelDeleteExecutor& other)
         : RelDeleteExecutor{other}, tableIDToTableMap{other.tableIDToTableMap} {}
 
+    void init(ResultSet* resultSet, ExecutionContext* context) override;
     void delete_(ExecutionContext* context) override;
 
     std::unique_ptr<RelDeleteExecutor> copy() const override {
@@ -242,6 +248,7 @@ public:
 
 private:
     common::table_id_map_t<storage::RelTable*> tableIDToTableMap;
+    common::table_id_map_t<std::unique_ptr<storage::RelDeleteConstraintHelper>> constraintHelpers;
 };
 
 } // namespace processor

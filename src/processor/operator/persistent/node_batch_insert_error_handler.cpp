@@ -28,6 +28,9 @@ void NodeBatchInsertErrorHandler::deleteCurrentErroneousRow() {
         *offsetVector,
         *keyVector,
     };
+    // Erroneous/duplicate-PK COPY rows are never recorded in UNIQUE constraint deltas;
+    // surviving rows are validated as a range at finalize.
+    deleteState.updateConstraintIndexes = false;
     nodeTable->delete_(transaction::Transaction::Get(*context->clientContext), deleteState);
 }
 

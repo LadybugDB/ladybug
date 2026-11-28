@@ -6,6 +6,7 @@
 #include "storage/table/node_table.h"
 #include "storage/table/rel_table.h"
 #include "storage/table/table.h"
+#include "storage/unique_constraint_checker.h"
 #include "storage/wal/wal_replayer.h"
 
 using namespace lbug::binder;
@@ -99,6 +100,11 @@ void WALReplayer::replayAlterTableEntryRecord(const WALRecord& walRecord) const 
             recordReplayedEntryID(CatalogEntryType::REL_GROUP_ENTRY,
                 alterEntryRecord.addedRelTableOID, relEntryInfo->oid);
         }
+    } break;
+    case AlterType::DROP_FROM_TO_CONNECTION: {
+        auto* relGroupEntry = catalog->getTableCatalogEntry(transaction, ownedAlterInfo->tableName);
+        UniqueConstraintChecker::rebuildTableConstraintIndexes(&clientContext, relGroupEntry,
+            false /* registerUndo */);
     } break;
     default:
         break;

@@ -69,24 +69,49 @@ Endpoint parts work in any position and mix freely with property parts.
 
 Constraints persist in their own catalog set with checkpoint and WAL replay support
 (storage version 52; files written by older versions open with an empty set).
+As of storage version 54, the ART indexes backing UNIQUE constraints persist alongside
+table metadata in `StorageManager` (keyed by constraint OID) and are read lazily on disk
+(`ArtPageRangeReader`) until mutated; v52/v53 databases with existing constraints rebuild
+missing ART indexes once at database open (after WAL replay, from committed rows only) and
+persist them on the next checkpoint.
 `EXPORT DATABASE` re-emits them after tables/indexes; `IMPORT DATABASE` replays them.
 
-## Implementation notes (MVP limitations)
+## Implementation notes
 
-- Enforcement is **scan-based**: each check scans the table (one full scan per
-  single-row insert, one per `COPY`, one per `CREATE CONSTRAINT`), reading only
-  transaction-visible rows. Rel scans bind up to one vector (2048) of source nodes per
-  batch and stop at the first duplicate for point checks. Bulk single-row inserts are
-  slow; prefer `COPY FROM` for loads. A future index-backed implementation can replace
-  `storage/UniqueConstraintChecker` without touching the catalog entry shape.
-- Validation builds one in-memory key per row (`COPY`, `CREATE CONSTRAINT` success path)
-  in an `unordered_set` that the buffer manager does not track; very large constrained
-  tables can use significant heap during validation. Point checks (`CREATE`/`MERGE`)
-  stream and stop at the first match instead.
+- Enforcement is **ART-index-backed** (`storage/UniqueConstraintChecker` +
+  `ArtPrimaryKeyIndex` with `IndexConstraintType::UNIQUE`): each constraint (for a node
+  table or across all `(FROM, TO)` pair tables of a rel group) owns one committed ART
+  index in `StorageManager` (keyed by constraint OID), overlaid with a transaction-local
+  delta and staged DDL overlay in `LocalStorage` for uncommitted inserts, deletes,
+  detach-deletes, bulk `COPY`, DDL rollback, and commit-time rechecks.
+- Single-row writes (`CREATE`, `MERGE ... ON CREATE`) and deletes (`DELETE`,
+  `DETACH DELETE`) are $O(|key|)$ per constraint without scanning the table. Erased ART
+  nodes are recycled through an arena free list so repeated delete/insert cycles remain
+  bounded in memory.
+- On a disk-backed database, the first mutation after open materializes the touched
+  constraint ART into memory (outside the buffer pool) and subsequent checkpoints rewrite
+  dirty constraint trees; single-row writes after materialization remain $O(|key|)$.
+- `COPY FROM` validates and stages only the newly copied rows into a bulk ART delta
+  (swapped into the committed ART in $O(1)$ on commit when the table was empty, and
+  skipping redundant commit-time rechecks when no concurrent writer mutated the index).
+  When `IGNORE_ERRORS=true` (general or `DUPLICATE_PK_ONLY`) is active, erroneous /
+  duplicate-PK rows are discarded before validating the surviving copied range at
+  finalize. Any violation aborts and rolls back the load without touching the committed
+  ART.
+- `CREATE CONSTRAINT` conflicts with other active writers of the target table (and
+  concurrent writers whose snapshot predates a new constraint conflict on first write),
+  builds the ART in a single pass over visible rows, and stages it in `LocalStorage`
+  until commit. `DROP CONSTRAINT` and `ALTER TABLE ... DROP FROM/TO` similarly stage
+  index changes in `LocalStorage` so a rolled-back DDL never overwrites concurrent
+  commits.
 - NaN handling: identical NaN bit patterns conflict; NaN never equals anything else is
   not distinguished (documented divergence from `Value::operator==`, which is false
   for NaN).
-- Concurrent writers share the check-then-insert race of the existing PK path; the
-  second committer does not re-validate.
+- Concurrent writers (`enableMultiWrites=true`): uncommitted inserts are re-checked and
+  touched disk-backed indexes materialized under the commit publication lock before
+  committed table storage is mutated; a second committer with a conflicting key aborts
+  and writes a WAL ABORT record. Because publication runs after the WAL COMMIT record is
+  durable, a crash in the narrow window between writing COMMIT and writing ABORT can
+  replay the conflicting transaction without re-validation.
 - Only `UNIQUE` is enforced. The catalog entry reserves `KEY` / `NOT NULL` / `CHECK`
   variants for later without changing persistence.

@@ -2,15 +2,20 @@
 
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/constraint_catalog_entry.h"
+#include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "catalog/catalog_entry/table_catalog_entry.h"
 #include "common/exception/binder.h"
+#include "common/exception/catalog.h"
 #include "common/string_utils.h"
 #include "processor/execution_context.h"
 #include "storage/buffer_manager/memory_manager.h"
+#include "storage/index/art_index.h"
+#include "storage/local_storage/local_storage.h"
 #include "storage/storage_manager.h"
 #include "storage/unique_constraint_checker.h"
 #include "transaction/transaction.h"
+#include "transaction/transaction_manager.h"
 #include <format>
 
 using namespace lbug::catalog;
@@ -67,17 +72,49 @@ void CreateConstraint::executeInternal(ExecutionContext* context) {
         propertyIDs.push_back(tableEntry->getPropertyID(propertyName));
     }
     const auto parts = storage::UniqueConstraintChecker::resolveParts(tableEntry, propertyIDs);
-    if (info.isRelConstraint) {
-        storage::UniqueConstraintChecker::validateRelGroupNoDuplicates(clientContext, tableEntry,
-            parts, info.constraintName);
-    } else {
-        auto table = storage::StorageManager::Get(*clientContext)->getTable(info.tableID);
-        storage::UniqueConstraintChecker::validateNoDuplicates(clientContext, table, parts,
-            info.constraintName);
-    }
     auto entry = std::make_unique<ConstraintCatalogEntry>(info.constraintName, info.tableID,
         tableEntry->getName(), info.isRelConstraint, std::move(propertyIDs), info.propertyNames);
-    catalog->createConstraint(transaction, std::move(entry));
+    const auto constraintOID = catalog->createConstraint(transaction, std::move(entry));
+    // Checked after the catalog change, as TransactionManager::addLocalWriter requires: any
+    // concurrent writer that registered earlier is caught here, and any writer that registers
+    // later sees the new constraint head via Catalog::hasUnseenLatestConstraint.
+    auto* transactionManager = transaction::TransactionManager::Get(*clientContext);
+    const auto ownerCatalogName = tableEntry->getOwningCatalogName();
+    std::vector<table_id_t> targetStorageTableIDs;
+    if (tableEntry->getType() == CatalogEntryType::REL_GROUP_ENTRY) {
+        for (const auto& relInfo :
+            tableEntry->constCast<RelGroupCatalogEntry>().getRelEntryInfos()) {
+            targetStorageTableIDs.push_back(relInfo.oid);
+        }
+    } else if (tableEntry->getType() == CatalogEntryType::NODE_TABLE_ENTRY) {
+        const auto& nodeEntry = tableEntry->constCast<NodeTableCatalogEntry>();
+        if (nodeEntry.isPartitioned()) {
+            for (const auto childID : nodeEntry.getChildTableIDs()) {
+                targetStorageTableIDs.push_back(childID);
+            }
+        } else {
+            targetStorageTableIDs.push_back(tableEntry->getTableID());
+        }
+    }
+    for (const auto storageTableID : targetStorageTableIDs) {
+        if (transactionManager->hasLocalWriterOtherThan(ownerCatalogName, storageTableID,
+                transaction->getLocalStorage())) {
+            throw CatalogException(
+                std::format("Write-write conflict on creating constraint {} on table {}: another "
+                            "transaction has uncommitted writes to it.",
+                    info.constraintName, tableEntry->getName()));
+        }
+    }
+    auto constraintArt =
+        storage::UniqueConstraintChecker::buildConstraintIndex(clientContext, tableEntry, parts,
+            info.constraintName, true /* includeUncommitted */, true /* failOnDuplicate */);
+    auto* storageManager = storage::StorageManager::Get(*clientContext);
+    if (auto* localStorage = transaction->getLocalStorage()) {
+        localStorage->stageCreatedConstraintIndex(storageManager, constraintOID,
+            std::move(constraintArt));
+    } else {
+        storageManager->addConstraintIndex(constraintOID, std::move(constraintArt));
+    }
     appendMessage(std::format("Constraint {} has been created.", info.constraintName),
         memoryManager);
 }
@@ -102,7 +139,14 @@ void DropConstraint::executeInternal(ExecutionContext* context) {
             UNREACHABLE_CODE;
         }
     }
+    const auto constraintOID = catalog->getConstraint(transaction, info.constraintName)->getOID();
     catalog->dropConstraint(transaction, info.constraintName);
+    auto* storageManager = storage::StorageManager::Get(*clientContext);
+    if (auto* localStorage = transaction->getLocalStorage()) {
+        localStorage->stageDroppedConstraintIndex(storageManager, constraintOID);
+    } else {
+        storageManager->removeConstraintIndex(constraintOID);
+    }
     appendMessage(std::format("Constraint {} has been dropped.", info.constraintName),
         memoryManager);
 }

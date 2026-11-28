@@ -509,17 +509,19 @@ void NodeTable::initInsertState(main::ClientContext* context, TableInsertState& 
 
 void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) {
     const auto& nodeInsertState = insertState.cast<NodeTableInsertState>();
-    UniqueConstraintChecker::checkInsert(transaction->getClientContext(), this,
-        nodeInsertState.propertyVectors, nullptr, nullptr);
     auto& nodeIDSelVector = nodeInsertState.nodeIDVector.state->getSelVector();
     DASSERT(nodeInsertState.propertyVectors[0]->state->getSelVector().getSelSize() == 1);
     DASSERT(nodeIDSelVector.getSelSize() == 1);
     if (nodeInsertState.nodeIDVector.isNull(nodeIDSelVector[0])) {
         return;
     }
+    UniqueConstraintChecker::checkInsert(transaction->getClientContext(), this,
+        nodeInsertState.propertyVectors, nullptr, nullptr);
     const auto localTable = transaction->getLocalStorage()->getOrCreateLocalTable(*this);
     validatePkNotExists(transaction, const_cast<ValueVector*>(&nodeInsertState.pkVector));
     localTable->insert(transaction, insertState);
+    UniqueConstraintChecker::recordInsert(transaction->getClientContext(), this,
+        nodeInsertState.propertyVectors, nullptr, nullptr);
     for (auto i = 0u; i < indexes.size(); i++) {
         // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
         // and index->insert() would segfault. Such a holder has no catalog entry, so no
@@ -640,6 +642,14 @@ bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState)
     }
     bool isDeleted = false;
     const auto nodeOffset = nodeDeleteState.nodeIDVector.readNodeOffset(pos);
+    if (!transaction->isRecovery() && transaction->getLocalStorage() != nullptr) {
+        transaction->getLocalStorage()->registerTableWriter(*this);
+    }
+    UniqueConstraintChecker::PendingDeleteKeys pendingConstraintDelete;
+    if (nodeDeleteState.updateConstraintIndexes) {
+        pendingConstraintDelete = UniqueConstraintChecker::prepareNodeDelete(
+            transaction->getClientContext(), this, nodeOffset, nodeDeleteState.constraintHelper);
+    }
     for (auto& index : indexes) {
         // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
         // and delete_() would segfault. See insert().
@@ -664,6 +674,8 @@ bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState)
         }
     }
     if (isDeleted) {
+        UniqueConstraintChecker::commitPreparedDelete(transaction->getClientContext(),
+            std::move(pendingConstraintDelete));
         setHasChanges();
         if (deleteState.logToWAL && transaction->shouldLogToWAL()) {
             DASSERT(transaction->isWriteTransaction());
