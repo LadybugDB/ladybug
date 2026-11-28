@@ -139,11 +139,13 @@ static void collectSemiMaskTargets(LogicalOperator* op,
 static void applyIntersectBuildToProbeSIP(LogicalOperator* op,
     std::unordered_set<const LogicalOperator*>& maskedScans);
 
-void HashJoinSIPOptimizer::rewrite(const LogicalPlan* plan) {
+bool HashJoinSIPOptimizer::rewrite(const LogicalPlan* plan) {
+    appliedRecExtendBuildToProbeMask = false;
     visitOperator(plan->getLastOperator().get());
     std::unordered_set<const LogicalOperator*> maskedScans;
     collectSemiMaskTargets(plan->getLastOperator().get(), maskedScans);
     applyIntersectBuildToProbeSIP(plan->getLastOperator().get(), maskedScans);
+    return appliedRecExtendBuildToProbeMask;
 }
 
 void HashJoinSIPOptimizer::visitOperator(LogicalOperator* op) {
@@ -424,7 +426,7 @@ static bool isBuildSmallRelativeToProbe(LogicalOperator* op) {
     return probeCard / PlannerKnobs::SIP_RATIO > buildCard;
 }
 
-static bool tryBuildToProbeHJSIP(LogicalOperator* op) {
+static bool tryBuildToProbeHJSIP(LogicalOperator* op, bool& appliedRecExtendMask) {
     auto& hashJoin = op->cast<LogicalHashJoin>();
     if (hashJoin.getJoinType() != JoinType::INNER) {
         return false;
@@ -444,6 +446,14 @@ static bool tryBuildToProbeHJSIP(LogicalOperator* op) {
         auto newBuildRoot =
             tryApplySemiMask(nodeID, buildRoot, probeRoot.get(), false /* isProbeToBuild */);
         if (newBuildRoot != nullptr) {
+            if (newBuildRoot->getOperatorType() == LogicalOperatorType::SEMI_MASKER) {
+                const auto targetType =
+                    newBuildRoot->constCast<LogicalSemiMasker>().getTargetType();
+                if (targetType == SemiMaskTargetType::RECURSIVE_EXTEND_INPUT_NODE ||
+                    targetType == SemiMaskTargetType::RECURSIVE_EXTEND_OUTPUT_NODE) {
+                    appliedRecExtendMask = true;
+                }
+            }
             buildRoot = newBuildRoot;
             hasSemiMaskApplied = true;
         }
@@ -467,7 +477,8 @@ void HashJoinSIPOptimizer::visitHashJoin(LogicalOperator* op) {
     if (hashJoin.getSIPInfo().position == SemiMaskPosition::PROHIBIT) {
         return;
     }
-    if (tryBuildToProbeHJSIP(op)) { // Try build to probe SIP first.
+    if (tryBuildToProbeHJSIP(op,
+            appliedRecExtendBuildToProbeMask)) { // Try build to probe SIP first.
         return;
     }
     if (hashJoin.getSIPInfo().position == SemiMaskPosition::PROHIBIT_PROBE_TO_BUILD) {

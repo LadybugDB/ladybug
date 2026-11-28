@@ -106,20 +106,25 @@ TEST(OperatorPropertiesTest, DynamicSemanticsForJoinsAccumulatesOrderByAndAggreg
         EXPECT_EQ(sem.child0Cardinality, RowCardinalityEffect::AT_LEAST_ONE);
         EXPECT_EQ(sem.limitAction, LimitPushDownAction::PUSH_TO_PROBE_CHILD);
         EXPECT_EQ(sem.nullSupply, NullSupplyBehavior::MAY_NULL_BUILD_ONLY);
+        EXPECT_EQ(getOperatorNullSupply(leftJoin), sem.nullSupply);
 
         LogicalHashJoin markedLeft({{varA, varB}}, JoinType::LEFT, mark, dummy1, dummy2);
         EXPECT_EQ(analyzeOperator(markedLeft).nullSupply, NullSupplyBehavior::NEVER_NULLS);
+        EXPECT_EQ(getOperatorNullSupply(markedLeft), NullSupplyBehavior::NEVER_NULLS);
 
         LogicalHashJoin markJoin({{varA, varB}}, JoinType::MARK, mark, dummy1, dummy2);
         EXPECT_EQ(analyzeOperator(markJoin).child0Cardinality, RowCardinalityEffect::EXACT_ONE);
         EXPECT_EQ(analyzeOperator(markJoin).limitAction, LimitPushDownAction::PUSH_TO_PROBE_CHILD);
+        EXPECT_EQ(getOperatorNullSupply(markJoin), NullSupplyBehavior::NEVER_NULLS);
 
         LogicalHashJoin countJoin({{varA, varB}}, JoinType::COUNT, nullptr, dummy1, dummy2);
         EXPECT_EQ(analyzeOperator(countJoin).child0Cardinality, RowCardinalityEffect::EXACT_ONE);
         EXPECT_EQ(analyzeOperator(countJoin).limitAction, LimitPushDownAction::PUSH_TO_PROBE_CHILD);
+        EXPECT_EQ(getOperatorNullSupply(countJoin), NullSupplyBehavior::NEVER_NULLS);
 
         LogicalHashJoin innerJoin({{varA, varB}}, JoinType::INNER, nullptr, dummy1, dummy2);
         EXPECT_EQ(analyzeOperator(innerJoin).limitAction, LimitPushDownAction::STOP);
+        EXPECT_EQ(getOperatorNullSupply(innerJoin), NullSupplyBehavior::NEVER_NULLS);
     }
 
     // ACCUMULATE REGULAR vs OPTIONAL_
@@ -128,6 +133,7 @@ TEST(OperatorPropertiesTest, DynamicSemanticsForJoinsAccumulatesOrderByAndAggreg
         auto regSem = analyzeOperator(regAcc);
         EXPECT_EQ(regSem.child0Cardinality, RowCardinalityEffect::EXACT_ONE);
         EXPECT_EQ(regSem.nullSupply, NullSupplyBehavior::NEVER_NULLS);
+        EXPECT_EQ(getOperatorNullSupply(regAcc), regSem.nullSupply);
         EXPECT_EQ(regSem.limitAction, LimitPushDownAction::CAP_AND_PASS_THROUGH_CHILD_0);
         EXPECT_EQ(regSem.filterAction, FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE);
 
@@ -135,6 +141,7 @@ TEST(OperatorPropertiesTest, DynamicSemanticsForJoinsAccumulatesOrderByAndAggreg
         auto optSem = analyzeOperator(optAcc);
         EXPECT_EQ(optSem.child0Cardinality, RowCardinalityEffect::GLOBAL);
         EXPECT_EQ(optSem.nullSupply, NullSupplyBehavior::MAY_NULL_ANY);
+        EXPECT_EQ(getOperatorNullSupply(optAcc), optSem.nullSupply);
         EXPECT_EQ(optSem.limitAction, LimitPushDownAction::CAP_AND_PASS_THROUGH_CHILD_0);
         EXPECT_EQ(optSem.filterAction, FilterPushDownAction::STOP);
     }
@@ -143,11 +150,17 @@ TEST(OperatorPropertiesTest, DynamicSemanticsForJoinsAccumulatesOrderByAndAggreg
     {
         LogicalCrossProduct regCP(AccumulateType::REGULAR, nullptr, dummy1, dummy2, 1);
         EXPECT_EQ(analyzeOperator(regCP).nullSupply, NullSupplyBehavior::NEVER_NULLS);
+        EXPECT_EQ(getOperatorNullSupply(regCP), NullSupplyBehavior::NEVER_NULLS);
         EXPECT_EQ(analyzeOperator(regCP).limitAction, LimitPushDownAction::PUSH_TO_ALL_CHILDREN);
 
         LogicalCrossProduct optCP(AccumulateType::OPTIONAL_, nullptr, dummy1, dummy2, 1);
         EXPECT_EQ(analyzeOperator(optCP).nullSupply, NullSupplyBehavior::MAY_NULL_BUILD_ONLY);
+        EXPECT_EQ(getOperatorNullSupply(optCP), NullSupplyBehavior::MAY_NULL_BUILD_ONLY);
         EXPECT_EQ(analyzeOperator(optCP).child0Cardinality, RowCardinalityEffect::AT_LEAST_ONE);
+
+        LogicalCrossProduct markedOptCP(AccumulateType::OPTIONAL_, mark, dummy1, dummy2, 1);
+        EXPECT_EQ(analyzeOperator(markedOptCP).nullSupply, NullSupplyBehavior::NEVER_NULLS);
+        EXPECT_EQ(getOperatorNullSupply(markedOptCP), NullSupplyBehavior::NEVER_NULLS);
     }
 
     // ORDER_BY without vs with LIMIT

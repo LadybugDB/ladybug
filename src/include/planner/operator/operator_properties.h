@@ -127,7 +127,7 @@ enum class FilterPushDownAction : uint8_t {
 };
 
 // Identifies which operators require instance inspection beyond their LogicalOperatorType.
-// Exhaustively switched in analyzeOperator() with NO default: label.
+// Exhaustively switched in analyzeOperator() and getOperatorNullSupply() with NO default: label.
 enum class DynamicSemanticsKind : uint8_t {
     NONE = 0,
     HASH_JOIN = 1,
@@ -152,6 +152,54 @@ struct StaticOperatorTraits {
     LimitPushDownAction limitAction;
     OrderByPushDownAction orderByAction;
     FilterPushDownAction filterAction;
+
+    // Single-field override helpers (one overload per distinct enum type) so each case in
+    // getStaticOperatorTraits() expresses only how it differs from its named preset.
+    constexpr StaticOperatorTraits with(SideEffectClass v) const {
+        auto copy = *this;
+        copy.sideEffect = v;
+        return copy;
+    }
+    constexpr StaticOperatorTraits with(DynamicSemanticsKind v) const {
+        auto copy = *this;
+        copy.dynamicKind = v;
+        return copy;
+    }
+    constexpr StaticOperatorTraits with(RowCardinalityEffect v) const {
+        auto copy = *this;
+        copy.child0Cardinality = v;
+        return copy;
+    }
+    constexpr StaticOperatorTraits with(OrderPreservation v) const {
+        auto copy = *this;
+        copy.orderPreservation = v;
+        return copy;
+    }
+    constexpr StaticOperatorTraits with(NullSupplyBehavior v) const {
+        auto copy = *this;
+        copy.nullSupply = v;
+        return copy;
+    }
+    constexpr StaticOperatorTraits with(PipelineBehavior v) const {
+        auto copy = *this;
+        copy.pipelineBehavior = v;
+        return copy;
+    }
+    constexpr StaticOperatorTraits with(LimitPushDownAction v) const {
+        auto copy = *this;
+        copy.limitAction = v;
+        return copy;
+    }
+    constexpr StaticOperatorTraits with(OrderByPushDownAction v) const {
+        auto copy = *this;
+        copy.orderByAction = v;
+        return copy;
+    }
+    constexpr StaticOperatorTraits with(FilterPushDownAction v) const {
+        auto copy = *this;
+        copy.filterAction = v;
+        return copy;
+    }
 };
 
 // Resolved, instance-aware algebraic semantics for a concrete LogicalOperator node.
@@ -263,37 +311,81 @@ inline constexpr std::array<LogicalOperatorType, 65> ALL_LOGICAL_OPERATOR_TYPES 
 
 namespace detail {
 
-constexpr StaticOperatorTraits makeReadLeafTraits(NullSupplyBehavior nullSupply,
-    LimitPushDownAction limitAction = LimitPushDownAction::STOP,
-    OrderByPushDownAction orderByAction = OrderByPushDownAction::STOP,
-    FilterPushDownAction filterAction = FilterPushDownAction::STOP,
-    DynamicSemanticsKind dynamicKind = DynamicSemanticsKind::NONE) {
-    return StaticOperatorTraits{
-        SideEffectClass::PURE,
-        dynamicKind,
-        RowCardinalityEffect::GLOBAL,
-        OrderPreservation::NONE,
-        nullSupply,
-        PipelineBehavior::LEAF_OR_SINK,
-        limitAction,
-        orderByAction,
-        filterAction,
-    };
-}
+// Every preset explicitly names all 9 fields so no field is implicitly value-initialized.
+inline constexpr StaticOperatorTraits ROW_PRESERVING{
+    .sideEffect = SideEffectClass::PURE,
+    .dynamicKind = DynamicSemanticsKind::NONE,
+    .child0Cardinality = RowCardinalityEffect::EXACT_ONE,
+    .orderPreservation = OrderPreservation::PRESERVES_ORDER,
+    .nullSupply = NullSupplyBehavior::NEVER_NULLS,
+    .pipelineBehavior = PipelineBehavior::STREAMING,
+    .limitAction = LimitPushDownAction::PASS_THROUGH_CHILD_0,
+    .orderByAction = OrderByPushDownAction::PASS_THROUGH_CHILD_0,
+    .filterAction = FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE,
+};
 
-constexpr StaticOperatorTraits makeSideEffectTraits(SideEffectClass sideEffect) {
-    return StaticOperatorTraits{
-        sideEffect,
-        DynamicSemanticsKind::NONE,
-        RowCardinalityEffect::GLOBAL,
-        OrderPreservation::NONE,
-        NullSupplyBehavior::MAY_NULL_ANY,
-        PipelineBehavior::LEAF_OR_SINK,
-        LimitPushDownAction::STOP,
-        OrderByPushDownAction::STOP,
-        FilterPushDownAction::STOP,
-    };
-}
+inline constexpr StaticOperatorTraits ROW_FILTERING{
+    .sideEffect = SideEffectClass::PURE,
+    .dynamicKind = DynamicSemanticsKind::NONE,
+    .child0Cardinality = RowCardinalityEffect::AT_MOST_ONE,
+    .orderPreservation = OrderPreservation::PRESERVES_ORDER,
+    .nullSupply = NullSupplyBehavior::NEVER_NULLS,
+    .pipelineBehavior = PipelineBehavior::STREAMING,
+    .limitAction = LimitPushDownAction::STOP,
+    .orderByAction = OrderByPushDownAction::PASS_THROUGH_CHILD_0,
+    .filterAction = FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE,
+};
+
+inline constexpr StaticOperatorTraits BLOCKING_OP{
+    .sideEffect = SideEffectClass::PURE,
+    .dynamicKind = DynamicSemanticsKind::NONE,
+    .child0Cardinality = RowCardinalityEffect::GLOBAL,
+    .orderPreservation = OrderPreservation::BREAKS_ORDER,
+    .nullSupply = NullSupplyBehavior::NEVER_NULLS,
+    .pipelineBehavior = PipelineBehavior::PIPELINE_BREAKER,
+    .limitAction = LimitPushDownAction::STOP,
+    .orderByAction = OrderByPushDownAction::STOP,
+    .filterAction = FilterPushDownAction::STOP,
+};
+
+inline constexpr StaticOperatorTraits EXPANDING_OP{
+    .sideEffect = SideEffectClass::PURE,
+    .dynamicKind = DynamicSemanticsKind::NONE,
+    .child0Cardinality = RowCardinalityEffect::ZERO_OR_MORE,
+    .orderPreservation = OrderPreservation::BREAKS_ORDER,
+    .nullSupply = NullSupplyBehavior::NEVER_NULLS,
+    .pipelineBehavior = PipelineBehavior::STREAMING,
+    .limitAction = LimitPushDownAction::STOP,
+    .orderByAction = OrderByPushDownAction::STOP,
+    .filterAction = FilterPushDownAction::STOP,
+};
+
+inline constexpr StaticOperatorTraits READ_LEAF{
+    .sideEffect = SideEffectClass::PURE,
+    .dynamicKind = DynamicSemanticsKind::NONE,
+    .child0Cardinality = RowCardinalityEffect::GLOBAL,
+    .orderPreservation = OrderPreservation::NONE,
+    .nullSupply = NullSupplyBehavior::NEVER_NULLS,
+    .pipelineBehavior = PipelineBehavior::LEAF_OR_SINK,
+    .limitAction = LimitPushDownAction::STOP,
+    .orderByAction = OrderByPushDownAction::STOP,
+    .filterAction = FilterPushDownAction::STOP,
+};
+
+inline constexpr StaticOperatorTraits DATA_WRITE_OP{
+    .sideEffect = SideEffectClass::DATA_WRITE,
+    .dynamicKind = DynamicSemanticsKind::NONE,
+    .child0Cardinality = RowCardinalityEffect::GLOBAL,
+    .orderPreservation = OrderPreservation::NONE,
+    .nullSupply = NullSupplyBehavior::MAY_NULL_ANY,
+    .pipelineBehavior = PipelineBehavior::LEAF_OR_SINK,
+    .limitAction = LimitPushDownAction::STOP,
+    .orderByAction = OrderByPushDownAction::STOP,
+    .filterAction = FilterPushDownAction::STOP,
+};
+
+inline constexpr StaticOperatorTraits META_OR_IO_OP =
+    DATA_WRITE_OP.with(SideEffectClass::META_OR_IO);
 
 } // namespace detail
 
@@ -301,156 +393,95 @@ constexpr StaticOperatorTraits makeSideEffectTraits(SideEffectClass sideEffect) 
 // Intentionally has NO `default:` label: -Wswitch turns any unclassified new operator into a
 // compile error (see #935).
 constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type) {
+    using namespace detail;
     switch (type) {
     // ---- Unary transparent / pass-through operators ----
     case LogicalOperatorType::PROJECTION:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE, RowCardinalityEffect::EXACT_ONE,
-            OrderPreservation::PRESERVES_ORDER, NullSupplyBehavior::NEVER_NULLS,
-            PipelineBehavior::STREAMING, LimitPushDownAction::PASS_THROUGH_CHILD_0,
-            OrderByPushDownAction::PASS_THROUGH_CHILD_0,
-            FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE};
     case LogicalOperatorType::SEMI_MASKER:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE, RowCardinalityEffect::EXACT_ONE,
-            OrderPreservation::PRESERVES_ORDER, NullSupplyBehavior::NEVER_NULLS,
-            PipelineBehavior::STREAMING, LimitPushDownAction::PASS_THROUGH_CHILD_0,
-            OrderByPushDownAction::PASS_THROUGH_CHILD_0,
-            FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE};
     case LogicalOperatorType::FLATTEN:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE, RowCardinalityEffect::EXACT_ONE,
-            OrderPreservation::PRESERVES_ORDER, NullSupplyBehavior::NEVER_NULLS,
-            PipelineBehavior::STREAMING, LimitPushDownAction::PASS_THROUGH_CHILD_0,
-            OrderByPushDownAction::PASS_THROUGH_CHILD_0,
-            FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE};
+        return ROW_PRESERVING;
     case LogicalOperatorType::EXPLAIN:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE, RowCardinalityEffect::EXACT_ONE,
-            OrderPreservation::PRESERVES_ORDER, NullSupplyBehavior::MAY_NULL_ANY,
-            PipelineBehavior::STREAMING, LimitPushDownAction::PASS_THROUGH_CHILD_0,
-            OrderByPushDownAction::PASS_THROUGH_CHILD_0,
-            FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE};
     case LogicalOperatorType::NOOP:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE, RowCardinalityEffect::EXACT_ONE,
-            OrderPreservation::PRESERVES_ORDER, NullSupplyBehavior::MAY_NULL_ANY,
-            PipelineBehavior::STREAMING, LimitPushDownAction::PASS_THROUGH_CHILD_0,
-            OrderByPushDownAction::PASS_THROUGH_CHILD_0,
-            FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE};
+        return ROW_PRESERVING.with(NullSupplyBehavior::MAY_NULL_ANY);
     case LogicalOperatorType::MULTIPLICITY_REDUCER:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::AT_LEAST_ONE, OrderPreservation::PRESERVES_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::STREAMING,
-            LimitPushDownAction::PASS_THROUGH_CHILD_0, OrderByPushDownAction::PASS_THROUGH_CHILD_0,
-            FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE};
+        return ROW_PRESERVING.with(RowCardinalityEffect::AT_LEAST_ONE);
     case LogicalOperatorType::PATH_PROPERTY_PROBE:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE, RowCardinalityEffect::EXACT_ONE,
-            OrderPreservation::BREAKS_ORDER, NullSupplyBehavior::NEVER_NULLS,
-            PipelineBehavior::STREAMING, LimitPushDownAction::PASS_THROUGH_CHILD_0,
-            OrderByPushDownAction::STOP, FilterPushDownAction::STOP};
+        return ROW_PRESERVING.with(OrderPreservation::BREAKS_ORDER)
+            .with(OrderByPushDownAction::STOP)
+            .with(FilterPushDownAction::STOP);
 
     // ---- Row-filtering / row-limiting operators ----
     case LogicalOperatorType::FILTER:
     case LogicalOperatorType::NODE_LABEL_FILTER:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::AT_MOST_ONE, OrderPreservation::PRESERVES_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::STREAMING, LimitPushDownAction::STOP,
-            OrderByPushDownAction::PASS_THROUGH_CHILD_0,
-            FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE};
+        return ROW_FILTERING;
     case LogicalOperatorType::LIMIT:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::AT_MOST_ONE, OrderPreservation::PRESERVES_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::STREAMING,
-            LimitPushDownAction::COMBINE_LIMIT, OrderByPushDownAction::STOP,
-            FilterPushDownAction::STOP};
+        return ROW_FILTERING.with(LimitPushDownAction::COMBINE_LIMIT)
+            .with(OrderByPushDownAction::STOP)
+            .with(FilterPushDownAction::STOP);
     case LogicalOperatorType::INDEX_LOOK_UP:
     case LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::AT_MOST_ONE, OrderPreservation::PRESERVES_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::STREAMING, LimitPushDownAction::STOP,
-            OrderByPushDownAction::STOP, FilterPushDownAction::STOP};
+        return ROW_FILTERING.with(OrderByPushDownAction::STOP).with(FilterPushDownAction::STOP);
 
     // ---- Blocking / global / deduplicating / sorting operators ----
     case LogicalOperatorType::DISTINCT:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::AT_MOST_ONE, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::PIPELINE_BREAKER,
-            LimitPushDownAction::ABSORB_NATIVE, OrderByPushDownAction::STOP,
-            FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE};
+        return BLOCKING_OP.with(RowCardinalityEffect::AT_MOST_ONE)
+            .with(LimitPushDownAction::ABSORB_NATIVE)
+            .with(FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE);
     case LogicalOperatorType::UNWIND_DEDUPLICATE:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::AT_MOST_ONE, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::MAY_NULL_ANY, PipelineBehavior::PIPELINE_BREAKER,
-            LimitPushDownAction::STOP, OrderByPushDownAction::STOP, FilterPushDownAction::STOP};
+        return BLOCKING_OP.with(RowCardinalityEffect::AT_MOST_ONE)
+            .with(NullSupplyBehavior::MAY_NULL_ANY);
     case LogicalOperatorType::ORDER_BY:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::ORDER_BY, RowCardinalityEffect::GLOBAL,
-            OrderPreservation::PRODUCES_ORDER, NullSupplyBehavior::NEVER_NULLS,
-            PipelineBehavior::PIPELINE_BREAKER, LimitPushDownAction::ABSORB_NATIVE,
-            OrderByPushDownAction::COMBINE_ORDER_BY,
-            FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE};
+        return BLOCKING_OP.with(DynamicSemanticsKind::ORDER_BY)
+            .with(OrderPreservation::PRODUCES_ORDER)
+            .with(LimitPushDownAction::ABSORB_NATIVE)
+            .with(OrderByPushDownAction::COMBINE_ORDER_BY)
+            .with(FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE);
     case LogicalOperatorType::AGGREGATE:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::AGGREGATE,
-            RowCardinalityEffect::GLOBAL, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::PIPELINE_BREAKER,
-            LimitPushDownAction::STOP, OrderByPushDownAction::STOP, FilterPushDownAction::STOP};
+        return BLOCKING_OP.with(DynamicSemanticsKind::AGGREGATE);
     case LogicalOperatorType::ACCUMULATE:
         // Static nullSupply is conservatively MAY_NULL_ANY for type-only callers;
-        // analyzeOperator() refines REGULAR vs OPTIONAL_.
-        return {SideEffectClass::PURE, DynamicSemanticsKind::ACCUMULATE,
-            RowCardinalityEffect::EXACT_ONE, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::MAY_NULL_ANY, PipelineBehavior::PIPELINE_BREAKER,
-            LimitPushDownAction::CAP_AND_PASS_THROUGH_CHILD_0, OrderByPushDownAction::STOP,
-            FilterPushDownAction::STOP};
+        // getOperatorNullSupply() / analyzeOperator() refines REGULAR vs OPTIONAL_.
+        return BLOCKING_OP.with(DynamicSemanticsKind::ACCUMULATE)
+            .with(RowCardinalityEffect::EXACT_ONE)
+            .with(NullSupplyBehavior::MAY_NULL_ANY)
+            .with(LimitPushDownAction::CAP_AND_PASS_THROUGH_CHILD_0);
+    case LogicalOperatorType::UNION_ALL:
+        return BLOCKING_OP.with(NullSupplyBehavior::MAY_NULL_ANY)
+            .with(LimitPushDownAction::PUSH_TO_ALL_CHILDREN)
+            .with(FilterPushDownAction::PUSH_TO_ALL_CHILDREN);
+    case LogicalOperatorType::PARTITIONER:
+        return BLOCKING_OP.with(NullSupplyBehavior::MAY_NULL_ANY);
 
     // ---- Expanding / joining / combining operators ----
     case LogicalOperatorType::EXTEND:
     case LogicalOperatorType::PACKED_EXTEND:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::ZERO_OR_MORE, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::STREAMING, LimitPushDownAction::STOP,
-            OrderByPushDownAction::STOP, FilterPushDownAction::ABSORB_ZONE_MAP_AND_PASS};
+        return EXPANDING_OP.with(FilterPushDownAction::ABSORB_ZONE_MAP_AND_PASS);
     case LogicalOperatorType::RECURSIVE_EXTEND:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::ZERO_OR_MORE, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::STREAMING,
-            LimitPushDownAction::ABSORB_NATIVE, OrderByPushDownAction::STOP,
-            FilterPushDownAction::STOP};
+        return EXPANDING_OP.with(LimitPushDownAction::ABSORB_NATIVE);
     case LogicalOperatorType::INTERSECT:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::ZERO_OR_MORE, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::STREAMING, LimitPushDownAction::STOP,
-            OrderByPushDownAction::STOP, FilterPushDownAction::STOP};
+        return EXPANDING_OP;
     case LogicalOperatorType::UNWIND:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE,
-            RowCardinalityEffect::ZERO_OR_MORE, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::MAY_NULL_ANY, PipelineBehavior::STREAMING,
-            LimitPushDownAction::STOP, OrderByPushDownAction::STOP, FilterPushDownAction::STOP};
+        return EXPANDING_OP.with(NullSupplyBehavior::MAY_NULL_ANY);
     case LogicalOperatorType::HASH_JOIN:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::HASH_JOIN,
-            RowCardinalityEffect::ZERO_OR_MORE, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::MAY_NULL_ANY, PipelineBehavior::STREAMING,
-            LimitPushDownAction::STOP, OrderByPushDownAction::STOP,
-            FilterPushDownAction::SPLIT_BY_JOIN_TYPE};
+        return EXPANDING_OP.with(DynamicSemanticsKind::HASH_JOIN)
+            .with(NullSupplyBehavior::MAY_NULL_ANY)
+            .with(FilterPushDownAction::SPLIT_BY_JOIN_TYPE);
     case LogicalOperatorType::CROSS_PRODUCT:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::CROSS_PRODUCT,
-            RowCardinalityEffect::GLOBAL, OrderPreservation::BREAKS_ORDER,
-            NullSupplyBehavior::NEVER_NULLS, PipelineBehavior::STREAMING,
-            LimitPushDownAction::PUSH_TO_ALL_CHILDREN, OrderByPushDownAction::STOP,
-            FilterPushDownAction::SPLIT_BY_JOIN_TYPE};
-    case LogicalOperatorType::UNION_ALL:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE, RowCardinalityEffect::GLOBAL,
-            OrderPreservation::BREAKS_ORDER, NullSupplyBehavior::MAY_NULL_ANY,
-            PipelineBehavior::PIPELINE_BREAKER, LimitPushDownAction::PUSH_TO_ALL_CHILDREN,
-            OrderByPushDownAction::STOP, FilterPushDownAction::PUSH_TO_ALL_CHILDREN};
+        return EXPANDING_OP.with(DynamicSemanticsKind::CROSS_PRODUCT)
+            .with(RowCardinalityEffect::GLOBAL)
+            .with(LimitPushDownAction::PUSH_TO_ALL_CHILDREN)
+            .with(FilterPushDownAction::SPLIT_BY_JOIN_TYPE);
 
     // ---- Leaf scans and specialized read operators ----
     case LogicalOperatorType::SCAN_NODE_TABLE:
-        return detail::makeReadLeafTraits(NullSupplyBehavior::NEVER_NULLS,
-            LimitPushDownAction::STOP, OrderByPushDownAction::STOP,
-            FilterPushDownAction::ABSORB_LEAF, DynamicSemanticsKind::SCAN_NODE_TABLE);
+        return READ_LEAF.with(DynamicSemanticsKind::SCAN_NODE_TABLE)
+            .with(FilterPushDownAction::ABSORB_LEAF);
     case LogicalOperatorType::TABLE_FUNCTION_CALL:
-        return detail::makeReadLeafTraits(NullSupplyBehavior::MAY_NULL_ANY,
-            LimitPushDownAction::STOP, OrderByPushDownAction::STOP, FilterPushDownAction::STOP,
-            DynamicSemanticsKind::TABLE_FUNCTION_CALL);
+        return READ_LEAF.with(DynamicSemanticsKind::TABLE_FUNCTION_CALL)
+            .with(NullSupplyBehavior::MAY_NULL_ANY);
     case LogicalOperatorType::EXPRESSIONS_SCAN:
     case LogicalOperatorType::DUMMY_SINK:
-        return detail::makeReadLeafTraits(NullSupplyBehavior::MAY_NULL_ANY);
+        return READ_LEAF.with(NullSupplyBehavior::MAY_NULL_ANY);
     case LogicalOperatorType::DUMMY_SCAN:
     case LogicalOperatorType::EMPTY_RESULT:
     case LogicalOperatorType::COUNT_REL_TABLE:
@@ -459,12 +490,7 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
     case LogicalOperatorType::REACHABLE_COUNT:
     case LogicalOperatorType::GROUPED_REACHABLE_COUNT:
     case LogicalOperatorType::REL_DEGREE_TABLE:
-        return detail::makeReadLeafTraits(NullSupplyBehavior::NEVER_NULLS);
-    case LogicalOperatorType::PARTITIONER:
-        return {SideEffectClass::PURE, DynamicSemanticsKind::NONE, RowCardinalityEffect::GLOBAL,
-            OrderPreservation::BREAKS_ORDER, NullSupplyBehavior::MAY_NULL_ANY,
-            PipelineBehavior::PIPELINE_BREAKER, LimitPushDownAction::STOP,
-            OrderByPushDownAction::STOP, FilterPushDownAction::STOP};
+        return READ_LEAF;
 
     // ---- Data-writing DML operators ----
     case LogicalOperatorType::INSERT:
@@ -472,7 +498,7 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
     case LogicalOperatorType::SET_PROPERTY:
     case LogicalOperatorType::MERGE:
     case LogicalOperatorType::COPY_FROM:
-        return detail::makeSideEffectTraits(SideEffectClass::DATA_WRITE);
+        return DATA_WRITE_OP;
 
     // ---- DDL / I/O / session / metadata operators ----
     case LogicalOperatorType::ALTER:
@@ -497,10 +523,10 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
     case LogicalOperatorType::TRANSACTION:
     case LogicalOperatorType::USE_DATABASE:
     case LogicalOperatorType::USE_GRAPH:
-        return detail::makeSideEffectTraits(SideEffectClass::META_OR_IO);
+        return META_OR_IO_OP;
     }
     // Unreachable for valid enumerators; kept outside switch so -Wswitch enforces exhaustiveness.
-    return detail::makeSideEffectTraits(SideEffectClass::META_OR_IO);
+    return META_OR_IO_OP;
 }
 
 #pragma pop_macro("DELETE")
@@ -542,14 +568,18 @@ constexpr bool isOptionalAccumulate(common::AccumulateType accumulateType) {
     return true;
 }
 
+// O(1) null-supply classification for a single operator node (never recurses into subtrees or
+// triggers 1:1 join analysis).
+LBUG_API NullSupplyBehavior getOperatorNullSupply(const LogicalOperator& op);
+
 // Resolves full instance-aware semantics for a concrete LogicalOperator.
 LBUG_API OperatorSemantics analyzeOperator(const LogicalOperator& op);
 
 // True if `op` or any descendant has SideEffectClass != PURE.
 LBUG_API bool subtreeHasSideEffects(const LogicalOperator& op);
 
-// True if `op` or any descendant can introduce NULL bindings (replaces plan_subquery.cpp's
-// subtreeHasNullSupply).
+// True if `op` or any descendant can introduce NULL bindings (includes unmarked OPTIONAL
+// cross products, LEFT/MARK joins, and OPTIONAL accumulates).
 LBUG_API bool subtreeCanSupplyNulls(const LogicalOperator& op);
 
 // True if `key` may evaluate to NULL at the output of `op` due to an optional join, optional
@@ -561,11 +591,16 @@ LBUG_API bool keyCanBeNull(const LogicalOperator& op, const binder::Expression& 
 LBUG_API bool isUnfilteredUniqueNodeBuild(const LogicalOperator& buildRoot,
     const binder::Expression& joinKey);
 
-// True when `join` is an INNER join guaranteed to match every probe row with exactly 1 build row.
+// True when `join` is an INNER join guaranteed to match every probe row with exactly 1 build row
+// (either via an unfiltered full-table node build, or via a filtered unique build whose
+// BUILD_TO_PROBE semi-mask restricts the probe's RECURSIVE_EXTEND on the join key).
 LBUG_API bool isGuaranteedOneToOneInnerJoin(const LogicalHashJoin& join);
 
-// True when `op` is a linear chain of non-duplicating operators ending at a unique node scan
+// True when `op` is a linear chain of non-duplicating unary operators ending at a unique node scan
 // (replaces JoinNodeIDUniquenessAnalyzer and RemoveUnnecessaryDistinctOptimizer's helper).
+// When `requiredNodeID` is null (e.g. DISTINCT elimination), stops at QUERY_PRIMARY_KEY_LOOKUP
+// because a lookup can bind a new node from a repeating key; when non-null, verifies the scan's
+// node ID matches `*requiredNodeID`.
 LBUG_API bool isUniqueKeyPreservingSubtree(const LogicalOperator& op,
     const binder::Expression* requiredNodeID = nullptr);
 

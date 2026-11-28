@@ -228,5 +228,62 @@ TEST_F(OptionalMatchStrategyTest, SingleNodePkLegUsesKeyedLookup) {
         planner::LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP));
 }
 
+TEST_F(OptionalMatchStrategyTest, CollectMembershipSkippedAcrossSubqueryAndPkLookup) {
+    // Collect-membership rewrite must NOT fire when COUNT subquery (COUNT join) or
+    // QUERY_PRIMARY_KEY_LOOKUP sits between the COLLECT aggregate and the IN predicate,
+    // because cloning the aggregate above those operators breaks correlation/binding scoping.
+    auto memDb = std::make_unique<main::Database>("", main::SystemConfig());
+    auto memConn = std::make_unique<main::Connection>(memDb.get());
+    ASSERT_TRUE(memConn->query("CREATE NODE TABLE P(id INT64 PRIMARY KEY);")->isSuccess());
+    ASSERT_TRUE(memConn->query("CREATE REL TABLE K(FROM P TO P);")->isSuccess());
+    ASSERT_TRUE(memConn->query("CREATE (:P {id: 1})-[:K]->(:P {id: 2});")->isSuccess());
+
+    {
+        const std::string q = "MATCH (a:P)-[:K]->(b:P) WITH a, collect(b) AS bs "
+                              "WITH a, bs, COUNT { MATCH (a)-[:K]->(:P) } AS c "
+                              "OPTIONAL MATCH (x:P) WHERE x IN bs RETURN a.id, c, x.id";
+        auto plan = TestRunner::getLogicalPlan(q, *memConn);
+        EXPECT_FALSE(hasCollectUnwind(plan->getLastOperator().get()));
+        auto res = memConn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        ASSERT_EQ(res->getNumTuples(), 1u);
+        auto tuple = res->getNext();
+        EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(tuple->getValue(1)->getValue<int64_t>(), 1);
+        EXPECT_EQ(tuple->getValue(2)->getValue<int64_t>(), 2);
+    }
+
+    {
+        const std::string q = "MATCH (a:P)-[:K]->(b:P) WITH a, collect(b) AS bs "
+                              "MATCH (c:P {id: a.id + 1}) "
+                              "OPTIONAL MATCH (x:P) WHERE x IN bs RETURN a.id, c.id, x.id";
+        auto plan = TestRunner::getLogicalPlan(q, *memConn);
+        EXPECT_FALSE(hasCollectUnwind(plan->getLastOperator().get()));
+        auto res = memConn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        ASSERT_EQ(res->getNumTuples(), 1u);
+        auto tuple = res->getNext();
+        EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(tuple->getValue(1)->getValue<int64_t>(), 2);
+        EXPECT_EQ(tuple->getValue(2)->getValue<int64_t>(), 2);
+    }
+
+    {
+        const std::string q = "MATCH (a:P)-[:K]->(b:P) WITH a, collect(b.id) AS bs "
+                              "WITH a, bs, COUNT { MATCH (a)-[:K]->(:P) } AS c "
+                              "MATCH (x:P)<-[:K]-(y:P) WHERE x.id IN bs RETURN a.id, c, x.id, y.id";
+        auto plan = TestRunner::getLogicalPlan(q, *memConn);
+        EXPECT_FALSE(hasCollectUnwind(plan->getLastOperator().get()));
+        auto res = memConn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        ASSERT_EQ(res->getNumTuples(), 1u);
+        auto tuple = res->getNext();
+        EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(tuple->getValue(1)->getValue<int64_t>(), 1);
+        EXPECT_EQ(tuple->getValue(2)->getValue<int64_t>(), 2);
+        EXPECT_EQ(tuple->getValue(3)->getValue<int64_t>(), 1);
+    }
+}
+
 } // namespace testing
 } // namespace lbug

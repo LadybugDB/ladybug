@@ -9,6 +9,7 @@
 #include "planner/operator/logical_order_by.h"
 #include "planner/operator/logical_table_function_call.h"
 #include "planner/operator/scan/logical_scan_node_table.h"
+#include "planner/operator/sip/logical_semi_masker.h"
 
 using namespace lbug::binder;
 using namespace lbug::common;
@@ -35,7 +36,89 @@ bool isUnfilteredFullNodeScan(const LogicalScanNodeTable& scan) {
     return true;
 }
 
+// Walks down child 0 of a probe subtree to locate a direct RECURSIVE_EXTEND (behind
+// PATH_PROPERTY_PROBE and any transparent unary wrappers or inner joins on the same path).
+const LogicalOperator* findDirectRecursiveExtend(const LogicalOperator* op) {
+    const LogicalOperator* cur = op;
+    while (cur != nullptr) {
+        switch (cur->getOperatorType()) {
+        case LogicalOperatorType::RECURSIVE_EXTEND:
+            return cur;
+        case LogicalOperatorType::PATH_PROPERTY_PROBE:
+        case LogicalOperatorType::PROJECTION:
+        case LogicalOperatorType::FLATTEN:
+        case LogicalOperatorType::NOOP:
+        case LogicalOperatorType::SEMI_MASKER:
+        case LogicalOperatorType::HASH_JOIN:
+            if (cur->getNumChildren() == 0) {
+                return nullptr;
+            }
+            cur = cur->getChild(0).get();
+            break;
+        default:
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+// True when `buildRoot` carries a BUILD_TO_PROBE SEMI_MASKER on `buildKey` that masks
+// `recExtend`'s input or output nodes. Since PathsOutputWriter checks the output mask before
+// incrementing LimitCounter and RecursiveExtend only starts from masked input nodes, every row
+// emitted by `recExtend` is guaranteed to match a key present in the unique build side.
+bool buildMasksRecursiveExtendOnKey(const LogicalOperator& buildRoot,
+    const LogicalOperator* recExtend, const Expression& buildKey) {
+    const LogicalOperator* cur = &buildRoot;
+    while (cur != nullptr && cur->getOperatorType() == LogicalOperatorType::SEMI_MASKER) {
+        const auto& masker = cur->constCast<LogicalSemiMasker>();
+        const auto targetType = masker.getTargetType();
+        if ((targetType == SemiMaskTargetType::RECURSIVE_EXTEND_INPUT_NODE ||
+                targetType == SemiMaskTargetType::RECURSIVE_EXTEND_OUTPUT_NODE) &&
+            masker.getKey()->getUniqueName() == buildKey.getUniqueName()) {
+            for (const auto* target : masker.getTargetOperators()) {
+                if (target == recExtend) {
+                    return true;
+                }
+            }
+        }
+        cur = cur->getNumChildren() == 1 ? cur->getChild(0).get() : nullptr;
+    }
+    return false;
+}
+
 } // namespace
+
+NullSupplyBehavior getOperatorNullSupply(const LogicalOperator& op) {
+    const auto traits = getStaticOperatorTraits(op.getOperatorType());
+    // Exhaustive over DynamicSemanticsKind (no default: label). O(1) — never recurses.
+    switch (traits.dynamicKind) {
+    case DynamicSemanticsKind::HASH_JOIN: {
+        const auto& join = op.constCast<LogicalHashJoin>();
+        return (joinNullsBuildOnlyColumns(join.getJoinType()) && !join.hasMark()) ?
+                   NullSupplyBehavior::MAY_NULL_BUILD_ONLY :
+                   NullSupplyBehavior::NEVER_NULLS;
+    }
+    case DynamicSemanticsKind::CROSS_PRODUCT: {
+        const auto& cp = op.constCast<LogicalCrossProduct>();
+        return (isOptionalAccumulate(cp.getAccumulateType()) && !cp.hasMark()) ?
+                   NullSupplyBehavior::MAY_NULL_BUILD_ONLY :
+                   NullSupplyBehavior::NEVER_NULLS;
+    }
+    case DynamicSemanticsKind::ACCUMULATE: {
+        const auto& acc = op.constCast<LogicalAccumulate>();
+        return (isOptionalAccumulate(acc.getAccumulateType()) && !acc.hasMark()) ?
+                   NullSupplyBehavior::MAY_NULL_ANY :
+                   NullSupplyBehavior::NEVER_NULLS;
+    }
+    case DynamicSemanticsKind::NONE:
+    case DynamicSemanticsKind::ORDER_BY:
+    case DynamicSemanticsKind::AGGREGATE:
+    case DynamicSemanticsKind::TABLE_FUNCTION_CALL:
+    case DynamicSemanticsKind::SCAN_NODE_TABLE:
+        return traits.nullSupply;
+    }
+    return traits.nullSupply;
+}
 
 bool isUnfilteredUniqueNodeBuild(const LogicalOperator& buildRoot, const Expression& joinKey) {
     const LogicalOperator* current = &buildRoot;
@@ -56,8 +139,9 @@ bool isUnfilteredUniqueNodeBuild(const LogicalOperator& buildRoot, const Express
 }
 
 bool keyCanBeNull(const LogicalOperator& op, const Expression& key) {
-    const auto sem = analyzeOperator(op);
-    switch (sem.nullSupply) {
+    // Uses O(1) getOperatorNullSupply() rather than analyzeOperator() to avoid quadratic/
+    // exponential nested walks on deep INNER join chains.
+    switch (getOperatorNullSupply(op)) {
     case NullSupplyBehavior::NEVER_NULLS:
         break;
     case NullSupplyBehavior::MAY_NULL_BUILD_ONLY: {
@@ -104,7 +188,26 @@ bool isGuaranteedOneToOneInnerJoin(const LogicalHashJoin& join) {
         probeProp.getUniqueName() != buildProp.getUniqueName()) {
         return false;
     }
-    if (!isUnfilteredUniqueNodeBuild(*join.getChild(1), *buildKey)) {
+    const auto& buildRoot = *join.getChild(1);
+    const bool buildGuaranteesMatch = [&]() {
+        if (isUnfilteredUniqueNodeBuild(buildRoot, *buildKey)) {
+            return true;
+        }
+        // A filtered unique node build (e.g. PK scan or FILTER -> SCAN) still guarantees a 1:1
+        // match once HashJoinSIPOptimizer installs a BUILD_TO_PROBE semi-mask on the probe's
+        // RECURSIVE_EXTEND for this join key. Without that mask (e.g. enable_semi_mask=false),
+        // pushing a limit could drop all surviving rows and must be rejected.
+        if (join.getSIPInfo().direction == SIPDirection::BUILD_TO_PROBE &&
+            isUniqueKeyPreservingSubtree(buildRoot, buildKey.get())) {
+            if (const auto* recExtend = findDirectRecursiveExtend(join.getChild(0).get());
+                recExtend != nullptr &&
+                buildMasksRecursiveExtendOnKey(buildRoot, recExtend, *buildKey)) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    if (!buildGuaranteesMatch) {
         return false;
     }
     return !keyCanBeNull(*join.getChild(0), *probeKey);
@@ -122,9 +225,7 @@ OperatorSemantics analyzeOperator(const LogicalOperator& op) {
         const auto& join = op.constCast<LogicalHashJoin>();
         const auto joinType = join.getJoinType();
         sem.child0Cardinality = joinProbeCardinalityEffect(joinType);
-        sem.nullSupply = (joinNullsBuildOnlyColumns(joinType) && !join.hasMark()) ?
-                             NullSupplyBehavior::MAY_NULL_BUILD_ONLY :
-                             NullSupplyBehavior::NEVER_NULLS;
+        sem.nullSupply = getOperatorNullSupply(op);
         switch (joinType) {
         case JoinType::LEFT:
         case JoinType::MARK:
@@ -147,8 +248,7 @@ OperatorSemantics analyzeOperator(const LogicalOperator& op) {
         const bool optional = isOptionalAccumulate(cp.getAccumulateType());
         sem.child0Cardinality =
             optional ? RowCardinalityEffect::AT_LEAST_ONE : RowCardinalityEffect::GLOBAL;
-        sem.nullSupply = (optional && !cp.hasMark()) ? NullSupplyBehavior::MAY_NULL_BUILD_ONLY :
-                                                       NullSupplyBehavior::NEVER_NULLS;
+        sem.nullSupply = getOperatorNullSupply(op);
         sem.limitAction = LimitPushDownAction::PUSH_TO_ALL_CHILDREN;
         return sem;
     }
@@ -157,8 +257,7 @@ OperatorSemantics analyzeOperator(const LogicalOperator& op) {
         const bool optional = isOptionalAccumulate(acc.getAccumulateType());
         sem.child0Cardinality =
             optional ? RowCardinalityEffect::GLOBAL : RowCardinalityEffect::EXACT_ONE;
-        sem.nullSupply = (optional && !acc.hasMark()) ? NullSupplyBehavior::MAY_NULL_ANY :
-                                                        NullSupplyBehavior::NEVER_NULLS;
+        sem.nullSupply = getOperatorNullSupply(op);
         sem.limitAction = LimitPushDownAction::CAP_AND_PASS_THROUGH_CHILD_0;
         sem.filterAction = (!optional && !acc.hasMark()) ?
                                FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE :
@@ -226,9 +325,9 @@ bool subtreeHasSideEffects(const LogicalOperator& op) {
 }
 
 bool subtreeCanSupplyNulls(const LogicalOperator& op) {
-    // Match the conservative semantics of plan_subquery.cpp: MARK joins also count as
-    // potentially null-affecting for collect-membership unnesting, and any non-REGULAR
-    // ACCUMULATE counts as null-supplying even when marked.
+    // Returns true when `op` or any descendant can introduce NULL bindings: LEFT/MARK joins,
+    // any OPTIONAL accumulate, unmarked OPTIONAL cross products (fixing bound-expand over NULL
+    // nodes from uncorrelated OPTIONAL MATCH), or any conservatively-classified operator.
     if (op.getOperatorType() == LogicalOperatorType::HASH_JOIN) {
         const auto joinType = op.constCast<LogicalHashJoin>().getJoinType();
         switch (joinType) {
@@ -243,7 +342,7 @@ bool subtreeCanSupplyNulls(const LogicalOperator& op) {
         if (isOptionalAccumulate(op.constCast<LogicalAccumulate>().getAccumulateType())) {
             return true;
         }
-    } else if (analyzeOperator(op).nullSupply != NullSupplyBehavior::NEVER_NULLS) {
+    } else if (getOperatorNullSupply(op) != NullSupplyBehavior::NEVER_NULLS) {
         return true;
     }
     for (auto i = 0u; i < op.getNumChildren(); ++i) {
@@ -267,13 +366,30 @@ bool isUniqueKeyPreservingSubtree(const LogicalOperator& op, const Expression* r
         if (type == LogicalOperatorType::INDEX_LOOK_UP && requiredNodeID == nullptr) {
             return true;
         }
-        const auto sem = analyzeOperator(*cur);
-        // MULTIPLICITY_REDUCER is AT_LEAST_ONE in general (expands multiplicity > 1),
-        // but on a linear chain rooted at a unique node scan (which always has multiplicity 1),
-        // it cannot introduce duplicates.
-        const bool allowsThrough =
-            sem.neverDuplicatesChild0Rows() || type == LogicalOperatorType::MULTIPLICITY_REDUCER;
-        if (!allowsThrough || cur->getNumChildren() != 1) {
+        // Only unary operators can form a linear uniqueness-preserving chain. Checking this before
+        // trait lookup also avoids running 1:1 join analysis on binary joins during planning.
+        if (cur->getNumChildren() != 1) {
+            return false;
+        }
+        // When `requiredNodeID` is null (DISTINCT elimination), stop at QUERY_PRIMARY_KEY_LOOKUP:
+        // a lookup binds a second node from a key expression that can repeat across input rows,
+        // even when the underlying scan is unique. When `requiredNodeID` is specified, the scan
+        // check at the leaf verifies we're checking the scanned node's own ID.
+        if (requiredNodeID == nullptr && type == LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP) {
+            return false;
+        }
+        const auto traits = getStaticOperatorTraits(type);
+        RowCardinalityEffect card = traits.child0Cardinality;
+        if (type == LogicalOperatorType::ACCUMULATE) {
+            const auto& acc = cur->constCast<LogicalAccumulate>();
+            card = isOptionalAccumulate(acc.getAccumulateType()) ? RowCardinalityEffect::GLOBAL :
+                                                                   RowCardinalityEffect::EXACT_ONE;
+        }
+        const bool neverDuplicates =
+            card == RowCardinalityEffect::EXACT_ONE || card == RowCardinalityEffect::AT_MOST_ONE;
+        // MULTIPLICITY_REDUCER is AT_LEAST_ONE in general, but on a linear chain rooted at a
+        // unique node scan (multiplicity 1), it cannot introduce duplicates.
+        if (!neverDuplicates && type != LogicalOperatorType::MULTIPLICITY_REDUCER) {
             return false;
         }
         cur = cur->getChild(0).get();

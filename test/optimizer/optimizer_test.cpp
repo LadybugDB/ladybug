@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "binder/expression/expression_util.h"
 #include "binder/expression/property_expression.h"
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
@@ -16,9 +17,11 @@
 #include "graph_test/private_graph_test.h"
 #include "optimizer/remove_unnecessary_distinct_optimizer.h"
 #include "planner/join_order/cost_model.h"
+#include "planner/operator/extend/logical_recursive_extend.h"
 #include "planner/operator/logical_filter.h"
 #include "planner/operator/logical_hash_join.h"
 #include "planner/operator/logical_intersect.h"
+#include "planner/operator/logical_limit.h"
 #include "planner/operator/logical_order_by.h"
 #include "planner/operator/logical_path_property_probe.h"
 #include "planner/operator/logical_plan_util.h"
@@ -2764,8 +2767,8 @@ TEST_F(OptimizerTest, LimitPushDownAcrossOptionalMatchWithSkipAndLimit) {
 }
 
 TEST_F(OptimizerTest, LimitPushDownThroughOptionalMatchPreservesOrderByTopK) {
-    // ORDER BY before OPTIONAL MATCH + outer LIMIT must preserve exact sorted order while
-    // capping the intermediate ACCUMULATE at LIMIT rows.
+    // ORDER BY before OPTIONAL MATCH + outer LIMIT must preserve exact sorted order and tighten
+    // the inner TOP_K limit from 4 down to the outer LIMIT (3), capping the ACCUMULATE at 3 rows.
     const std::string query = "MATCH (a:person) WITH a ORDER BY a.ID ASC LIMIT 4 "
                               "OPTIONAL MATCH (a)-[:knows]->(b:person) "
                               "RETURN a.ID, b.ID LIMIT 3";
@@ -2776,7 +2779,47 @@ TEST_F(OptimizerTest, LimitPushDownThroughOptionalMatchPreservesOrderByTopK) {
     auto* orderBy =
         findOperator(plan->getLastOperator().get(), planner::LogicalOperatorType::ORDER_BY);
     ASSERT_NE(orderBy, nullptr);
-    EXPECT_TRUE(orderBy->constCast<planner::LogicalOrderBy>().hasLimitNum());
+    auto& orderByOp = orderBy->constCast<planner::LogicalOrderBy>();
+    ASSERT_TRUE(orderByOp.hasLimitNum());
+    EXPECT_EQ(binder::ExpressionUtil::evaluateAsSkipLimit(*orderByOp.getLimitNum()), 3u);
+
+    // Inner ORDER BY SKIP 1 LIMIT 2 followed by outer LIMIT 3 must NOT widen the inner LIMIT 2.
+    const std::string skipQuery = "MATCH (a:person) WITH a ORDER BY a.ID ASC SKIP 1 LIMIT 2 "
+                                  "OPTIONAL MATCH (a)-[:studyAt]->(o:organisation) "
+                                  "RETURN a.ID, o.ID LIMIT 3";
+    auto skipPlan = getRoot(skipQuery);
+    auto* skipOrderBy =
+        findOperator(skipPlan->getLastOperator().get(), planner::LogicalOperatorType::ORDER_BY);
+    ASSERT_NE(skipOrderBy, nullptr);
+    auto& skipOrderByOp = skipOrderBy->constCast<planner::LogicalOrderBy>();
+    ASSERT_TRUE(skipOrderByOp.hasSkipNum());
+    ASSERT_TRUE(skipOrderByOp.hasLimitNum());
+    EXPECT_EQ(binder::ExpressionUtil::evaluateAsSkipLimit(*skipOrderByOp.getSkipNum()), 1u);
+    EXPECT_EQ(binder::ExpressionUtil::evaluateAsSkipLimit(*skipOrderByOp.getLimitNum()), 2u);
+    auto skipRes = conn->query(skipQuery);
+    ASSERT_TRUE(skipRes->isSuccess()) << skipRes->getErrorMessage();
+    EXPECT_EQ(skipRes->getNumTuples(), 2u);
+
+    // Outer LIMIT tighter than an inner WITH ... LIMIT must also cap the intermediate ACCUMULATE
+    // at the tighter outer bound (5), not leave it uncapped at 20000.
+    const std::string innerLargerLimit = "MATCH (a:person) WITH a LIMIT 20000 "
+                                         "OPTIONAL MATCH (a)-[:knows]->(b:person) "
+                                         "RETURN a.ID, b.ID LIMIT 5";
+    auto innerPlan = getRoot(innerLargerLimit);
+    auto* innerAcc =
+        findOperator(innerPlan->getLastOperator().get(), planner::LogicalOperatorType::ACCUMULATE);
+    ASSERT_NE(innerAcc, nullptr);
+    auto* innerAccChild = innerAcc->getChild(0).get();
+    while (innerAccChild->getOperatorType() == planner::LogicalOperatorType::FLATTEN) {
+        innerAccChild = innerAccChild->getChild(0).get();
+    }
+    ASSERT_EQ(innerAccChild->getOperatorType(), planner::LogicalOperatorType::LIMIT);
+    auto& innerAccLimit = innerAccChild->constCast<planner::LogicalLimit>();
+    ASSERT_TRUE(innerAccLimit.hasLimitNum());
+    EXPECT_EQ(binder::ExpressionUtil::evaluateAsSkipLimit(*innerAccLimit.getLimitNum()), 5u);
+    auto innerRes = conn->query(innerLargerLimit);
+    ASSERT_TRUE(innerRes->isSuccess()) << innerRes->getErrorMessage();
+    EXPECT_EQ(innerRes->getNumTuples(), 5u);
 }
 
 TEST_F(OptimizerTest, LimitPushDownIntoCrossProductAndOptionalLimitZero) {
@@ -2791,10 +2834,16 @@ TEST_F(OptimizerTest, LimitPushDownIntoCrossProductAndOptionalLimitZero) {
     ASSERT_TRUE(cpRes->isSuccess()) << cpRes->getErrorMessage();
     EXPECT_EQ(cpRes->getNumTuples(), 4u);
 
-    // LIMIT 0 on OPTIONAL MATCH must return 0 rows (must NOT push cap 0 into OPTIONAL_
-    // accumulate/cross-product and synthesize a NULL row).
+    // LIMIT 0 on OPTIONAL MATCH must return 0 rows and must NOT push LIMIT 0 into the
+    // CROSS_PRODUCT(OPTIONAL_) build side (which would synthesize a NULL row on 0 build tuples).
     const std::string optZero =
         "MATCH (a:person) OPTIONAL MATCH (b:organisation) RETURN a.ID, b.ID LIMIT 0";
+    auto optZeroPlan = getRoot(optZero);
+    auto* optCp = findOperator(optZeroPlan->getLastOperator().get(),
+        planner::LogicalOperatorType::CROSS_PRODUCT);
+    ASSERT_NE(optCp, nullptr);
+    EXPECT_FALSE(hasOperatorType(optCp->getChild(1).get(), planner::LogicalOperatorType::LIMIT))
+        << optZeroPlan->getLastOperator()->toString();
     auto optZeroRes = conn->query(optZero);
     ASSERT_TRUE(optZeroRes->isSuccess()) << optZeroRes->getErrorMessage();
     EXPECT_EQ(optZeroRes->getNumTuples(), 0u);
@@ -2812,6 +2861,163 @@ TEST_F(OptimizerTest, LimitPushDownRespectsWriteBarrier) {
     EXPECT_EQ(res->getNumTuples(), 2u);
     auto afterCount = getCount(*conn->query("MATCH (o:organisation) RETURN count(o)"));
     EXPECT_EQ(afterCount, beforeCount + personCount);
+}
+
+TEST_F(OptimizerTest, DistinctNotDroppedThroughPrimaryKeyLookup) {
+    // QUERY_PRIMARY_KEY_LOOKUP can map distinct input rows (p.id = 1, 2) onto the same looked-up
+    // target node (q.id = 3 via p.f = 3), so RemoveUnnecessaryDistinctOptimizer must NOT drop
+    // DISTINCT on q or q.id.
+    auto memDb = std::make_unique<main::Database>("", main::SystemConfig());
+    auto memConn = std::make_unique<main::Connection>(memDb.get());
+    ASSERT_TRUE(
+        memConn->query("CREATE NODE TABLE P(id INT64, f INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(memConn->query("CREATE (:P {id: 1, f: 3}), (:P {id: 2, f: 3}), (:P {id: 3, f: 1});")
+                    ->isSuccess());
+
+    const std::string returnDistinct =
+        "MATCH (p:P) WITH p MATCH (q:P {id: p.f}) RETURN DISTINCT q.id ORDER BY q.id";
+    auto plan1 = TestRunner::getLogicalPlan(returnDistinct, *memConn);
+    EXPECT_TRUE(
+        hasOperatorType(plan1->getLastOperator().get(), planner::LogicalOperatorType::DISTINCT));
+    auto res1 = memConn->query(returnDistinct);
+    ASSERT_TRUE(res1->isSuccess()) << res1->getErrorMessage();
+    ASSERT_EQ(res1->getNumTuples(), 2u);
+    EXPECT_EQ(res1->getNext()->getValue(0)->getValue<int64_t>(), 1);
+    EXPECT_EQ(res1->getNext()->getValue(0)->getValue<int64_t>(), 3);
+
+    const std::string withDistinct =
+        "MATCH (p:P) WITH p MATCH (q:P {id: p.f}) WITH DISTINCT q RETURN q.id ORDER BY q.id";
+    auto plan2 = TestRunner::getLogicalPlan(withDistinct, *memConn);
+    EXPECT_TRUE(
+        hasOperatorType(plan2->getLastOperator().get(), planner::LogicalOperatorType::DISTINCT));
+    auto res2 = memConn->query(withDistinct);
+    ASSERT_TRUE(res2->isSuccess()) << res2->getErrorMessage();
+    ASSERT_EQ(res2->getNumTuples(), 2u);
+    EXPECT_EQ(res2->getNext()->getValue(0)->getValue<int64_t>(), 1);
+    EXPECT_EQ(res2->getNext()->getValue(0)->getValue<int64_t>(), 3);
+}
+
+TEST_F(OptimizerTest, RecursiveExtendLimitPushDownRespectsSemiMask) {
+    // Filtered start-node recursive extend + LIMIT:
+    // - With semi-mask enabled (default), the build-side SEMI_MASKER restricts RECURSIVE_EXTEND
+    //   to matching start nodes, so every emitted path survives the INNER join and LIMIT 5 is
+    //   safely pushed into RECURSIVE_EXTEND.
+    // - With semi-mask disabled, RECURSIVE_EXTEND enumerates unfiltered nodes first, so LIMIT 5
+    //   must NOT be pushed into RECURSIVE_EXTEND (otherwise rows matching a.id = 50 are missed).
+    auto memDb = std::make_unique<main::Database>("", main::SystemConfig());
+    auto memConn = std::make_unique<main::Connection>(memDb.get());
+    ASSERT_TRUE(
+        memConn->query("CREATE NODE TABLE P(id INT64, grp INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(memConn->query("CREATE REL TABLE K(FROM P TO P);")->isSuccess());
+    ASSERT_TRUE(
+        memConn->query("UNWIND range(1, 50) AS i CREATE (:P {id: i, grp: i % 2});")->isSuccess());
+    ASSERT_TRUE(memConn->query("MATCH (a:P), (b:P) WHERE b.id = a.id + 1 CREATE (a)-[:K]->(b);")
+                    ->isSuccess());
+    ASSERT_TRUE(
+        memConn
+            ->query(
+                "MATCH (a:P {id: 1}), (b:P) WHERE b.id >= 2 AND b.id <= 6 CREATE (a)-[:K]->(b);")
+            ->isSuccess());
+    ASSERT_TRUE(
+        memConn
+            ->query(
+                "MATCH (a:P {id: 50}), (b:P) WHERE b.id >= 1 AND b.id <= 5 CREATE (a)-[:K]->(b);")
+            ->isSuccess());
+
+    for (const std::string& q :
+        {
+            std::string("MATCH p = (a:P)-[:K*1..3]->(b:P) WHERE a.id = 1 RETURN length(p) LIMIT 5"),
+            std::string(
+                "MATCH p = (a:P)-[:K*1..3]->(b:P) WHERE a.grp = 1 RETURN length(p) LIMIT 5"),
+        }) {
+        auto plan = TestRunner::getLogicalPlan(q, *memConn);
+        auto* rec = findOperator(plan->getLastOperator().get(),
+            planner::LogicalOperatorType::RECURSIVE_EXTEND);
+        ASSERT_NE(rec, nullptr) << plan->getLastOperator()->toString();
+        EXPECT_EQ(rec->constCast<planner::LogicalRecursiveExtend>().getLimitNum(), 5u)
+            << plan->getLastOperator()->toString();
+        auto res = memConn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        EXPECT_EQ(res->getNumTuples(), 5u);
+    }
+
+    ASSERT_TRUE(memConn->query("CALL enable_semi_mask=false;")->isSuccess());
+    const std::string unmaskedQuery =
+        "MATCH p = (a:P)-[:K*1..3]->(b:P) WHERE a.id = 50 RETURN length(p) LIMIT 5";
+    auto unmaskedPlan = TestRunner::getLogicalPlan(unmaskedQuery, *memConn);
+    auto* unmaskedRec = findOperator(unmaskedPlan->getLastOperator().get(),
+        planner::LogicalOperatorType::RECURSIVE_EXTEND);
+    ASSERT_NE(unmaskedRec, nullptr);
+    EXPECT_EQ(unmaskedRec->constCast<planner::LogicalRecursiveExtend>().getLimitNum(),
+        common::INVALID_LIMIT)
+        << unmaskedPlan->getLastOperator()->toString();
+    auto unmaskedRes = memConn->query(unmaskedQuery);
+    ASSERT_TRUE(unmaskedRes->isSuccess()) << unmaskedRes->getErrorMessage();
+    EXPECT_EQ(unmaskedRes->getNumTuples(), 5u);
+}
+
+TEST_F(OptimizerTest, BoundExpandSkippedAfterOptionalCrossProduct) {
+    // Unmarked OPTIONAL MATCH cross-product can supply NULL for b, so a subsequent MATCH
+    // (b)-[:K]->(c) must not expand NULL nodes and must return 0 rows.
+    auto memDb = std::make_unique<main::Database>("", main::SystemConfig());
+    auto memConn = std::make_unique<main::Connection>(memDb.get());
+    ASSERT_TRUE(memConn->query("CREATE NODE TABLE P(id INT64 PRIMARY KEY);")->isSuccess());
+    ASSERT_TRUE(memConn->query("CREATE REL TABLE K(FROM P TO P);")->isSuccess());
+    ASSERT_TRUE(memConn->query("CREATE (:P {id: 1})-[:K]->(:P {id: 2});")->isSuccess());
+
+    auto res = memConn->query("MATCH (a:P) OPTIONAL MATCH (b:P) WHERE b.id > 100 "
+                              "MATCH (b)-[:K]->(c:P) RETURN a.id, b.id, c.id");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    EXPECT_EQ(res->getNumTuples(), 0u);
+}
+
+TEST_F(OptimizerTest, OneToOneInnerJoinLimitPushDownAndNullableProbeGuard) {
+    // 1) Non-null 1:1 INNER join (unfiltered unique node table on build side) pushes LIMIT onto
+    //    probe (capping RECURSIVE_EXTEND directly).
+    const std::string oneToOneQuery =
+        "MATCH (a:person)-[:knows*1..2]->(b:person) RETURN a.ID, b.ID LIMIT 3";
+    auto oneToOnePlan = getRoot(oneToOneQuery);
+    auto* rec = findOperator(oneToOnePlan->getLastOperator().get(),
+        planner::LogicalOperatorType::RECURSIVE_EXTEND);
+    ASSERT_NE(rec, nullptr);
+    EXPECT_EQ(rec->constCast<planner::LogicalRecursiveExtend>().getLimitNum(), 3u);
+    auto oneToOneRes = conn->query(oneToOneQuery);
+    ASSERT_TRUE(oneToOneRes->isSuccess()) << oneToOneRes->getErrorMessage();
+    EXPECT_EQ(oneToOneRes->getNumTuples(), 3u);
+
+    // 2) Nullable probe key (from OPTIONAL MATCH): INNER join with a unique node table must NOT
+    //    push LIMIT onto the probe side, because NULL probe keys are dropped by the INNER join.
+    auto memDb = std::make_unique<main::Database>("", main::SystemConfig());
+    auto memConn = std::make_unique<main::Connection>(memDb.get());
+    ASSERT_TRUE(memConn->query("CREATE NODE TABLE P(id INT64 PRIMARY KEY);")->isSuccess());
+    ASSERT_TRUE(memConn->query("CREATE REL TABLE K(FROM P TO P);")->isSuccess());
+    ASSERT_TRUE(memConn->query("UNWIND range(1, 10) AS i CREATE (:P {id: i});")->isSuccess());
+    ASSERT_TRUE(
+        memConn->query("MATCH (a:P {id: 10}), (b:P {id: 1}) CREATE (a)-[:K]->(b);")->isSuccess());
+    const std::string nullableProbeQuery =
+        "MATCH (a:P) OPTIONAL MATCH (a)-[:K]->(b:P) "
+        "WITH a, b MATCH (c:P) WHERE c.id = b.id RETURN a.id, c.id LIMIT 1";
+    auto nullableRes = memConn->query(nullableProbeQuery);
+    ASSERT_TRUE(nullableRes->isSuccess()) << nullableRes->getErrorMessage();
+    ASSERT_EQ(nullableRes->getNumTuples(), 1u);
+    auto tuple = nullableRes->getNext();
+    EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), 10);
+    EXPECT_EQ(tuple->getValue(1)->getValue<int64_t>(), 1);
+}
+
+TEST_F(OptimizerTest, StripOrderByThroughChainedLimitBeforeCountStar) {
+    // RemoveUnnecessaryOrderByOptimizer::stripOrderByBelow walks through COMBINE_LIMIT (LIMIT 3)
+    // to strip the ORDER_BY beneath it while preserving row-count semantics.
+    const std::string query =
+        "MATCH (n:person) WITH n ORDER BY n.ID DESC LIMIT 5 WITH n LIMIT 3 RETURN count(*)";
+    auto plan = getRoot(query);
+    EXPECT_FALSE(
+        hasOperatorType(plan->getLastOperator().get(), planner::LogicalOperatorType::ORDER_BY))
+        << plan->getLastOperator()->toString();
+    auto res = conn->query(query);
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    ASSERT_EQ(res->getNumTuples(), 1u);
+    EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 3);
 }
 
 } // namespace testing

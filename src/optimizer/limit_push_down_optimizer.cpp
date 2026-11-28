@@ -78,13 +78,13 @@ bool LimitPushDownOptimizer::visitOperator(LogicalOperator* op, const LimitDeman
         if (demand.hasFiniteCap()) {
             outerCap = demand.totalRowsNeeded();
         }
+        auto ownLimit = INVALID_LIMIT;
+        if (limit.hasLimitNum() && ExpressionUtil::canEvaluateAsLiteral(*limit.getLimitNum())) {
+            ownLimit = ExpressionUtil::evaluateAsSkipLimit(*limit.getLimitNum());
+        }
         LimitDemand next;
         next.skip = 0;
-        next.limit = outerCap;
-        if (limit.hasLimitNum() && ExpressionUtil::canEvaluateAsLiteral(*limit.getLimitNum())) {
-            next.limit =
-                std::min(next.limit, ExpressionUtil::evaluateAsSkipLimit(*limit.getLimitNum()));
-        }
+        next.limit = std::min(outerCap, ownLimit);
         if (limit.hasSkipNum()) {
             if (ExpressionUtil::canEvaluateAsLiteral(*limit.getSkipNum())) {
                 next.skip = ExpressionUtil::evaluateAsSkipLimit(*limit.getSkipNum());
@@ -94,8 +94,12 @@ bool LimitPushDownOptimizer::visitOperator(LogicalOperator* op, const LimitDeman
         }
         next.crossedBoundary = false;
         visitOperator(limit.getChild(0).get(), next);
-        return demand.hasFiniteCap() && next.hasFiniteCap() && !limit.hasSkipNum() &&
-               next.totalRowsNeeded() <= demand.totalRowsNeeded();
+        // Only report this LIMIT as already satisfying the outer demand when its OWN limit is
+        // finite and <= the outer demand (regardless of SKIP, since LIMIT L emits at most L rows).
+        // A larger inner LIMIT (e.g. WITH a LIMIT 20000 ... LIMIT 5) does not cap the enclosing
+        // ACCUMULATE at 5 on its own.
+        return demand.hasFiniteCap() && ownLimit != INVALID_LIMIT &&
+               ownLimit <= demand.totalRowsNeeded();
     }
     case LimitPushDownAction::PASS_THROUGH_CHILD_0: {
         if (op->getNumChildren() == 0) {
