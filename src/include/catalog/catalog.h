@@ -184,6 +184,10 @@ public:
     // Get all constraint entries for given table.
     std::vector<ConstraintCatalogEntry*> getConstraintEntries(
         const transaction::Transaction* transaction, common::table_id_t tableID) const;
+    // Returns true if another transaction created a constraint on `tableID` after
+    // `transaction`'s snapshot (committed or uncommitted).
+    bool hasUnseenLatestConstraint(const transaction::Transaction* transaction,
+        common::table_id_t tableID) const;
 
     // Create constraint entry.
     common::oid_t createConstraint(transaction::Transaction* transaction,

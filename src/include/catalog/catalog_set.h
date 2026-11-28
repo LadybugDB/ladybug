@@ -56,6 +56,10 @@ public:
     // takes, so the head cannot be freed while it is read.
     void readHeadEntryOfOID(common::oid_t oid,
         const std::function<void(const CatalogEntry*)>& read) const;
+    // Returns true if any non-deleted head entry matching `predicate` was created by another
+    // transaction after `transaction`'s snapshot (committed or uncommitted).
+    bool hasUnseenLiveHeadEntry(const transaction::Transaction* transaction,
+        const std::function<bool(const CatalogEntry&)>& predicate) const;
 
     void serialize(common::Serializer serializer) const;
     void serializeSnapshot(common::Serializer serializer,

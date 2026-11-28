@@ -28,6 +28,7 @@ struct RelTableCatalogInfo;
 } // namespace catalog
 
 namespace storage {
+class ArtPrimaryKeyIndex;
 class Table;
 class NodeTable;
 class RelTable;
@@ -103,6 +104,13 @@ public:
     std::optional<std::reference_wrapper<const IndexType>> getIndexType(
         const std::string& typeName) const;
 
+    // ART indexes backing UNIQUE constraints (for both node tables and rel groups), keyed by
+    // ConstraintCatalogEntry OID.
+    ArtPrimaryKeyIndex* getConstraintIndex(common::oid_t constraintOID) const;
+    void addConstraintIndex(common::oid_t constraintOID, std::unique_ptr<ArtPrimaryKeyIndex> index);
+    void removeConstraintIndex(common::oid_t constraintOID);
+    void deserializeConstraintIndexes(main::ClientContext* context, common::Deserializer& deSer);
+
     void serialize(const catalog::Catalog& catalog, main::ClientContext* context,
         common::Serializer& ser);
     void serialize(const catalog::Catalog& catalog, const transaction::Transaction& snapshotTxn,
@@ -136,6 +144,11 @@ private:
     void reclaimDroppedTables(const catalog::Catalog& catalog);
     // Reclaim on-disk pages of indexes dropped via DROP INDEX since the last checkpoint.
     void reclaimDroppedIndexes();
+    void recordDroppedConstraintIndexPagesLocked(const ArtPrimaryKeyIndex& index);
+    bool checkpointConstraintIndexes(main::ClientContext* context, const catalog::Catalog& catalog,
+        PageAllocator& pageAllocator);
+    void serializeConstraintIndexes(const catalog::Catalog& catalog,
+        const transaction::Transaction* transaction, common::Serializer& ser) const;
 
 private:
     mutable std::shared_mutex mtx;
@@ -144,6 +157,11 @@ private:
     bool readOnly;
     FileHandle* dataFH;
     std::unordered_map<common::table_id_t, std::unique_ptr<Table>> tables;
+    mutable std::shared_mutex constraintIndexesMtx;
+    std::unordered_map<common::oid_t, std::unique_ptr<ArtPrimaryKeyIndex>> constraintIndexes;
+    std::vector<PageRange> droppedConstraintIndexPageRanges;
+    std::vector<common::oid_t> checkpointedConstraintIndexes;
+    bool hasConstraintIndexChanges = false;
     MemoryManager& memoryManager;
     std::unique_ptr<WAL> wal;
     std::unique_ptr<ShadowFile> shadowFile;
