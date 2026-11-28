@@ -24,6 +24,7 @@ namespace storage {
 enum class IndexConstraintType : uint8_t {
     PRIMARY = 0,              // Primary key index
     SECONDARY_NON_UNIQUE = 1, // Secondary index that is not unique
+    UNIQUE = 2,               // Unique constraint index (single or composite key)
 };
 
 enum class IndexDefinitionType : uint8_t {

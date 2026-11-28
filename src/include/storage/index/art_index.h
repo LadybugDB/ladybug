@@ -33,6 +33,19 @@ public:
 
     static ArtKey encode(common::ValueVector* vector, uint64_t vectorPos);
 
+    // Exact, prefix-free, order-preserving (for scalar/string/id/interval types) key part
+    // encoding used by composite UNIQUE constraint ART indexes. Normalizes -0.0 to +0.0 and
+    // keeps NaN bit-exact. Returns false when the value at vectorPos is NULL.
+    static bool appendExactKeyPart(std::vector<uint8_t>& out, const common::ValueVector* vector,
+        uint64_t vectorPos);
+    // Exact 16-byte encoding of a nodeID_t (tableID then offset), identical to what
+    // appendExactKeyPart emits for PhysicalTypeID::INTERNAL_ID.
+    static void appendNodeIDKeyPart(std::vector<uint8_t>& out, common::nodeID_t nodeID);
+    // Encodes a composite key from single-selected vectors (each vector has selSize == 1 and
+    // uses its own selVector[0]). Returns nullopt if any vector is null or has a NULL value.
+    static std::optional<std::vector<uint8_t>> encodeCompositeSelected(
+        const std::vector<common::ValueVector*>& vectors);
+
 private:
     std::vector<uint8_t> bytes;
 };
@@ -67,7 +80,29 @@ public:
     explicit ArtPrimaryKeyIndex(IndexInfo indexInfo, std::unique_ptr<IndexStorageInfo> storageInfo);
     ~ArtPrimaryKeyIndex() override;
 
+    static constexpr const char* UNIQUE_INDEX_TYPE_NAME = "ART_UNIQUE";
+
     static std::unique_ptr<ArtPrimaryKeyIndex> createNewIndex(IndexInfo indexInfo);
+    static std::unique_ptr<ArtPrimaryKeyIndex> createUniqueConstraintIndex(std::string name,
+        common::table_id_t tableID);
+
+    // Direct unique-key operations for UNIQUE constraint ART indexes (O(|key|) lookup/insert/erase,
+    // supporting composite keys and arbitrary physical types without O(N) offset scans).
+    bool containsKey(const std::vector<uint8_t>& key) const;
+    bool insertUniqueKey(const std::vector<uint8_t>& key);
+    bool eraseUniqueKey(const std::vector<uint8_t>& key);
+    bool isEmpty() const;
+    void forEachKey(const std::function<void(const std::vector<uint8_t>&)>& callback) const;
+    void stealTreeFrom(ArtPrimaryKeyIndex& other);
+    bool isDirty() const;
+    void markDirty();
+    void clearDirty();
+    void ensureMaterialized();
+    void finalizeCheckpoint();
+    PageRange getTreePageRange() const;
+    uint64_t getCommitVersion() const;
+    void bumpCommitVersion();
+    uint64_t getAllocatedNodeCount() const;
 
     std::unique_ptr<Index::InsertState> initInsertState(main::ClientContext*,
         visible_func isVisible) override;
@@ -120,6 +155,12 @@ public:
         return ART_INDEX_TYPE;
     }
 
+    static IndexType getUniqueIndexType() {
+        static const IndexType ART_UNIQUE_INDEX_TYPE{UNIQUE_INDEX_TYPE_NAME,
+            IndexConstraintType::UNIQUE, IndexDefinitionType::BUILTIN, load};
+        return ART_UNIQUE_INDEX_TYPE;
+    }
+
 private:
     struct Node {
         static constexpr uint8_t EMPTY_MARKER = UINT8_MAX;
@@ -160,13 +201,15 @@ private:
         }
     };
 
+    static constexpr uint64_t INITIAL_NODE_BLOCK_CAPACITY = 64;
     static constexpr uint64_t NODE_BLOCK_CAPACITY = 16 * 1024;
 
     struct NodeBlock {
         Node* nodes = nullptr;
         uint64_t used = 0;
+        uint64_t capacity = 0;
 
-        NodeBlock();
+        explicit NodeBlock(uint64_t capacity);
         ~NodeBlock();
         NodeBlock(const NodeBlock&) = delete;
         NodeBlock& operator=(const NodeBlock&) = delete;
@@ -180,19 +223,23 @@ private:
     Node* findOrCreateLeaf(const std::vector<uint8_t>& key);
     bool lookup(const ArtKey& key, common::offset_t& result, const visible_func& isVisible) const;
     const Node* findLeaf(const ArtKey& key) const;
+    const Node* findLeafBytes(const std::vector<uint8_t>& bytes) const;
     void appendVisibleOffsets(const Node& node, std::vector<common::offset_t>& results,
         const visible_func& isVisible) const;
-    bool eraseInternal(Node& node, const std::vector<uint8_t>& key, uint64_t depth);
+    bool eraseInternal(Node& node, const std::vector<uint8_t>& key, uint64_t depth, bool& erased);
     void erase(const ArtKey& key);
     static void eraseOffsetFromLeaf(Node& node, common::offset_t offset);
     static void resetNodePayload(Node& node);
     bool eraseOffsetInternal(Node& node, common::offset_t offset);
     Node* allocateNode();
+    void releaseNode(Node* node);
     void recordKindChange(Node& node, Node::Kind newKind);
     void collectRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
         bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive,
         common::idx_t maxResults, std::vector<common::offset_t>& results,
         visible_func isVisible) const;
+    void collectAllKeys(const Node& node, std::vector<uint8_t>& key,
+        const std::function<void(const std::vector<uint8_t>&)>& callback) const;
     void clear();
     uint64_t calculateSerializedTreeSize(const Node& node) const;
     void serializeTree(const Node& node, common::Serializer& serializer) const;
@@ -204,14 +251,18 @@ private:
 private:
     Node root;
     std::vector<NodeBlock> nodeBlocks;
+    std::vector<Node*> freeNodes;
     uint64_t numAllocatedNodes = 1;
     std::array<uint64_t, 4> numNodesByKind{1, 0, 0, 0};
     FileHandle* diskFileHandle = nullptr;
     PageRange diskTreePageRange;
     uint64_t diskTreeSize = 0;
     bool diskBacked = false;
+    bool dirty = true;
+    uint64_t commitVersion = 0;
     PageRange checkpointRollbackTreePageRange;
     uint64_t checkpointRollbackTreeSize = 0;
+    bool checkpointRollbackDirty = true;
     bool hasCheckpointRollbackState = false;
     mutable std::mutex mutex;
 };
