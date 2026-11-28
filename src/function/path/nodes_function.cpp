@@ -1,7 +1,9 @@
 #include "binder/expression/expression_util.h"
+#include "common/exception/binder.h"
 #include "function/path/vector_path_functions.h"
 #include "function/scalar_function.h"
 #include "function/struct/vector_struct_functions.h"
+#include <format>
 
 using namespace lbug::common;
 using namespace lbug::binder;
@@ -11,6 +13,11 @@ namespace function {
 
 static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& input) {
     const auto& structType = input.arguments[0]->getDataType();
+    if (structType.getLogicalTypeID() != LogicalTypeID::RECURSIVE_REL) {
+        throw BinderException(
+            std::format("{}() expects a path or recursive relationship as input, got {}.",
+                NodesFunction::name, structType.toString()));
+    }
     auto fieldIdx = StructType::getFieldIdx(structType, InternalKeyword::NODES);
     auto resultType = StructType::getField(structType, fieldIdx).getType().copy();
     auto bindData = std::make_unique<StructExtractBindData>(std::move(resultType), fieldIdx);

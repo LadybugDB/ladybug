@@ -15,6 +15,9 @@ namespace function {
 static std::shared_ptr<Expression> rewriteFunc(const RewriteFunctionBindInput& input) {
     DASSERT(input.arguments.size() == 1);
     auto param = input.arguments[0].get();
+    if (ExpressionUtil::isNullLiteral(*param)) {
+        return input.expressionBinder->createNullLiteralExpression();
+    }
     if (ExpressionUtil::isNodePattern(*param)) {
         auto node = param->constPtrCast<NodeExpression>();
         return node->getInternalID();

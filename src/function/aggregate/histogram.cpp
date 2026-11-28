@@ -326,9 +326,9 @@ static constexpr const char* HISTOGRAM_NAME = "HISTOGRAM";
 
 static int32_t parseNumBins(const ScalarBindFuncInput& input, uint32_t argIdx) {
     auto* literalExpr = dynamic_cast<LiteralExpression*>(input.arguments[argIdx].get());
-    if (literalExpr == nullptr) {
-        throw BinderException(
-            std::format("{} num_bins parameter must be a literal integer.", HISTOGRAM_NAME));
+    if (literalExpr == nullptr || literalExpr->getValue().isNull()) {
+        throw BinderException(std::format(
+            "{} num_bins parameter must be a non-null literal integer.", HISTOGRAM_NAME));
     }
     auto val = literalExpr->getValue().getValue<int64_t>();
     if (val <= 0) {
@@ -340,9 +340,9 @@ static int32_t parseNumBins(const ScalarBindFuncInput& input, uint32_t argIdx) {
 
 static double parseBinWidth(const ScalarBindFuncInput& input, uint32_t argIdx) {
     auto* literalExpr = dynamic_cast<LiteralExpression*>(input.arguments[argIdx].get());
-    if (literalExpr == nullptr) {
+    if (literalExpr == nullptr || literalExpr->getValue().isNull()) {
         throw BinderException(
-            std::format("{} bin_width parameter must be a literal.", HISTOGRAM_NAME));
+            std::format("{} bin_width parameter must be a non-null literal.", HISTOGRAM_NAME));
     }
     auto val = literalExpr->getValue().getValue<double>();
     if (val < 0) {

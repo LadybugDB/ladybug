@@ -14,11 +14,18 @@ namespace function {
 std::unique_ptr<FunctionBindData> StructExtractFunctions::bindFunc(
     const ScalarBindFuncInput& input) {
     const auto& structType = input.arguments[0]->getDataType();
+    if (structType.getPhysicalType() != PhysicalTypeID::STRUCT) {
+        throw BinderException(std::format("Cannot extract field from {}.", structType.toString()));
+    }
     if (input.arguments[1]->expressionType != ExpressionType::LITERAL) {
         throw BinderException("Key name for struct/union extract must be STRING literal.");
     }
-    auto key =
-        input.arguments[1]->constPtrCast<LiteralExpression>()->getValue().getValue<std::string>();
+    const auto& keyValue = input.arguments[1]->constPtrCast<LiteralExpression>()->getValue();
+    if (keyValue.isNull() || keyValue.getDataType().getLogicalTypeID() != LogicalTypeID::STRING) {
+        throw BinderException(
+            "Key name for struct/union extract must be a non-null STRING literal.");
+    }
+    auto key = keyValue.getValue<std::string>();
     auto fieldIdx = StructType::getFieldIdx(structType, key);
     if (fieldIdx == INVALID_STRUCT_FIELD_IDX) {
         throw BinderException(std::format("Invalid struct field name: {}.", key));

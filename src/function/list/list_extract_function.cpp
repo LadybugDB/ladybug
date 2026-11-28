@@ -1,8 +1,10 @@
 #include "function/list/functions/list_extract_function.h"
 
+#include "common/exception/binder.h"
 #include "function/list/vector_list_functions.h"
 #include "function/scalar_function.h"
 #include "function/string/functions/array_extract_function.h"
+#include <format>
 
 using namespace lbug::common;
 
@@ -21,16 +23,38 @@ static void BinaryExecListExtractFunction(
 }
 
 static std::unique_ptr<FunctionBindData> ListExtractBindFunc(const ScalarBindFuncInput& input) {
-    const auto& resultType = ListType::getChildType(input.arguments[0]->dataType);
+    const auto& arg0Type = input.arguments[0]->dataType;
     auto scalarFunction = input.definition->ptrCast<ScalarFunction>();
-    TypeUtils::visit(resultType.getPhysicalType(), [&scalarFunction]<typename T>(T) {
+    if (arg0Type.getPhysicalType() != PhysicalTypeID::LIST &&
+        arg0Type.getPhysicalType() != PhysicalTypeID::ARRAY) {
+        if (arg0Type.getLogicalTypeID() != LogicalTypeID::ANY) {
+            throw BinderException(
+                std::format("Cannot extract element from {}.", arg0Type.toString()));
+        }
+        scalarFunction->execFunc =
+            BinaryExecListExtractFunction<list_entry_t, int64_t, int64_t, ListExtract>;
+        std::vector<LogicalType> paramTypes;
+        paramTypes.push_back(LogicalType::LIST(LogicalType::INT64()));
+        paramTypes.push_back(LogicalType(input.definition->parameterTypeIDs[1]));
+        return std::make_unique<FunctionBindData>(std::move(paramTypes), LogicalType::INT64());
+    }
+    const auto& childType = ListType::getChildType(arg0Type);
+    if (childType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        scalarFunction->execFunc =
+            BinaryExecListExtractFunction<list_entry_t, int64_t, int64_t, ListExtract>;
+        std::vector<LogicalType> paramTypes;
+        paramTypes.push_back(LogicalType::LIST(LogicalType::INT64()));
+        paramTypes.push_back(LogicalType(input.definition->parameterTypeIDs[1]));
+        return std::make_unique<FunctionBindData>(std::move(paramTypes), LogicalType::INT64());
+    }
+    TypeUtils::visit(childType.getPhysicalType(), [&scalarFunction]<typename T>(T) {
         scalarFunction->execFunc =
             BinaryExecListExtractFunction<list_entry_t, int64_t, T, ListExtract>;
     });
     std::vector<LogicalType> paramTypes;
-    paramTypes.push_back(input.arguments[0]->getDataType().copy());
+    paramTypes.push_back(arg0Type.copy());
     paramTypes.push_back(LogicalType(input.definition->parameterTypeIDs[1]));
-    return std::make_unique<FunctionBindData>(std::move(paramTypes), resultType.copy());
+    return std::make_unique<FunctionBindData>(std::move(paramTypes), childType.copy());
 }
 
 function_set ListExtractFunction::getFunctionSet() {

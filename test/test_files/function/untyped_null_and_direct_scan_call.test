@@ -1,0 +1,142 @@
+-DATASET CSV empty
+
+--
+
+-CASE UntypedNullScalarFunctions
+-STATEMENT RETURN LIST_SUM(NULL), LIST_PRODUCT(NULL), LIST_ANY_VALUE(NULL)
+---- 1
+||
+-STATEMENT RETURN LIST_SUM(CAST(NULL AS INT64[])), LIST_PRODUCT(CAST(NULL AS INT64[]))
+---- 1
+|
+-STATEMENT RETURN LIST_REVERSE(NULL), LIST_DISTINCT(NULL), LIST_UNIQUE(NULL)
+---- 1
+||
+-STATEMENT RETURN LIST_EXTRACT(NULL, 1), LIST_EXTRACT(NULL, NULL)
+---- 1
+|
+-STATEMENT RETURN LIST_POSITION(NULL, NULL), LIST_POSITION(NULL, 1), LIST_POSITION([1, 2], NULL)
+---- 1
+||
+-STATEMENT RETURN LIST_SORT(NULL)
+---- error
+Binder exception: Cannot resolve recursive data type for expression
+-STATEMENT RETURN LIST_REVERSE_SORT(NULL)
+---- error
+Binder exception: Cannot resolve recursive data type for expression
+-STATEMENT RETURN LIST_SORT([[1]])
+---- error
+Binder exception: Unsupported inner data type for LIST_SORT: LIST
+-STATEMENT RETURN LIST_REVERSE_SORT([[1]])
+---- error
+Binder exception: Unsupported inner data type for LIST_REVERSE_SORT: LIST
+-STATEMENT RETURN `ALL`(NULL, NULL)
+---- error
+Binder exception: The second argument of ALL should be a lambda expression but got LITERAL.
+-STATEMENT RETURN `ANY`(NULL, NULL)
+---- error
+Binder exception: The second argument of ANY should be a lambda expression but got LITERAL.
+-STATEMENT RETURN `NONE`(NULL, NULL)
+---- error
+Binder exception: The second argument of None should be a lambda expression but got LITERAL.
+-STATEMENT RETURN `SINGLE`(NULL, NULL)
+---- error
+Binder exception: The second argument of Single should be a lambda expression but got LITERAL.
+-STATEMENT RETURN ALL(x IN NULL WHERE true)
+---- error
+Binder exception:  has data type ANY but LIST was expected.
+-STATEMENT RETURN ARRAY_CROSS_PRODUCT(NULL, NULL)
+---- 1
+
+-STATEMENT RETURN ARRAY_CROSS_PRODUCT(NULL, [1, 2, 3]), ARRAY_CROSS_PRODUCT([1, 2, 3], NULL)
+---- 1
+|
+-STATEMENT RETURN MAP(NULL, NULL), MAP(NULL, [1]), MAP(['a'], NULL)
+---- 1
+||
+-STATEMENT RETURN MAP_KEYS(NULL), MAP_VALUES(NULL)
+---- 1
+|
+-STATEMENT RETURN MAP_EXTRACT(NULL, NULL), MAP_EXTRACT(NULL, 'a'), MAP_EXTRACT(MAP(['a'], [1]), NULL)
+---- 1
+||
+-STATEMENT RETURN ELEMENT_AT(NULL, NULL), ELEMENT_AT(NULL, 1)
+---- 1
+|
+-STATEMENT RETURN STRUCT_EXTRACT(NULL, NULL)
+---- error
+Binder exception: Cannot extract field from ANY.
+-STATEMENT RETURN STRUCT_EXTRACT(NULL, 'a')
+---- error
+Binder exception: Cannot extract field from ANY.
+-STATEMENT RETURN STRUCT_EXTRACT({a: 1}, NULL)
+---- error
+Binder exception: Key name for struct/union extract must be a non-null STRING literal.
+-STATEMENT RETURN UNION_EXTRACT(NULL, NULL)
+---- error
+Binder exception: Cannot extract field from ANY.
+-STATEMENT RETURN UNION_EXTRACT(NULL, 'a')
+---- error
+Binder exception: Cannot extract field from ANY.
+-STATEMENT RETURN UNION_EXTRACT(UNION_VALUE(a := 1), NULL)
+---- error
+Binder exception: Key name for struct/union extract must be a non-null STRING literal.
+-STATEMENT RETURN UNION_TAG(NULL)
+---- 1
+
+-STATEMENT RETURN PROPERTIES(NULL)
+---- error
+Binder exception: Cannot extract properties from ANY.
+-STATEMENT RETURN PROPERTIES(NULL, NULL)
+---- error
+Binder exception: Expected non-null STRING literal as the second argument for PROPERTIES().
+-STATEMENT RETURN PROPERTIES(NULL, 'a')
+---- error
+Binder exception: Cannot extract properties from ANY.
+-STATEMENT RETURN NODES(NULL)
+---- error
+Binder exception: NODES() expects a path or recursive relationship as input, got ANY.
+-STATEMENT RETURN RELS(NULL)
+---- error
+Binder exception: RELS() expects a path or recursive relationship as input, got ANY.
+-STATEMENT RETURN RELATIONSHIPS(NULL)
+---- error
+Binder exception: RELS() expects a path or recursive relationship as input, got ANY.
+-STATEMENT RETURN IS_TRAIL(NULL)
+---- error
+Binder exception: IS_TRAIL() expects a path or recursive relationship as input, got ANY.
+-STATEMENT RETURN IS_ACYCLIC(NULL)
+---- error
+Binder exception: IS_ACYCLIC() expects a path or recursive relationship as input, got ANY.
+-STATEMENT RETURN COST(NULL)
+---- error
+Binder exception: Cost function is not defined for
+-STATEMENT RETURN ID(NULL), ROWID(NULL), START_NODE(NULL), END_NODE(NULL)
+---- 1
+|||
+-STATEMENT RETURN PERCENTILECONT(1.0, NULL)
+---- error
+Binder exception: Second parameter of percentileCont must be a non-null literal.
+-STATEMENT RETURN PERCENTILEDISC(1.0, NULL)
+---- error
+Binder exception: Second parameter of percentileDisc must be a non-null literal.
+-STATEMENT RETURN HISTOGRAM(1, NULL)
+---- error
+Binder exception: HISTOGRAM num_bins parameter must be a non-null literal integer.
+-STATEMENT RETURN HISTOGRAM(1, 5, NULL)
+---- error
+Binder exception: HISTOGRAM bin_width parameter must be a non-null literal.
+
+-CASE DirectScanTableFunctionCall
+-STATEMENT CALL READ_CSV_SERIAL('${LBUG_ROOT_DIRECTORY}/dataset/tinysnb/vPerson.csv') RETURN *
+---- error
+Binder exception: READ_CSV_SERIAL cannot be called directly. Use LOAD FROM or COPY FROM instead.
+-STATEMENT CALL READ_CSV_PARALLEL('${LBUG_ROOT_DIRECTORY}/dataset/tinysnb/vPerson.csv') RETURN *
+---- error
+Binder exception: READ_CSV_PARALLEL cannot be called directly. Use LOAD FROM or COPY FROM instead.
+-STATEMENT CALL READ_PARQUET('${LBUG_ROOT_DIRECTORY}/dataset/demo-db/parquet/user.parquet') RETURN *
+---- error
+Binder exception: READ_PARQUET cannot be called directly. Use LOAD FROM or COPY FROM instead.
+-STATEMENT CALL READ_NPY('${LBUG_ROOT_DIRECTORY}/dataset/npy-1d/one_dim_double.npy') RETURN *
+---- error
+Binder exception: READ_NPY cannot be called directly. Use LOAD FROM or COPY FROM instead.

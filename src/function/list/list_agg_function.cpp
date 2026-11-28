@@ -12,7 +12,24 @@ namespace function {
 template<typename OPERATION>
 static std::unique_ptr<FunctionBindData> bindFuncListAggr(const ScalarBindFuncInput& input) {
     auto scalarFunction = input.definition->ptrCast<ScalarFunction>();
-    const auto& resultType = ListType::getChildType(input.arguments[0]->dataType);
+    const auto& argType = input.arguments[0]->dataType;
+    if (argType.getPhysicalType() != PhysicalTypeID::LIST &&
+        argType.getPhysicalType() != PhysicalTypeID::ARRAY) {
+        if (argType.getLogicalTypeID() != LogicalTypeID::ANY) {
+            throw BinderException(std::format("Unsupported inner data type for {}: {}",
+                input.definition->name, LogicalTypeUtils::toString(argType.getLogicalTypeID())));
+        }
+        scalarFunction->execFunc =
+            ScalarFunction::UnaryExecNestedTypeFunction<list_entry_t, int64_t, OPERATION>;
+        std::vector<LogicalType> types;
+        types.push_back(LogicalType::LIST(LogicalType::INT64()));
+        return std::make_unique<FunctionBindData>(std::move(types), LogicalType::INT64());
+    }
+    const auto& resultType = ListType::getChildType(argType);
+    if (resultType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        throw BinderException(std::format("Unsupported inner data type for {}: {}",
+            input.definition->name, LogicalTypeUtils::toString(resultType.getLogicalTypeID())));
+    }
     TypeUtils::visit(
         resultType,
         [&scalarFunction]<NumericTypes T>(T) {

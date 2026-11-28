@@ -27,7 +27,16 @@ static LogicalType interpretLogicalType(const binder::Expression* expr) {
 std::unique_ptr<FunctionBindData> ArrayCrossProductBindFunc(const ScalarBindFuncInput& input) {
     auto leftType = interpretLogicalType(input.arguments[0].get());
     auto rightType = interpretLogicalType(input.arguments[1].get());
-    if (leftType != rightType) {
+    if (leftType.getLogicalTypeID() == LogicalTypeID::ANY &&
+        rightType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        leftType = LogicalType::ARRAY(LogicalType::INT64(), 3);
+        rightType = leftType.copy();
+    } else if (leftType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        leftType = rightType.copy();
+    } else if (rightType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        rightType = leftType.copy();
+    }
+    if (leftType.getLogicalTypeID() != LogicalTypeID::ARRAY || leftType != rightType) {
         throw BinderException(
             std::format("{} requires both arrays to have the same element type and size of 3",
                 ArrayCrossProductFunction::name));
@@ -68,9 +77,12 @@ std::unique_ptr<FunctionBindData> ArrayCrossProductBindFunc(const ScalarBindFunc
                 ArrayCrossProductFunction::name)};
     }
     input.definition->ptrCast<ScalarFunction>()->execFunc = execFunc;
-    const auto resultType = LogicalType::ARRAY(ArrayType::getChildType(leftType).copy(),
+    auto resultType = LogicalType::ARRAY(ArrayType::getChildType(leftType).copy(),
         ArrayType::getNumElements(leftType));
-    return FunctionBindData::getSimpleBindData(input.arguments, resultType);
+    std::vector<LogicalType> paramTypes;
+    paramTypes.push_back(std::move(leftType));
+    paramTypes.push_back(std::move(rightType));
+    return std::make_unique<FunctionBindData>(std::move(paramTypes), std::move(resultType));
 }
 
 function_set ArrayCrossProductFunction::getFunctionSet() {

@@ -8,6 +8,7 @@
 #include "processor/execution_context.h"
 #include "processor/operator/persistent/reader/reader_bind_utils.h"
 #include "processor/warning_context.h"
+#include <format>
 
 #ifdef _WIN32
 #include "common/exception/buffer_manager.h"
@@ -18,8 +19,6 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
-
-#include <format>
 #endif
 #include "common/exception/copy.h"
 #include "common/utils.h"
@@ -300,7 +299,12 @@ static void bindColumns(const FileScanInfo& fileScanInfo, std::vector<std::strin
 
 static std::unique_ptr<TableFuncBindData> bindFunc(main::ClientContext* context,
     const TableFuncBindInput* input) {
-    auto scanInput = dynamic_cast_checked<ExtraScanTableFuncBindInput*>(input->extraInput.get());
+    auto* scanInput = dynamic_cast<ExtraScanTableFuncBindInput*>(input->extraInput.get());
+    if (scanInput == nullptr) {
+        throw BinderException(
+            std::format("{} cannot be called directly. Use LOAD FROM or COPY FROM instead.",
+                NpyScanFunction::name));
+    }
     if (scanInput->fileScanInfo.options.size() > 1 ||
         (scanInput->fileScanInfo.options.size() == 1 &&
             !scanInput->fileScanInfo.options.contains(CopyConstants::IGNORE_ERRORS_OPTION_NAME))) {

@@ -1,7 +1,9 @@
+#include "common/exception/binder.h"
 #include "common/vector/value_vector.h"
 #include "function/path/path_function_executor.h"
 #include "function/path/vector_path_functions.h"
 #include "function/scalar_function.h"
+#include <format>
 
 using namespace lbug::binder;
 using namespace lbug::common;
@@ -10,6 +12,12 @@ namespace lbug {
 namespace function {
 
 static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& input) {
+    const auto& argType = input.arguments[0]->getDataType();
+    if (argType.getLogicalTypeID() != LogicalTypeID::RECURSIVE_REL) {
+        throw BinderException(
+            std::format("{}() expects a path or recursive relationship as input, got {}.",
+                input.definition->name, argType.toString()));
+    }
     return FunctionBindData::getSimpleBindData(input.arguments, LogicalType::BOOL());
 }
 

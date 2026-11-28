@@ -44,27 +44,59 @@ static std::unique_ptr<FunctionBindData> getSortBindData(
 
 static std::unique_ptr<FunctionBindData> ListSortBindFunc(ScalarBindFuncInput input) {
     auto scalarFunction = input.definition->ptrCast<ScalarFunction>();
-    if (input.arguments[0]->dataType.getLogicalTypeID() == common::LogicalTypeID::ANY) {
+    const auto& argType = input.arguments[0]->dataType;
+    if (argType.getLogicalTypeID() == common::LogicalTypeID::ANY) {
         throw BinderException(std::format("Cannot resolve recursive data type for expression {}",
             input.arguments[0]->toString()));
     }
+    if (argType.getPhysicalType() != PhysicalTypeID::LIST &&
+        argType.getPhysicalType() != PhysicalTypeID::ARRAY) {
+        throw BinderException(std::format("Unsupported data type for {}: {}",
+            input.definition->name, LogicalTypeUtils::toString(argType.getLogicalTypeID())));
+    }
+    const auto& childType = ListType::getChildType(argType);
+    if (childType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        throw BinderException(std::format("Unsupported inner data type for {}: {}",
+            input.definition->name, LogicalTypeUtils::toString(childType.getLogicalTypeID())));
+    }
     common::TypeUtils::visit(
-        ListType::getChildType(input.arguments[0]->dataType).getPhysicalType(),
+        childType.getPhysicalType(),
         [&input, &scalarFunction]<ComparableTypes T>(T) {
             scalarFunction->execFunc = getListSortExecFunction<ListSort<T>>(input.arguments);
         },
-        [](auto) { UNREACHABLE_CODE; });
+        [&input, &childType](auto) {
+            throw BinderException(std::format("Unsupported inner data type for {}: {}",
+                input.definition->name, LogicalTypeUtils::toString(childType.getLogicalTypeID())));
+        });
     return getSortBindData(input.arguments);
 }
 
 static std::unique_ptr<FunctionBindData> ListReverseSortBindFunc(const ScalarBindFuncInput& input) {
     auto scalarFunction = input.definition->ptrCast<ScalarFunction>();
+    const auto& argType = input.arguments[0]->dataType;
+    if (argType.getLogicalTypeID() == common::LogicalTypeID::ANY) {
+        throw BinderException(std::format("Cannot resolve recursive data type for expression {}",
+            input.arguments[0]->toString()));
+    }
+    if (argType.getPhysicalType() != PhysicalTypeID::LIST &&
+        argType.getPhysicalType() != PhysicalTypeID::ARRAY) {
+        throw BinderException(std::format("Unsupported data type for {}: {}",
+            input.definition->name, LogicalTypeUtils::toString(argType.getLogicalTypeID())));
+    }
+    const auto& childType = ListType::getChildType(argType);
+    if (childType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        throw BinderException(std::format("Unsupported inner data type for {}: {}",
+            input.definition->name, LogicalTypeUtils::toString(childType.getLogicalTypeID())));
+    }
     common::TypeUtils::visit(
-        ListType::getChildType(input.arguments[0]->dataType).getPhysicalType(),
+        childType.getPhysicalType(),
         [&input, &scalarFunction]<ComparableTypes T>(T) {
             scalarFunction->execFunc = getListSortExecFunction<ListReverseSort<T>>(input.arguments);
         },
-        [](auto) { UNREACHABLE_CODE; });
+        [&input, &childType](auto) {
+            throw BinderException(std::format("Unsupported inner data type for {}: {}",
+                input.definition->name, LogicalTypeUtils::toString(childType.getLogicalTypeID())));
+        });
     return getSortBindData(input.arguments);
 }
 

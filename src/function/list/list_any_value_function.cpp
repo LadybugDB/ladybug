@@ -1,6 +1,8 @@
+#include "common/exception/binder.h"
 #include "common/type_utils.h"
 #include "function/list/vector_list_functions.h"
 #include "function/scalar_function.h"
+#include <format>
 
 using namespace lbug::common;
 
@@ -28,7 +30,24 @@ struct ListAnyValue {
 
 static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& input) {
     auto scalarFunction = dynamic_cast_checked<ScalarFunction*>(input.definition);
-    const auto& resultType = ListType::getChildType(input.arguments[0]->dataType);
+    const auto& argType = input.arguments[0]->dataType;
+    if (argType.getPhysicalType() != PhysicalTypeID::LIST &&
+        argType.getPhysicalType() != PhysicalTypeID::ARRAY) {
+        if (argType.getLogicalTypeID() != LogicalTypeID::ANY) {
+            throw BinderException(std::format("Unsupported inner data type for {}: {}",
+                input.definition->name, LogicalTypeUtils::toString(argType.getLogicalTypeID())));
+        }
+        scalarFunction->execFunc =
+            ScalarFunction::UnaryExecNestedTypeFunction<list_entry_t, int64_t, ListAnyValue>;
+        std::vector<LogicalType> types;
+        types.push_back(LogicalType::LIST(LogicalType::INT64()));
+        return std::make_unique<FunctionBindData>(std::move(types), LogicalType::INT64());
+    }
+    const auto& resultType = ListType::getChildType(argType);
+    if (resultType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        throw BinderException(std::format("Unsupported inner data type for {}: {}",
+            input.definition->name, LogicalTypeUtils::toString(resultType.getLogicalTypeID())));
+    }
     TypeUtils::visit(resultType.getPhysicalType(), [&scalarFunction]<typename T>(T) {
         scalarFunction->execFunc =
             ScalarFunction::UnaryExecNestedTypeFunction<list_entry_t, T, ListAnyValue>;
