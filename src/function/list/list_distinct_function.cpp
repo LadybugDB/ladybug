@@ -28,6 +28,12 @@ struct ListDistinct {
 static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& input) {
     // The result's length can differ from an ARRAY argument's fixed size, so it is a LIST.
     const auto& argType = input.arguments[0]->getDataType();
+    if (argType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        std::vector<LogicalType> paramTypes;
+        paramTypes.push_back(LogicalType::LIST(LogicalType::INT64()));
+        return std::make_unique<FunctionBindData>(std::move(paramTypes),
+            LogicalType::LIST(LogicalType::INT64()));
+    }
     auto resultType = argType.getLogicalTypeID() == LogicalTypeID::ARRAY ?
                           LogicalType::LIST(ArrayType::getChildType(argType).copy()) :
                           argType.copy();

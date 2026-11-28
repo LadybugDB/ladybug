@@ -124,8 +124,8 @@ static double bindPercentile(const ScalarBindFuncInput& input) {
         throw BinderException("percentileCont requires exactly two arguments.");
     }
     auto literalExpr = dynamic_cast<LiteralExpression*>(input.arguments[1].get());
-    if (literalExpr == nullptr) {
-        throw BinderException("Second parameter of percentileCont must be a literal.");
+    if (literalExpr == nullptr || literalExpr->getValue().isNull()) {
+        throw BinderException("Second parameter of percentileCont must be a non-null literal.");
     }
     auto percentile = literalExpr->getValue().getValue<double>();
     if (percentile < 0 || percentile > 1) {

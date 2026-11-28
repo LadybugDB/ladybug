@@ -1,11 +1,13 @@
 #include "processor/operator/persistent/reader/csv/serial_csv_reader.h"
 
 #include "binder/binder.h"
+#include "common/exception/binder.h"
 #include "function/table/bind_data.h"
 #include "function/table/table_function.h"
 #include "processor/execution_context.h"
 #include "processor/operator/persistent/reader/csv/driver.h"
 #include "processor/operator/persistent/reader/reader_bind_utils.h"
+#include <format>
 
 using namespace lbug::common;
 using namespace lbug::function;
@@ -184,7 +186,12 @@ void SerialCSVScan::bindColumns(const ExtraScanTableFuncBindInput* bindInput,
 
 static std::unique_ptr<TableFuncBindData> bindFunc(main::ClientContext* context,
     const TableFuncBindInput* input) {
-    auto scanInput = dynamic_cast_checked<ExtraScanTableFuncBindInput*>(input->extraInput.get());
+    auto* scanInput = dynamic_cast<ExtraScanTableFuncBindInput*>(input->extraInput.get());
+    if (scanInput == nullptr) {
+        throw BinderException(
+            std::format("{} cannot be called directly. Use LOAD FROM or COPY FROM instead.",
+                SerialCSVScan::name));
+    }
     if (scanInput->expectedColumnTypes.size() > 0) {
         scanInput->fileScanInfo.options.insert_or_assign("SAMPLE_SIZE",
             Value((int64_t)0)); // only scan headers

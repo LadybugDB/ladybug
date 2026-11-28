@@ -16,6 +16,9 @@ static std::shared_ptr<binder::Expression> rewriteFunc(const RewriteFunctionBind
     DASSERT(input.arguments.size() == 1);
     std::shared_ptr<Expression> idExpr;
     auto param = input.arguments[0].get();
+    if (ExpressionUtil::isNullLiteral(*param)) {
+        return input.expressionBinder->createNullLiteralExpression();
+    }
     if (ExpressionUtil::isNodePattern(*param)) {
         auto node = param->constPtrCast<NodeExpression>();
         idExpr = node->getInternalID()->copy();

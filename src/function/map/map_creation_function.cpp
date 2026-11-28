@@ -1,24 +1,43 @@
 #include "function/map/functions/map_creation_function.h"
 
+#include "common/exception/binder.h"
 #include "function/map/vector_map_functions.h"
 #include "function/scalar_function.h"
+#include <format>
 
 using namespace lbug::common;
 
 namespace lbug {
 namespace function {
 
+static std::pair<LogicalType, LogicalType> resolveListParam(const LogicalType& argType,
+    const std::string& funcName) {
+    if (argType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        auto childType = LogicalType::JSON();
+        return {LogicalType::LIST(childType.copy()), std::move(childType)};
+    }
+    if (argType.getPhysicalType() != PhysicalTypeID::LIST &&
+        argType.getPhysicalType() != PhysicalTypeID::ARRAY) {
+        throw BinderException(
+            std::format("{} expects LIST arguments, got {}.", funcName, argType.toString()));
+    }
+    auto childType = ListType::getChildType(argType).copy();
+    if (childType.containsAny()) {
+        childType = LogicalType::JSON();
+    }
+    return {argType.copy(), std::move(childType)};
+}
+
 static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& input) {
-    auto keyType = ListType::getChildType(input.arguments[0]->dataType).copy();
-    auto valueType = ListType::getChildType(input.arguments[1]->dataType).copy();
-    if (keyType.containsAny()) {
-        keyType = LogicalType::JSON();
-    }
-    if (valueType.containsAny()) {
-        valueType = LogicalType::JSON();
-    }
+    auto [keyParamType, keyType] =
+        resolveListParam(input.arguments[0]->dataType, input.definition->name);
+    auto [valueParamType, valueType] =
+        resolveListParam(input.arguments[1]->dataType, input.definition->name);
     auto resultType = LogicalType::MAP(std::move(keyType), std::move(valueType));
-    return FunctionBindData::getSimpleBindData(input.arguments, resultType);
+    std::vector<LogicalType> paramTypes;
+    paramTypes.push_back(std::move(keyParamType));
+    paramTypes.push_back(std::move(valueParamType));
+    return std::make_unique<FunctionBindData>(std::move(paramTypes), std::move(resultType));
 }
 
 function_set MapCreationFunctions::getFunctionSet() {

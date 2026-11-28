@@ -1,9 +1,11 @@
+#include "common/exception/binder.h"
 #include "common/types/types.h"
 #include "common/vector/value_vector.h"
 #include "expression_evaluator/lambda_evaluator.h"
 #include "expression_evaluator/list_slice_info.h"
 #include "function/function.h"
 #include "function/list/vector_list_functions.h"
+#include <format>
 
 using namespace lbug::common;
 
@@ -66,6 +68,12 @@ void execQuantifierFunc(quantifier_handler handler,
 }
 
 std::unique_ptr<FunctionBindData> bindQuantifierFunc(const ScalarBindFuncInput& input) {
+    if (input.arguments[1]->expressionType != ExpressionType::LAMBDA) {
+        throw BinderException(
+            std::format("The second argument of {} should be a lambda expression but got {}.",
+                input.definition->name,
+                ExpressionTypeUtil::toString(input.arguments[1]->expressionType)));
+    }
     std::vector<common::LogicalType> paramTypes;
     paramTypes.push_back(input.arguments[0]->getDataType().copy());
     paramTypes.push_back(input.arguments[1]->getDataType().copy());

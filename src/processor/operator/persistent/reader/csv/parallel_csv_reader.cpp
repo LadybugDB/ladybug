@@ -4,14 +4,15 @@
 
 #include "binder/binder.h"
 #include "common/constants.h"
+#include "common/exception/binder.h"
 #include "common/file_system/virtual_file_system.h"
 #include "function/table/bind_data.h"
 #include "processor/execution_context.h"
 #include "processor/operator/persistent/reader/csv/serial_csv_reader.h"
 #include "processor/operator/persistent/reader/reader_bind_utils.h"
+#include <format>
 
 #if defined(_WIN32)
-#include <format>
 #include <io.h>
 #endif
 
@@ -299,7 +300,12 @@ static offset_t tableFunc(const TableFuncInput& input, TableFuncOutput& output) 
 
 static std::unique_ptr<TableFuncBindData> bindFunc(main::ClientContext* context,
     const TableFuncBindInput* input) {
-    auto scanInput = dynamic_cast_checked<ExtraScanTableFuncBindInput*>(input->extraInput.get());
+    auto* scanInput = dynamic_cast<ExtraScanTableFuncBindInput*>(input->extraInput.get());
+    if (scanInput == nullptr) {
+        throw BinderException(
+            std::format("{} cannot be called directly. Use LOAD FROM or COPY FROM instead.",
+                ParallelCSVScan::name));
+    }
     bool detectedHeader = false;
 
     DialectOption detectedDialect;

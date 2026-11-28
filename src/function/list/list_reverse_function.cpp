@@ -23,10 +23,16 @@ struct ListReverse {
 
 static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& input) {
     auto scalarFunction = dynamic_cast_checked<ScalarFunction*>(input.definition);
-    const auto& resultType = input.arguments[0]->dataType;
     scalarFunction->execFunc =
         ScalarFunction::UnaryExecNestedTypeFunction<list_entry_t, list_entry_t, ListReverse>;
-    return FunctionBindData::getSimpleBindData(input.arguments, resultType.copy());
+    const auto& argType = input.arguments[0]->dataType;
+    if (argType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        std::vector<LogicalType> paramTypes;
+        paramTypes.push_back(LogicalType::LIST(LogicalType::INT64()));
+        return std::make_unique<FunctionBindData>(std::move(paramTypes),
+            LogicalType::LIST(LogicalType::INT64()));
+    }
+    return FunctionBindData::getSimpleBindData(input.arguments, argType.copy());
 }
 
 function_set ListReverseFunction::getFunctionSet() {

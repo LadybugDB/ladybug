@@ -26,8 +26,19 @@ static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& inp
             PropertiesFunction::name));
     }
     auto literalExpr = input.arguments[1]->constPtrCast<LiteralExpression>();
-    auto key = literalExpr->getValue().getValue<std::string>();
+    const auto& keyValue = literalExpr->getValue();
+    if (keyValue.isNull() || keyValue.getDataType().getLogicalTypeID() != LogicalTypeID::STRING) {
+        throw BinderException(
+            std::format("Expected non-null STRING literal as the second argument for {}().",
+                PropertiesFunction::name));
+    }
+    auto key = keyValue.getValue<std::string>();
     const auto& listType = input.arguments[0]->getDataType();
+    if (listType.getPhysicalType() != PhysicalTypeID::LIST &&
+        listType.getPhysicalType() != PhysicalTypeID::ARRAY) {
+        throw BinderException(
+            std::format("Cannot extract properties from {}.", listType.toString()));
+    }
     const auto& childType = ListType::getChildType(listType);
     struct_field_idx_t fieldIdx = 0;
     if (childType.getLogicalTypeID() == LogicalTypeID::NODE ||
@@ -67,6 +78,10 @@ static void execFunc(const std::vector<std::shared_ptr<common::ValueVector>>& pa
 
 static std::unique_ptr<FunctionBindData> singleArgBindFunc(const ScalarBindFuncInput& input) {
     const auto& structType = input.arguments[0]->getDataType();
+    if (structType.getPhysicalType() != PhysicalTypeID::STRUCT) {
+        throw BinderException(
+            std::format("Cannot extract properties from {}.", structType.toString()));
+    }
     auto numFields = StructType::getNumFields(structType);
     std::vector<StructField> resultFields;
     std::vector<struct_field_idx_t> fieldIndices;

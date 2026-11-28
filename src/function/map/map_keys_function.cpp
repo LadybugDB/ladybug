@@ -1,7 +1,9 @@
 #include "function/map/functions/map_keys_function.h"
 
+#include "common/exception/binder.h"
 #include "function/map/vector_map_functions.h"
 #include "function/scalar_function.h"
+#include <format>
 
 using namespace lbug::common;
 
@@ -9,7 +11,18 @@ namespace lbug {
 namespace function {
 
 static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& input) {
-    auto resultType = LogicalType::LIST(MapType::getKeyType(input.arguments[0]->dataType).copy());
+    const auto& argType = input.arguments[0]->dataType;
+    if (argType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        std::vector<LogicalType> paramTypes;
+        paramTypes.push_back(LogicalType::MAP(LogicalType::STRING(), LogicalType::STRING()));
+        return std::make_unique<FunctionBindData>(std::move(paramTypes),
+            LogicalType::LIST(LogicalType::STRING()));
+    }
+    if (argType.getLogicalTypeID() != LogicalTypeID::MAP) {
+        throw BinderException(std::format("{} expects a MAP argument, got {}.",
+            input.definition->name, argType.toString()));
+    }
+    auto resultType = LogicalType::LIST(MapType::getKeyType(argType).copy());
     return FunctionBindData::getSimpleBindData(input.arguments, resultType);
 }
 

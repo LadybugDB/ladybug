@@ -41,6 +41,11 @@ void ListUnique::operation(common::list_entry_t& input, int64_t& result,
 }
 
 static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& input) {
+    if (input.arguments[0]->getDataType().getLogicalTypeID() == LogicalTypeID::ANY) {
+        std::vector<LogicalType> paramTypes;
+        paramTypes.push_back(LogicalType::LIST(LogicalType::INT64()));
+        return std::make_unique<FunctionBindData>(std::move(paramTypes), LogicalType::INT64());
+    }
     return FunctionBindData::getSimpleBindData(input.arguments, LogicalType::INT64());
 }
 

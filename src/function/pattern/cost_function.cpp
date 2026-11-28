@@ -1,3 +1,4 @@
+#include "binder/expression/expression_util.h"
 #include "binder/expression/rel_expression.h"
 #include "common/exception/binder.h"
 #include "function/rewrite_function.h"
@@ -13,7 +14,10 @@ namespace function {
 static std::shared_ptr<Expression> rewriteFunc(const RewriteFunctionBindInput& input) {
     DASSERT(input.arguments.size() == 1);
     auto param = input.arguments[0].get();
-    DASSERT(param->getDataType().getLogicalTypeID() == LogicalTypeID::RECURSIVE_REL);
+    if (!ExpressionUtil::isRecursiveRelPattern(*param)) {
+        throw BinderException(
+            std::format("Cost function is not defined for {}", param->toString()));
+    }
     auto recursiveInfo = param->ptrCast<RelExpression>()->getRecursiveInfo();
     if (recursiveInfo->bindData->weightOutputExpr == nullptr) {
         throw BinderException(
