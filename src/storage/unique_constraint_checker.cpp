@@ -1,10 +1,7 @@
 #include "storage/unique_constraint_checker.h"
 
 #include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <limits>
-#include <unordered_set>
+#include <unordered_map>
 
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/constraint_catalog_entry.h"
@@ -14,16 +11,19 @@
 #include "common/data_chunk/data_chunk_state.h"
 #include "common/exception/runtime.h"
 #include "common/system_config.h"
-#include "common/types/int128_t.h"
-#include "common/types/interval_t.h"
 #include "common/types/types.h"
-#include "common/types/value/value.h"
 #include "common/vector/value_vector.h"
 #include "main/client_context.h"
 #include "storage/buffer_manager/memory_manager.h"
+#include "storage/index/art_index.h"
 #include "storage/local_storage/local_node_table.h"
+#include "storage/local_storage/local_rel_table.h"
 #include "storage/local_storage/local_storage.h"
 #include "storage/storage_manager.h"
+#include "storage/storage_utils.h"
+#include "storage/table/chunked_node_group.h"
+#include "storage/table/column_chunk_data.h"
+#include "storage/table/csr_chunked_node_group.h"
 #include "storage/table/csr_node_group.h"
 #include "storage/table/node_group_collection.h"
 #include "storage/table/node_table.h"
@@ -39,184 +39,670 @@ namespace storage {
 
 namespace {
 
-// Logical type tag first, so values of different (but physically identical) types never
-// collide, then a null flag, then the payload. Fixed-size payloads are raw bytes;
-// variable-size payloads are length-prefixed so concatenations stay unambiguous
-// (e.g. ['a,b'] vs ['a','b'], or {a:'x', b:'y, b: z'} vs {a:'x, b: y', b:'z'}).
-// FLOAT/DOUBLE normalize -0.0 to +0.0 to match Value::operator==; NaN payloads are kept
-// bit-exact (same-bits NaNs conflict, mirroring exact physical comparison).
-void appendUint16(std::string& out, uint16_t v) {
-    out.append(reinterpret_cast<const char*>(&v), sizeof(v));
+[[noreturn]] void throwDuplicateError(const std::string& constraintName) {
+    throw RuntimeException(
+        std::format("Unique constraint {} violated: duplicate key.", constraintName));
 }
 
-void appendUint64(std::string& out, uint64_t v) {
-    out.append(reinterpret_cast<const char*>(&v), sizeof(v));
-}
-
-void appendRawBytes(std::string& out, const void* data, size_t n) {
-    out.append(reinterpret_cast<const char*>(data), n);
-}
-
-void appendExactValue(std::string& out, const Value& value);
-
-void appendExactChildren(std::string& out, const Value& value) {
-    const auto count = value.getChildrenSize();
-    appendUint64(out, count);
-    for (auto i = 0u; i < count; i++) {
-        const auto* child = value.getChildValue(i);
-        if (child == nullptr || child->isNull()) {
-            out.push_back(0);
-            continue;
-        }
-        out.push_back(1);
-        appendExactValue(out, *child);
-    }
-}
-
-void appendExactValue(std::string& out, const Value& value) {
-    const auto& type = value.getDataType();
-    appendUint16(out, static_cast<uint16_t>(type.getLogicalTypeID()));
-    if (value.isNull()) {
-        out.push_back(0);
-        return;
-    }
-    out.push_back(1);
-    switch (type.getPhysicalType()) {
-    case PhysicalTypeID::BOOL: {
-        out.push_back(value.val.booleanVal ? 1 : 0);
-    } break;
-    case PhysicalTypeID::INT8: {
-        out.push_back(static_cast<char>(value.val.int8Val));
-    } break;
-    case PhysicalTypeID::INT16: {
-        appendRawBytes(out, &value.val.int16Val, sizeof(value.val.int16Val));
-    } break;
-    case PhysicalTypeID::INT32: {
-        appendRawBytes(out, &value.val.int32Val, sizeof(value.val.int32Val));
-    } break;
-    case PhysicalTypeID::INT64: {
-        appendRawBytes(out, &value.val.int64Val, sizeof(value.val.int64Val));
-    } break;
-    case PhysicalTypeID::INT128: {
-        appendRawBytes(out, &value.val.int128Val, sizeof(value.val.int128Val));
-    } break;
-    case PhysicalTypeID::UINT8: {
-        out.push_back(static_cast<char>(value.val.uint8Val));
-    } break;
-    case PhysicalTypeID::UINT16: {
-        appendRawBytes(out, &value.val.uint16Val, sizeof(value.val.uint16Val));
-    } break;
-    case PhysicalTypeID::UINT32: {
-        appendRawBytes(out, &value.val.uint32Val, sizeof(value.val.uint32Val));
-    } break;
-    case PhysicalTypeID::UINT64: {
-        appendRawBytes(out, &value.val.uint64Val, sizeof(value.val.uint64Val));
-    } break;
-    case PhysicalTypeID::UINT128: {
-        appendRawBytes(out, &value.val.uint128Val, sizeof(value.val.uint128Val));
-    } break;
-    case PhysicalTypeID::FLOAT:
-    case PhysicalTypeID::ALP_EXCEPTION_FLOAT: {
-        auto v = value.val.floatVal;
-        if (v == 0) {
-            v = 0.0f;
-        }
-        appendRawBytes(out, &v, sizeof(v));
-    } break;
-    case PhysicalTypeID::DOUBLE:
-    case PhysicalTypeID::ALP_EXCEPTION_DOUBLE: {
-        auto v = value.val.doubleVal;
-        if (v == 0) {
-            v = 0.0;
-        }
-        appendRawBytes(out, &v, sizeof(v));
-    } break;
-    case PhysicalTypeID::INTERVAL: {
-        // Serialize the total micros so that equal intervals (e.g. '1 month'
-        // and '30 days') share the same key, consistent with interval_t::operator==.
-        // Serializing raw (months, days, micros) would treat them as distinct.
-        const auto& iv = value.val.intervalVal;
-        const common::int128_t total =
-            common::int128_t(iv.months) * common::int128_t(common::Interval::MICROS_PER_MONTH) +
-            common::int128_t(iv.days) * common::int128_t(common::Interval::MICROS_PER_DAY) +
-            common::int128_t(iv.micros);
-        appendRawBytes(out, &total.low, sizeof(total.low));
-        appendRawBytes(out, &total.high, sizeof(total.high));
-    } break;
-    case PhysicalTypeID::INTERNAL_ID: {
-        const auto& id = value.val.internalIDVal;
-        appendRawBytes(out, &id.offset, sizeof(id.offset));
-        appendRawBytes(out, &id.tableID, sizeof(id.tableID));
-    } break;
-    case PhysicalTypeID::STRING:
-    case PhysicalTypeID::JSON: {
-        appendUint64(out, value.strVal.size());
-        out.append(value.strVal);
-    } break;
-    case PhysicalTypeID::LIST:
-    case PhysicalTypeID::ARRAY: {
-        appendExactChildren(out, value);
-    } break;
-    case PhysicalTypeID::STRUCT: {
-        // Field names disambiguate structs whose values coincide field-wise.
-        const auto& fields = StructType::getFields(type);
-        appendUint64(out, fields.size());
-        for (auto& field : fields) {
-            appendUint64(out, field.getName().size());
-            out.append(field.getName());
-        }
-        appendExactChildren(out, value);
-    } break;
-    default: {
-        // MAP materializes through the LIST/STRUCT cases above; NODE/REL/POINTER/ANY can
-        // never be stored property values. Fall back to the display form rather than
-        // failing closed on exotic extension types.
-        appendUint64(out, value.toString().size());
-        out.append(value.toString());
-    } break;
-    }
-}
-
-// Internal-ID bytes identical to what appendExactValue emits for an INTERNAL_ID value,
-// so scan-side SRC keys (built from the bound offset) match insert-side SRC keys (built
-// from the bound node-ID vector).
-void appendNodeIDBytes(std::string& out, offset_t offset, table_id_t tableID) {
-    appendUint16(out, static_cast<uint16_t>(LogicalTypeID::INTERNAL_ID));
-    out.push_back(1);
-    appendRawBytes(out, &offset, sizeof(offset));
-    appendRawBytes(out, &tableID, sizeof(tableID));
-}
-
-bool rowIsNull(const std::vector<ValueVector*>& vectors, sel_t pos) {
+bool encodeRowKey(const std::vector<ValueVector*>& vectors, sel_t pos, std::vector<uint8_t>& out) {
+    out.clear();
     for (auto* vec : vectors) {
-        if (vec->isNull(pos)) {
+        if (!ArtKey::appendExactKeyPart(out, vec, pos)) {
+            return false;
+        }
+    }
+    return !out.empty();
+}
+
+std::vector<ValueVector*> gatherInsertKeyVectors(
+    const std::vector<UniqueConstraintChecker::ResolvedPart>& parts,
+    const std::string& constraintName, [[maybe_unused]] bool isRel,
+    const std::vector<ValueVector*>& propertyVectors, const ValueVector* srcNodeIDVector,
+    const ValueVector* dstNodeIDVector) {
+    using ResolvedPart = UniqueConstraintChecker::ResolvedPart;
+    std::vector<ValueVector*> keyVectors;
+    keyVectors.reserve(parts.size());
+    for (const auto& part : parts) {
+        if (part.kind == ResolvedPart::Kind::SRC) {
+            DASSERT(isRel);
+            keyVectors.push_back(const_cast<ValueVector*>(srcNodeIDVector));
+        } else if (part.kind == ResolvedPart::Kind::DST) {
+            DASSERT(isRel);
+            keyVectors.push_back(const_cast<ValueVector*>(dstNodeIDVector));
+        } else {
+            if (part.propertyPosition >= propertyVectors.size()) {
+                throw RuntimeException(
+                    std::format("Unique constraint {} internal error: insert state has {} vectors.",
+                        constraintName, propertyVectors.size()));
+            }
+            keyVectors.push_back(propertyVectors[part.propertyPosition]);
+        }
+    }
+    return keyVectors;
+}
+
+bool hasNullEndpoint(const ValueVector* srcNodeIDVector, const ValueVector* dstNodeIDVector) {
+    if (srcNodeIDVector != nullptr) {
+        DASSERT(srcNodeIDVector->state->getSelVector().getSelSize() == 1);
+        if (srcNodeIDVector->isNull(srcNodeIDVector->state->getSelVector()[0])) {
+            return true;
+        }
+    }
+    if (dstNodeIDVector != nullptr) {
+        DASSERT(dstNodeIDVector->state->getSelVector().getSelSize() == 1);
+        if (dstNodeIDVector->isNull(dstNodeIDVector->state->getSelVector()[0])) {
             return true;
         }
     }
     return false;
 }
 
-std::string buildKeyFromRow(const std::vector<ValueVector*>& vectors, sel_t pos) {
-    std::string key;
-    for (auto* vec : vectors) {
-        auto val = vec->getAsValue(pos);
-        appendExactValue(key, *val);
+void scanNodeGroupsIntoArt(transaction::Transaction* transaction, NodeTable* table,
+    node_group_idx_t numGroups, const std::function<NodeGroup*(node_group_idx_t)>& getGroup,
+    TableScanSource source, const std::vector<column_id_t>& columnIDs,
+    const std::vector<ValueVector*>& outVectors, std::shared_ptr<DataChunkState> chunkState,
+    ArtPrimaryKeyIndex& art, const std::string& constraintName, bool failOnDuplicate) {
+    auto scanState = std::make_unique<NodeTableScanState>(nullptr, outVectors, chunkState);
+    scanState->setToTable(transaction, table, columnIDs, {});
+    scanState->source = source;
+    std::vector<uint8_t> keyBuf;
+    keyBuf.reserve(columnIDs.size() * 8);
+    for (node_group_idx_t groupIdx = 0; groupIdx < numGroups; groupIdx++) {
+        auto* group = getGroup(groupIdx);
+        if (group == nullptr || group->getNumChunkedGroups() == 0) {
+            continue;
+        }
+        scanState->nodeGroup = group;
+        scanState->nodeGroupIdx = groupIdx;
+        group->initializeScanState(transaction, *scanState);
+        while (true) {
+            const auto res = group->scan(transaction, *scanState);
+            if (res == NODE_GROUP_SCAN_EMPTY_RESULT) {
+                break;
+            }
+            const auto& sel = chunkState->getSelVector();
+            for (auto s = 0u; s < sel.getSelSize(); s++) {
+                const auto pos = sel[s];
+                if (!encodeRowKey(outVectors, pos, keyBuf)) {
+                    continue;
+                }
+                if (!art.insertUniqueKey(keyBuf) && failOnDuplicate) {
+                    throwDuplicateError(constraintName);
+                }
+            }
+        }
     }
-    return key;
 }
 
-void throwDuplicateError(const std::string& constraintName) {
-    throw RuntimeException(
-        std::format("Unique constraint {} violated: duplicate key.", constraintName));
+void scanNodeTableIntoArt(transaction::Transaction* transaction, NodeTable* table,
+    const std::vector<UniqueConstraintChecker::ResolvedPart>& parts, MemoryManager* mm,
+    ArtPrimaryKeyIndex& art, const std::string& constraintName, bool includeUncommitted,
+    bool failOnDuplicate) {
+    std::vector<column_id_t> columnIDs;
+    std::vector<LogicalType> columnTypes;
+    columnIDs.reserve(parts.size());
+    columnTypes.reserve(parts.size());
+    for (const auto& part : parts) {
+        DASSERT(part.kind == UniqueConstraintChecker::ResolvedPart::Kind::PROPERTY);
+        columnIDs.push_back(part.scanColumnID);
+        columnTypes.push_back(table->getColumn(part.scanColumnID).getDataType().copy());
+    }
+    auto chunk = Table::constructDataChunk(mm, std::move(columnTypes));
+    std::vector<ValueVector*> outVectors;
+    outVectors.reserve(chunk.valueVectors.size());
+    for (auto& vec : chunk.valueVectors) {
+        outVectors.push_back(vec.get());
+    }
+    scanNodeGroupsIntoArt(
+        transaction, table, table->getNumNodeGroups(),
+        [&](node_group_idx_t idx) { return table->getNodeGroup(idx); }, TableScanSource::COMMITTED,
+        columnIDs, outVectors, chunk.state, art, constraintName, failOnDuplicate);
+    if (!includeUncommitted || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    if (auto* localTable = transaction->getLocalStorage()->getLocalTable(*table)) {
+        auto& localNodeTable = localTable->cast<LocalNodeTable>();
+        auto& localGroups = localNodeTable.getNodeGroups();
+        // LocalNodeTable stores columns positionally; map each storage columnID to its local idx.
+        const auto& localColMap = localNodeTable.getColumnIDs();
+        std::vector<column_id_t> localColumnIDs;
+        localColumnIDs.reserve(columnIDs.size());
+        for (const auto colID : columnIDs) {
+            const auto it = std::find(localColMap.begin(), localColMap.end(), colID);
+            if (it == localColMap.end()) {
+                return;
+            }
+            localColumnIDs.push_back(
+                static_cast<column_id_t>(std::distance(localColMap.begin(), it)));
+        }
+        scanNodeGroupsIntoArt(
+            transaction, table, localGroups.getNumNodeGroups(),
+            [&](node_group_idx_t idx) { return localGroups.getNodeGroup(idx); },
+            TableScanSource::UNCOMMITTED, localColumnIDs, outVectors, chunk.state, art,
+            constraintName, failOnDuplicate);
+    }
+}
+
+void scanRelPairIntoArt(main::ClientContext* context, transaction::Transaction* transaction,
+    RelTable* pairTable, const std::vector<UniqueConstraintChecker::ResolvedPart>& parts,
+    ArtPrimaryKeyIndex& art, const std::string& constraintName, bool includeUncommitted,
+    bool failOnDuplicate) {
+    using ResolvedPart = UniqueConstraintChecker::ResolvedPart;
+    auto mm = MemoryManager::Get(*context);
+    auto storageManager = StorageManager::Get(*context);
+    auto* groupEntry = Catalog::Get(*context)
+                           ->getTableCatalogEntry(transaction, pairTable->getRelGroupID())
+                           ->ptrCast<RelGroupCatalogEntry>();
+    const auto& storedDirections = groupEntry->getRelDataDirections();
+    const auto scanDirection = std::find(storedDirections.begin(), storedDirections.end(),
+                                   RelDataDirection::FWD) != storedDirections.end() ?
+                                   RelDataDirection::FWD :
+                                   RelDataDirection::BWD;
+    const auto boundIsSrc = scanDirection == RelDataDirection::FWD;
+    const auto boundTableID =
+        boundIsSrc ? pairTable->getFromNodeTableID() : pairTable->getToNodeTableID();
+    auto* boundNodeTable = storageManager->getTable(boundTableID)->ptrCast<NodeTable>();
+
+    std::vector<column_id_t> scanColumnIDs;
+    std::vector<int64_t> scanIdx;
+    scanIdx.reserve(parts.size());
+    for (const auto& part : parts) {
+        if (part.kind == ResolvedPart::Kind::SRC) {
+            scanIdx.push_back(-1);
+            continue;
+        }
+        scanIdx.push_back(static_cast<int64_t>(scanColumnIDs.size()));
+        scanColumnIDs.push_back(part.scanColumnID);
+    }
+    std::vector<LogicalType> columnTypes;
+    columnTypes.reserve(scanColumnIDs.size());
+    for (auto columnID : scanColumnIDs) {
+        columnTypes.push_back(pairTable->getColumn(columnID, scanDirection)->getDataType().copy());
+    }
+    auto chunk = Table::constructDataChunk(mm, std::move(columnTypes));
+    std::vector<ValueVector*> outVectors;
+    outVectors.reserve(chunk.valueVectors.size());
+    for (auto& vec : chunk.valueVectors) {
+        outVectors.push_back(vec.get());
+    }
+    auto boundState = std::make_shared<DataChunkState>();
+    auto boundVector = std::make_unique<ValueVector>(LogicalType::INTERNAL_ID(), mm, boundState);
+    auto outState = chunk.state;
+    auto scanState =
+        std::make_unique<RelTableScanState>(*mm, boundVector.get(), outVectors, outState);
+    scanState->setToTable(transaction, pairTable, scanColumnIDs, {}, scanDirection);
+    if (!includeUncommitted) {
+        scanState->localTableScanState.reset();
+    }
+    scanState->packedMultiParentScan = true;
+    const auto numBoundNodes = boundNodeTable->getNumTotalRows(transaction);
+    auto nextOffset = 0u;
+    std::vector<uint8_t> keyBuf;
+    keyBuf.reserve(parts.size() * 8);
+
+    auto emitRowKey = [&](sel_t pos, offset_t parentOffset) {
+        keyBuf.clear();
+        for (auto j = 0u; j < parts.size(); j++) {
+            if (parts[j].kind == ResolvedPart::Kind::SRC) {
+                ArtKey::appendNodeIDKeyPart(keyBuf, nodeID_t{parentOffset, boundTableID});
+                continue;
+            }
+            if (!ArtKey::appendExactKeyPart(keyBuf, outVectors[scanIdx[j]], pos)) {
+                return;
+            }
+        }
+        if (keyBuf.empty()) {
+            return;
+        }
+        if (!art.insertUniqueKey(keyBuf) && failOnDuplicate) {
+            throwDuplicateError(constraintName);
+        }
+    };
+
+    while (nextOffset < numBoundNodes) {
+        const auto batchSize =
+            std::min<row_idx_t>(DEFAULT_VECTOR_CAPACITY, numBoundNodes - nextOffset);
+        boundVector->state->setToUnflat();
+        boundVector->state->getSelVectorUnsafe().setToUnfiltered(batchSize);
+        for (auto i = 0u; i < batchSize; i++) {
+            boundVector->setValue<nodeID_t>(i, nodeID_t{nextOffset + i, boundTableID});
+        }
+        nextOffset += batchSize;
+        pairTable->initScanState(transaction, *scanState);
+        while (pairTable->scan(transaction, *scanState)) {
+            const auto& sel = scanState->outState->getSelVector();
+            const auto& boundSel = boundVector->state->getSelVector();
+            const auto boundSelSize = boundSel.getSelSize();
+            if (boundSelSize > 1) {
+                const auto& childOffsets = scanState->packedChildOffsets;
+                DASSERT(childOffsets.size() == size_t(boundSelSize) + 1);
+                for (auto p = 0u; p < static_cast<uint32_t>(boundSelSize); ++p) {
+                    const auto parentOffset = boundVector->readNodeOffset(boundSel[p]);
+                    for (auto r = childOffsets[p]; r < childOffsets[p + 1]; ++r) {
+                        emitRowKey(sel[r], parentOffset);
+                    }
+                }
+            } else {
+                const auto parentOffset = boundVector->readNodeOffset(boundSel[0]);
+                for (auto s = 0u; s < sel.getSelSize(); s++) {
+                    emitRowKey(sel[s], parentOffset);
+                }
+            }
+        }
+        scanState->restoreBoundNodeBatch();
+        scanState->releaseScanPin();
+    }
 }
 
 } // namespace
 
+void RelDetachDeleteConstraintHelper::init(main::ClientContext* clientContext, RelTable* relTable,
+    RelDataDirection direction, std::shared_ptr<DataChunkState> outChunkState) {
+    specs.clear();
+    extraColumnIDs.clear();
+    extraVectors.clear();
+    if (clientContext == nullptr) {
+        return;
+    }
+    auto* transaction = transaction::Transaction::Get(*clientContext);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* catalog = Catalog::Get(*clientContext);
+    const auto groupID = relTable->getRelGroupID();
+    auto constraints = catalog->getConstraintEntries(transaction, groupID);
+    if (constraints.empty()) {
+        return;
+    }
+    context = clientContext;
+    storageManager = StorageManager::Get(*clientContext);
+    auto* mm = MemoryManager::Get(*clientContext);
+    auto* groupEntry = catalog->getTableCatalogEntry(transaction, groupID);
+
+    std::unordered_map<column_id_t, int64_t> colToExtraIdx;
+    for (auto* constraint : constraints) {
+        ConstraintSpec spec;
+        spec.constraintOID = constraint->getOID();
+        spec.constraintName = constraint->getConstraintName();
+        spec.parts = UniqueConstraintChecker::resolveParts(groupEntry, constraint);
+        spec.extraVectorIdx.reserve(spec.parts.size());
+        for (const auto& part : spec.parts) {
+            if (part.kind != UniqueConstraintChecker::ResolvedPart::Kind::PROPERTY) {
+                spec.extraVectorIdx.push_back(-1);
+                continue;
+            }
+            auto [it, inserted] = colToExtraIdx.emplace(part.scanColumnID,
+                static_cast<int64_t>(extraColumnIDs.size()));
+            if (inserted) {
+                extraColumnIDs.push_back(part.scanColumnID);
+                auto colType =
+                    relTable->getColumn(part.scanColumnID, direction)->getDataType().copy();
+                extraVectors.push_back(
+                    std::make_unique<ValueVector>(std::move(colType), mm, outChunkState));
+            }
+            spec.extraVectorIdx.push_back(it->second);
+        }
+        specs.push_back(std::move(spec));
+    }
+}
+
+void RelDetachDeleteConstraintHelper::appendScanColumnsAndVectors(
+    std::vector<column_id_t>& columnIDs, std::vector<ValueVector*>& outVectors) const {
+    for (auto i = 0u; i < extraColumnIDs.size(); ++i) {
+        columnIDs.push_back(extraColumnIDs[i]);
+        outVectors.push_back(extraVectors[i].get());
+    }
+}
+
+void RelDetachDeleteConstraintHelper::recordDeletedEdge(const ValueVector& boundNodeIDVector,
+    const ValueVector& nbrNodeIDVector, sel_t edgePos, RelDataDirection direction) const {
+    if (specs.empty() || context == nullptr) {
+        return;
+    }
+    auto* transaction = transaction::Transaction::Get(*context);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* localStorage = transaction->getLocalStorage();
+    const auto boundPos = boundNodeIDVector.state->getSelVector()[0];
+    if (boundNodeIDVector.isNull(boundPos) || nbrNodeIDVector.isNull(edgePos)) {
+        return;
+    }
+    const auto boundID = boundNodeIDVector.getValue<nodeID_t>(boundPos);
+    const auto nbrID = nbrNodeIDVector.getValue<nodeID_t>(edgePos);
+    const auto srcID = direction == RelDataDirection::FWD ? boundID : nbrID;
+    const auto dstID = direction == RelDataDirection::FWD ? nbrID : boundID;
+
+    std::vector<uint8_t> keyBuf;
+    for (const auto& spec : specs) {
+        keyBuf.clear();
+        bool hasNull = false;
+        for (auto j = 0u; j < spec.parts.size(); ++j) {
+            const auto& part = spec.parts[j];
+            if (part.kind == UniqueConstraintChecker::ResolvedPart::Kind::SRC) {
+                ArtKey::appendNodeIDKeyPart(keyBuf, srcID);
+            } else if (part.kind == UniqueConstraintChecker::ResolvedPart::Kind::DST) {
+                ArtKey::appendNodeIDKeyPart(keyBuf, dstID);
+            } else {
+                if (!ArtKey::appendExactKeyPart(keyBuf, extraVectors[spec.extraVectorIdx[j]].get(),
+                        edgePos)) {
+                    hasNull = true;
+                    break;
+                }
+            }
+        }
+        if (!hasNull && !keyBuf.empty()) {
+            auto* committedArt =
+                localStorage->getEffectiveConstraintIndex(storageManager, spec.constraintOID);
+            localStorage->recordConstraintDelete(storageManager, spec.constraintOID,
+                spec.constraintName, committedArt, keyBuf);
+        }
+    }
+}
+
+NodeDeleteConstraintHelper::NodeDeleteConstraintHelper() = default;
+NodeDeleteConstraintHelper::~NodeDeleteConstraintHelper() = default;
+NodeDeleteConstraintHelper::NodeDeleteConstraintHelper(
+    NodeDeleteConstraintHelper&&) noexcept = default;
+NodeDeleteConstraintHelper& NodeDeleteConstraintHelper::operator=(
+    NodeDeleteConstraintHelper&&) noexcept = default;
+
+void NodeDeleteConstraintHelper::init(main::ClientContext* clientContext, NodeTable* nodeTable) {
+    specs.clear();
+    uniqueColIDs.clear();
+    outVectors.clear();
+    chunk.reset();
+    nodeIDVec.reset();
+    committedScanState.reset();
+    localScanState.reset();
+    localScanStateInitialized = false;
+    table = nullptr;
+    storageManager = nullptr;
+    tableID = INVALID_TABLE_ID;
+    if (clientContext == nullptr || nodeTable == nullptr) {
+        return;
+    }
+    auto* transaction = transaction::Transaction::Get(*clientContext);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* catalog = Catalog::Get(*clientContext);
+    const auto tid = nodeTable->getTableID();
+    auto constraints = catalog->getConstraintEntries(transaction, tid);
+    if (constraints.empty()) {
+        return;
+    }
+    table = nodeTable;
+    tableID = tid;
+    storageManager = StorageManager::Get(*clientContext);
+    auto* mm = MemoryManager::Get(*clientContext);
+    auto* tableEntry = catalog->getTableCatalogEntry(transaction, tid);
+
+    std::unordered_map<column_id_t, idx_t> colToIdx;
+    specs.reserve(constraints.size());
+    for (auto* constraint : constraints) {
+        const auto parts = UniqueConstraintChecker::resolveParts(tableEntry, constraint);
+        Spec spec;
+        spec.constraintOID = constraint->getOID();
+        spec.constraintName = constraint->getConstraintName();
+        spec.partIndices.reserve(parts.size());
+        for (const auto& part : parts) {
+            DASSERT(part.kind == UniqueConstraintChecker::ResolvedPart::Kind::PROPERTY);
+            auto [it, inserted] = colToIdx.emplace(part.scanColumnID, uniqueColIDs.size());
+            if (inserted) {
+                uniqueColIDs.push_back(part.scanColumnID);
+            }
+            spec.partIndices.push_back(it->second);
+        }
+        specs.push_back(std::move(spec));
+    }
+
+    std::vector<LogicalType> colTypes;
+    colTypes.reserve(uniqueColIDs.size());
+    for (auto colID : uniqueColIDs) {
+        colTypes.push_back(nodeTable->getColumn(colID).getDataType().copy());
+    }
+    chunk.emplace(Table::constructDataChunk(mm, std::move(colTypes)));
+    chunk->state->setToFlat();
+    chunk->state->getSelVectorUnsafe().setToUnfiltered(1);
+    outVectors.reserve(chunk->valueVectors.size());
+    for (auto& vec : chunk->valueVectors) {
+        outVectors.push_back(vec.get());
+    }
+    nodeIDVec = std::make_unique<ValueVector>(LogicalType::INTERNAL_ID(), mm, chunk->state);
+    committedScanState =
+        std::make_unique<NodeTableScanState>(nodeIDVec.get(), outVectors, chunk->state);
+    committedScanState->setToTable(transaction, nodeTable, uniqueColIDs, {});
+    keyBuf.reserve(uniqueColIDs.size() * 8);
+}
+
+void NodeDeleteConstraintHelper::captureNode(const transaction::Transaction* transaction,
+    offset_t nodeOffset, UniqueConstraintChecker::PendingDeleteKeys& out) {
+    if (specs.empty() || table == nullptr) {
+        return;
+    }
+    out.storageManager = storageManager;
+    nodeIDVec->setValue<nodeID_t>(0, nodeID_t{nodeOffset, tableID});
+    NodeTableScanState* scanState = committedScanState.get();
+    if (transaction->isUnCommitted(*table, nodeOffset)) {
+        if (!localScanStateInitialized) {
+            auto* localTable = transaction->getLocalStorage()->getLocalTable(*table);
+            if (localTable == nullptr) {
+                return;
+            }
+            const auto& localColMap = localTable->cast<LocalNodeTable>().getColumnIDs();
+            std::vector<column_id_t> localColIDs = uniqueColIDs;
+            for (auto& colID : localColIDs) {
+                const auto it = std::find(localColMap.begin(), localColMap.end(), colID);
+                if (it == localColMap.end()) {
+                    return;
+                }
+                colID = static_cast<column_id_t>(std::distance(localColMap.begin(), it));
+            }
+            localScanState =
+                std::make_unique<NodeTableScanState>(nodeIDVec.get(), outVectors, chunk->state);
+            localScanState->setToTable(transaction, table, localColIDs, {});
+            localScanStateInitialized = true;
+        }
+        scanState = localScanState.get();
+    }
+    table->initScanState(const_cast<transaction::Transaction*>(transaction), *scanState, tableID,
+        nodeOffset);
+    if (!table->lookup<true>(transaction, *scanState)) {
+        return;
+    }
+    for (const auto& spec : specs) {
+        keyBuf.clear();
+        bool hasNull = false;
+        for (auto idx : spec.partIndices) {
+            if (!ArtKey::appendExactKeyPart(keyBuf, outVectors[idx], 0)) {
+                hasNull = true;
+                break;
+            }
+        }
+        if (!hasNull && !keyBuf.empty()) {
+            out.entries.push_back(UniqueConstraintChecker::PendingDeleteKeys::Entry{
+                spec.constraintOID, spec.constraintName, keyBuf});
+        }
+    }
+}
+
+RelDeleteConstraintHelper::RelDeleteConstraintHelper() = default;
+RelDeleteConstraintHelper::~RelDeleteConstraintHelper() = default;
+RelDeleteConstraintHelper::RelDeleteConstraintHelper(
+    RelDeleteConstraintHelper&&) noexcept = default;
+RelDeleteConstraintHelper& RelDeleteConstraintHelper::operator=(
+    RelDeleteConstraintHelper&&) noexcept = default;
+
+void RelDeleteConstraintHelper::init(main::ClientContext* clientContext, RelTable* table) {
+    specs.clear();
+    uniquePropCols.clear();
+    uniquePropPositions.clear();
+    propVectors.clear();
+    propChunk.reset();
+    committedLookupState.reset();
+    localLookupState.reset();
+    relTable = nullptr;
+    storageManager = nullptr;
+    if (clientContext == nullptr || table == nullptr) {
+        return;
+    }
+    auto* transaction = transaction::Transaction::Get(*clientContext);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* catalog = Catalog::Get(*clientContext);
+    const auto groupID = table->getRelGroupID();
+    auto constraints = catalog->getConstraintEntries(transaction, groupID);
+    if (constraints.empty()) {
+        return;
+    }
+    relTable = table;
+    storageManager = StorageManager::Get(*clientContext);
+    auto* mm = MemoryManager::Get(*clientContext);
+    auto* groupEntry = catalog->getTableCatalogEntry(transaction, groupID);
+
+    std::unordered_map<column_id_t, idx_t> colToIdx;
+    specs.reserve(constraints.size());
+    for (auto* constraint : constraints) {
+        Spec spec;
+        spec.constraintOID = constraint->getOID();
+        spec.constraintName = constraint->getConstraintName();
+        spec.parts = UniqueConstraintChecker::resolveParts(groupEntry, constraint);
+        spec.propIdx.reserve(spec.parts.size());
+        for (const auto& part : spec.parts) {
+            if (part.kind != UniqueConstraintChecker::ResolvedPart::Kind::PROPERTY) {
+                spec.propIdx.push_back(-1);
+                continue;
+            }
+            auto [it, inserted] = colToIdx.emplace(part.scanColumnID, uniquePropCols.size());
+            if (inserted) {
+                uniquePropCols.push_back(part.scanColumnID);
+                uniquePropPositions.push_back(part.propertyPosition);
+            }
+            spec.propIdx.push_back(static_cast<int64_t>(it->second));
+        }
+        specs.push_back(std::move(spec));
+    }
+    keyBuf.reserve(16 + uniquePropCols.size() * 8);
+    if (uniquePropCols.empty()) {
+        return;
+    }
+
+    std::vector<LogicalType> propTypes;
+    std::vector<column_id_t> localColIDs;
+    std::vector<const Column*> committedColumns;
+    propTypes.reserve(uniquePropCols.size());
+    localColIDs.reserve(uniquePropCols.size());
+    committedColumns.reserve(uniquePropCols.size());
+    for (auto i = 0u; i < uniquePropCols.size(); ++i) {
+        const auto* col = table->getColumn(uniquePropCols[i], RelDataDirection::FWD);
+        propTypes.push_back(col->getDataType().copy());
+        committedColumns.push_back(col);
+        localColIDs.push_back(
+            static_cast<column_id_t>(LOCAL_REL_ID_COLUMN_ID + uniquePropPositions[i]));
+    }
+    propChunk.emplace(Table::constructDataChunk(mm, std::move(propTypes)));
+    propChunk->state->setToFlat();
+    propChunk->state->getSelVectorUnsafe().setToUnfiltered(1);
+    propVectors.reserve(propChunk->valueVectors.size());
+    for (auto& vec : propChunk->valueVectors) {
+        propVectors.push_back(vec.get());
+    }
+
+    committedLookupState = std::make_unique<TableScanState>(nullptr, propVectors, propChunk->state);
+    committedLookupState->columnIDs = uniquePropCols;
+    committedLookupState->columns = std::move(committedColumns);
+    committedLookupState->nodeGroupScanState =
+        std::make_unique<NodeGroupScanState>(uniquePropCols.size());
+
+    localLookupState = std::make_unique<TableScanState>(nullptr, propVectors, propChunk->state);
+    localLookupState->columnIDs = std::move(localColIDs);
+    localLookupState->nodeGroupScanState =
+        std::make_unique<NodeGroupScanState>(uniquePropCols.size());
+}
+
+void RelDeleteConstraintHelper::emitFromVectors(nodeID_t srcID, nodeID_t dstID,
+    UniqueConstraintChecker::PendingDeleteKeys& out) {
+    out.storageManager = storageManager;
+    for (const auto& spec : specs) {
+        keyBuf.clear();
+        bool hasNull = false;
+        for (auto j = 0u; j < spec.parts.size(); ++j) {
+            const auto& part = spec.parts[j];
+            if (part.kind == UniqueConstraintChecker::ResolvedPart::Kind::SRC) {
+                ArtKey::appendNodeIDKeyPart(keyBuf, srcID);
+            } else if (part.kind == UniqueConstraintChecker::ResolvedPart::Kind::DST) {
+                ArtKey::appendNodeIDKeyPart(keyBuf, dstID);
+            } else {
+                if (!ArtKey::appendExactKeyPart(keyBuf, propVectors[spec.propIdx[j]], 0)) {
+                    hasNull = true;
+                    break;
+                }
+            }
+        }
+        if (!hasNull && !keyBuf.empty()) {
+            out.entries.push_back(UniqueConstraintChecker::PendingDeleteKeys::Entry{
+                spec.constraintOID, spec.constraintName, keyBuf});
+        }
+    }
+}
+
+void RelDeleteConstraintHelper::captureEndpointOnly(nodeID_t srcID, nodeID_t dstID,
+    UniqueConstraintChecker::PendingDeleteKeys& out) {
+    if (specs.empty()) {
+        return;
+    }
+    DASSERT(uniquePropCols.empty());
+    emitFromVectors(srcID, dstID, out);
+}
+
+void RelDeleteConstraintHelper::captureCommittedRow(const transaction::Transaction* transaction,
+    const CSRNodeGroup& csrNodeGroup, CSRNodeGroupScanSource source, row_idx_t rowIdxInGroup,
+    nodeID_t srcID, nodeID_t dstID, UniqueConstraintChecker::PendingDeleteKeys& out) {
+    if (specs.empty()) {
+        return;
+    }
+    if (uniquePropCols.empty()) {
+        emitFromVectors(srcID, dstID, out);
+        return;
+    }
+    if (csrNodeGroup.lookupRow(transaction, source, rowIdxInGroup, *committedLookupState,
+            *committedLookupState->nodeGroupScanState, 0)) {
+        emitFromVectors(srcID, dstID, out);
+    }
+}
+
+void RelDeleteConstraintHelper::captureLocalRow(const transaction::Transaction* transaction,
+    offset_t relOffset, nodeID_t srcID, nodeID_t dstID,
+    UniqueConstraintChecker::PendingDeleteKeys& out) {
+    if (specs.empty()) {
+        return;
+    }
+    if (uniquePropCols.empty()) {
+        emitFromVectors(srcID, dstID, out);
+        return;
+    }
+    auto* localTable = transaction->getLocalStorage()->getLocalTable(*relTable);
+    if (localTable == nullptr) {
+        return;
+    }
+    auto& localRelTable = localTable->cast<LocalRelTable>();
+    const auto localRow =
+        static_cast<row_idx_t>(relOffset - StorageConstants::MAX_NUM_ROWS_IN_TABLE);
+    auto& localNodeGroup = localRelTable.getLocalNodeGroup();
+    if (localRow >= localNodeGroup.getNumRows()) {
+        return;
+    }
+    localLookupState->rowIdxVector->setValue<row_idx_t>(0, localRow);
+    if (localNodeGroup.lookup(&transaction::DUMMY_TRANSACTION, *localLookupState)) {
+        emitFromVectors(srcID, dstID, out);
+    }
+}
+
 std::vector<UniqueConstraintChecker::ResolvedPart> UniqueConstraintChecker::resolveParts(
     TableCatalogEntry* tableEntry, const std::vector<property_id_t>& propertyIDs) {
     std::vector<ResolvedPart> parts;
-    // Insert-state vectors are positionally aligned with the table's current property list
-    // (unlike storage column IDs, positions have no gaps after DROP COLUMN).
     const auto properties = tableEntry->getProperties();
     for (auto propertyID : propertyIDs) {
         if (propertyID == ConstraintCatalogEntry::SRC_ENDPOINT_ID) {
@@ -252,326 +738,92 @@ std::vector<UniqueConstraintChecker::ResolvedPart> UniqueConstraintChecker::reso
     return resolveParts(tableEntry, constraint->getPropertyIDs());
 }
 
-std::optional<std::string> UniqueConstraintChecker::buildKey(const std::vector<ResolvedPart>& parts,
-    const std::vector<ValueVector*>& keyVectors) {
-    DASSERT(!parts.empty() && parts.size() == keyVectors.size());
-    std::string key;
-    for (auto i = 0u; i < parts.size(); i++) {
-        auto* vec = keyVectors[i];
-        if (vec == nullptr) {
-            return std::nullopt;
-        }
-        DASSERT(vec->state->getSelVector().getSelSize() == 1);
-        const auto p = vec->state->getSelVector()[0];
-        if (vec->isNull(p)) {
-            return std::nullopt;
-        }
-        auto val = vec->getAsValue(p);
-        appendExactValue(key, *val);
-    }
-    return key;
-}
-
-static void scanNodeGroups(transaction::Transaction* transaction, NodeTable* table,
-    node_group_idx_t numGroups, const std::function<NodeGroup*(node_group_idx_t)>& getGroup,
-    TableScanSource source, const std::vector<column_id_t>& columnIDs,
-    const std::vector<ValueVector*>& outVectors, std::shared_ptr<DataChunkState> chunkState,
-    const std::function<void(std::string&&)>& onKey, bool* stopFlag) {
-    auto scanState = std::make_unique<NodeTableScanState>(nullptr, outVectors, chunkState);
-    scanState->setToTable(transaction, table, columnIDs, {});
-    scanState->source = source;
-    for (node_group_idx_t groupIdx = 0; groupIdx < numGroups; groupIdx++) {
-        if (*stopFlag) {
-            return;
-        }
-        auto* group = getGroup(groupIdx);
-        if (group == nullptr || group->getNumChunkedGroups() == 0) {
-            continue;
-        }
-        scanState->nodeGroup = group;
-        scanState->nodeGroupIdx = groupIdx;
-        group->initializeScanState(transaction, *scanState);
-        while (true) {
-            const auto res = group->scan(transaction, *scanState);
-            if (res == NODE_GROUP_SCAN_EMPTY_RESULT) {
-                break;
-            }
-            // Rows are written densely from position 0; visibility (deleted rows, own
-            // uncommitted state) is expressed through the output selection vector.
-            const auto& sel = chunkState->getSelVector();
-            for (auto s = 0u; s < sel.getSelSize(); s++) {
-                const auto pos = sel[s];
-                if (rowIsNull(outVectors, pos)) {
-                    continue;
-                }
-                onKey(buildKeyFromRow(outVectors, pos));
-                if (*stopFlag) {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-static void scanCommittedAndLocalNodeKeys(transaction::Transaction* transaction, NodeTable* table,
-    const std::vector<column_id_t>& columnIDs, MemoryManager* mm,
-    const std::function<void(std::string&&)>& onKey, bool* stopFlag) {
-    std::vector<LogicalType> columnTypes;
-    for (auto columnID : columnIDs) {
-        columnTypes.push_back(table->getColumn(columnID).getDataType().copy());
-    }
-    auto chunk = Table::constructDataChunk(mm, std::move(columnTypes));
-    std::vector<ValueVector*> outVectors;
-    for (auto& vec : chunk.valueVectors) {
-        outVectors.push_back(vec.get());
-    }
-    scanNodeGroups(
-        transaction, table, table->getNumNodeGroups(),
-        [&](node_group_idx_t idx) { return table->getNodeGroup(idx); }, TableScanSource::COMMITTED,
-        columnIDs, outVectors, chunk.state, onKey, stopFlag);
-    if (*stopFlag) {
-        return;
-    }
-    if (auto* localTable = transaction->getLocalStorage()->getLocalTable(*table)) {
-        auto& localGroups = localTable->cast<LocalNodeTable>().getNodeGroups();
-        scanNodeGroups(
-            transaction, table, localGroups.getNumNodeGroups(),
-            [&](node_group_idx_t idx) { return localGroups.getNodeGroup(idx); },
-            TableScanSource::UNCOMMITTED, columnIDs, outVectors, chunk.state, onKey, stopFlag);
-    }
-}
-
-static void scanRelPairKeys(main::ClientContext* context, RelTable* pairTable,
-    const std::vector<UniqueConstraintChecker::ResolvedPart>& parts,
-    const std::function<void(std::string&&)>& onKey, bool* stopFlag) {
-    using ResolvedPart = UniqueConstraintChecker::ResolvedPart;
-    auto transaction = transaction::Transaction::Get(*context);
-    auto mm = MemoryManager::Get(*context);
-    auto storageManager = StorageManager::Get(*context);
-    // Use whichever CSR direction the table physically stores; attribute bound/neighbour
-    // to SRC/DST accordingly.
-    auto* groupEntry = Catalog::Get(*context)
-                           ->getTableCatalogEntry(transaction, pairTable->getRelGroupID())
-                           ->ptrCast<RelGroupCatalogEntry>();
-    const auto& storedDirections = groupEntry->getRelDataDirections();
-    const auto scanDirection = std::find(storedDirections.begin(), storedDirections.end(),
-                                   RelDataDirection::FWD) != storedDirections.end() ?
-                                   RelDataDirection::FWD :
-                                   RelDataDirection::BWD;
-    const auto boundIsSrc = scanDirection == RelDataDirection::FWD;
-    const auto boundTableID =
-        boundIsSrc ? pairTable->getFromNodeTableID() : pairTable->getToNodeTableID();
-    auto* boundNodeTable = storageManager->getTable(boundTableID)->ptrCast<NodeTable>();
-    // Scan columns cover DST (neighbour IDs) and plain properties; SRC comes from the
-    // bound node of each single-parent batch.
-    std::vector<column_id_t> scanColumnIDs;
-    // scanIdx[j] = output position of parts[j], or -1 for SRC.
-    std::vector<int64_t> scanIdx;
-    for (auto& part : parts) {
-        if (part.kind == ResolvedPart::Kind::SRC) {
-            scanIdx.push_back(-1);
-            continue;
-        }
-        scanIdx.push_back(scanColumnIDs.size());
-        scanColumnIDs.push_back(part.scanColumnID);
-    }
-    std::vector<LogicalType> columnTypes;
-    for (auto columnID : scanColumnIDs) {
-        columnTypes.push_back(pairTable->getColumn(columnID, scanDirection)->getDataType().copy());
-    }
-    auto chunk = Table::constructDataChunk(mm, std::move(columnTypes));
-    std::vector<ValueVector*> outVectors;
-    for (auto& vec : chunk.valueVectors) {
-        outVectors.push_back(vec.get());
-    }
-    auto boundState = std::make_shared<DataChunkState>();
-    auto boundVector = std::make_unique<ValueVector>(LogicalType::INTERNAL_ID(), mm, boundState);
-    auto outState = chunk.state;
-    auto scanState =
-        std::make_unique<RelTableScanState>(*mm, boundVector.get(), outVectors, outState);
-    scanState->setToTable(transaction, pairTable, scanColumnIDs, {}, scanDirection);
-    // Multi-parent batches: the persistent CSR path packs children of several bound parents
-    // into one output batch (served parents in the bound selection vector,
-    // packedChildOffsets prefix-summing their rows); other paths keep one parent per batch.
-    // Both shapes are handled below. Batching amortizes one initScanState per parent.
-    scanState->packedMultiParentScan = true;
-    const auto numBoundNodes = boundNodeTable->getNumTotalRows(transaction);
-    auto nextOffset = 0u;
-    // One output row's SRC endpoint is its batch parent; DST/properties come from the
-    // scan's own output vectors. Emits the row's key unless a part is NULL.
-    auto emitRowKey = [&](sel_t pos, offset_t parentOffset) {
-        std::string key;
-        for (auto j = 0u; j < parts.size(); j++) {
-            if (parts[j].kind == ResolvedPart::Kind::SRC) {
-                appendNodeIDBytes(key, parentOffset, boundTableID);
-                continue;
-            }
-            auto* vec = outVectors[scanIdx[j]];
-            if (vec->isNull(pos)) {
-                return;
-            }
-            auto val = vec->getAsValue(pos);
-            appendExactValue(key, *val);
-        }
-        onKey(std::move(key));
-    };
-    while (nextOffset < numBoundNodes) {
-        if (*stopFlag) {
-            return;
-        }
-        const auto batchSize =
-            std::min<row_idx_t>(DEFAULT_VECTOR_CAPACITY, numBoundNodes - nextOffset);
-        boundVector->state->setToUnflat();
-        boundVector->state->getSelVectorUnsafe().setToUnfiltered(batchSize);
-        for (auto i = 0u; i < batchSize; i++) {
-            boundVector->setValue<nodeID_t>(i, nodeID_t{nextOffset + i, boundTableID});
-        }
-        nextOffset += batchSize;
-        pairTable->initScanState(transaction, *scanState);
-        while (pairTable->scan(transaction, *scanState)) {
-            const auto& sel = scanState->outState->getSelVector();
-            const auto& boundSel = boundVector->state->getSelVector();
-            const auto boundSelSize = boundSel.getSelSize();
-            if (boundSelSize > 1) {
-                // Packed multi-parent batch: rows [packedChildOffsets[p],
-                // packedChildOffsets[p+1]) belong to parent p.
-                const auto& childOffsets = scanState->packedChildOffsets;
-                DASSERT(childOffsets.size() == size_t(boundSelSize) + 1);
-                for (auto p = 0u; p < static_cast<uint32_t>(boundSelSize); ++p) {
-                    const auto parentOffset = boundVector->readNodeOffset(boundSel[p]);
-                    for (auto r = childOffsets[p]; r < childOffsets[p + 1]; ++r) {
-                        emitRowKey(sel[r], parentOffset);
-                    }
-                    if (*stopFlag) {
-                        return;
-                    }
-                }
-            } else {
-                const auto parentOffset = boundVector->readNodeOffset(boundSel[0]);
-                for (auto s = 0u; s < sel.getSelSize(); s++) {
-                    emitRowKey(sel[s], parentOffset);
-                }
-                if (*stopFlag) {
-                    return;
-                }
-            }
-        }
-        scanState->restoreBoundNodeBatch();
-        scanState->releaseScanPin();
-    }
-}
-
-void UniqueConstraintChecker::collectExistingKeys(main::ClientContext* context, Table* table,
-    const std::vector<ResolvedPart>& parts, const std::function<void(std::string&&)>& onKey,
-    bool* stopFlag) {
+std::unique_ptr<ArtPrimaryKeyIndex> UniqueConstraintChecker::buildConstraintIndex(
+    main::ClientContext* context, TableCatalogEntry* tableEntry,
+    const std::vector<ResolvedPart>& parts, const std::string& constraintName,
+    bool includeUncommitted, bool failOnDuplicate, const transaction::Transaction* overrideTxn) {
+    auto art =
+        ArtPrimaryKeyIndex::createUniqueConstraintIndex(constraintName, tableEntry->getTableID());
     if (parts.empty()) {
+        return art;
+    }
+    auto* transaction = overrideTxn != nullptr ?
+                            const_cast<transaction::Transaction*>(overrideTxn) :
+                            transaction::Transaction::Get(*context);
+    auto* mm = MemoryManager::Get(*context);
+    auto* storageManager = StorageManager::Get(*context);
+    if (tableEntry->getTableType() == TableType::NODE) {
+        auto* nodeTable = storageManager->getTable(tableEntry->getTableID())->ptrCast<NodeTable>();
+        scanNodeTableIntoArt(transaction, nodeTable, parts, mm, *art, constraintName,
+            includeUncommitted, failOnDuplicate);
+        return art;
+    }
+    auto& relGroupEntry = tableEntry->constCast<RelGroupCatalogEntry>();
+    for (const auto& pairInfo : relGroupEntry.getRelEntryInfos()) {
+        auto* pairTable = storageManager->getTable(pairInfo.oid)->ptrCast<RelTable>();
+        scanRelPairIntoArt(context, transaction, pairTable, parts, *art, constraintName,
+            includeUncommitted, failOnDuplicate);
+    }
+    return art;
+}
+
+void UniqueConstraintChecker::buildMissingConstraintIndexesOnOpen(
+    main::ClientContext& clientContext) {
+    auto* catalog = Catalog::Get(clientContext);
+    auto* storageManager = StorageManager::Get(clientContext);
+    if (catalog == nullptr || storageManager == nullptr) {
         return;
     }
-    if (table->getTableType() == TableType::NODE) {
-        auto transaction = transaction::Transaction::Get(*context);
-        auto mm = MemoryManager::Get(*context);
-        std::vector<column_id_t> columnIDs;
-        for (auto& part : parts) {
-            DASSERT(part.kind == ResolvedPart::Kind::PROPERTY);
-            columnIDs.push_back(part.scanColumnID);
+    auto* openTxn = &transaction::DUMMY_CHECKPOINT_TRANSACTION;
+    for (auto* constraint : catalog->getConstraintEntries(openTxn)) {
+        if (storageManager->getConstraintIndex(constraint->getOID()) != nullptr) {
+            continue;
         }
-        scanCommittedAndLocalNodeKeys(transaction, table->ptrCast<NodeTable>(), columnIDs, mm,
-            onKey, stopFlag);
-        return;
-    }
-    scanRelPairKeys(context, table->ptrCast<RelTable>(), parts, onKey, stopFlag);
-}
-
-void UniqueConstraintChecker::validateNoDuplicates(main::ClientContext* context, Table* table,
-    const std::vector<ResolvedPart>& parts, const std::string& constraintName) {
-    std::unordered_set<std::string> seen;
-    bool failed = false;
-    collectExistingKeys(
-        context, table, parts,
-        [&](std::string&& key) {
-            if (failed) {
-                return;
-            }
-            if (!seen.insert(key).second) {
-                failed = true;
-            }
-        },
-        &failed);
-    if (failed) {
-        throwDuplicateError(constraintName);
+        if (!catalog->containsTable(openTxn, constraint->getTableID())) {
+            continue;
+        }
+        auto* tableEntry = catalog->getTableCatalogEntry(openTxn, constraint->getTableID());
+        const auto parts = resolveParts(tableEntry, constraint);
+        auto built =
+            buildConstraintIndex(&clientContext, tableEntry, parts, constraint->getConstraintName(),
+                false /* includeUncommitted */, false /* failOnDuplicate */, openTxn);
+        built->markDirty();
+        storageManager->addConstraintIndex(constraint->getOID(), std::move(built));
     }
 }
 
-bool UniqueConstraintChecker::hasDuplicate(main::ClientContext* context, Table* table,
-    const std::vector<ResolvedPart>& parts, const std::vector<ValueVector*>& keyVectors) {
-    if (context == nullptr || parts.empty() || keyVectors.size() != parts.size()) {
-        return false;
+ArtPrimaryKeyIndex* UniqueConstraintChecker::getConstraintIndex(main::ClientContext* context,
+    const ConstraintCatalogEntry* constraint) {
+    auto* storageManager = StorageManager::Get(*context);
+    auto* transaction = transaction::Transaction::Get(*context);
+    if (transaction != nullptr && transaction->getLocalStorage() != nullptr) {
+        return transaction->getLocalStorage()->getEffectiveConstraintIndex(storageManager,
+            constraint->getOID());
     }
-    auto key = buildKey(parts, keyVectors);
-    if (!key.has_value()) {
-        return false;
-    }
-    bool found = false;
-    collectExistingKeys(
-        context, table, parts,
-        [&](std::string&& existing) {
-            if (!found && existing == *key) {
-                found = true;
-            }
-        },
-        &found);
-    return found;
+    return storageManager->getConstraintIndex(constraint->getOID());
 }
 
-void UniqueConstraintChecker::validateRelGroupNoDuplicates(main::ClientContext* context,
-    TableCatalogEntry* groupEntry, const std::vector<ResolvedPart>& parts,
-    const std::string& constraintName) {
-    auto storageManager = StorageManager::Get(*context);
-    auto& relGroupEntry = groupEntry->constCast<RelGroupCatalogEntry>();
-    std::unordered_set<std::string> seen;
-    for (auto& pairInfo : relGroupEntry.getRelEntryInfos()) {
-        auto* pairTable = storageManager->getTable(pairInfo.oid);
-        bool failed = false;
-        UniqueConstraintChecker::collectExistingKeys(
-            context, pairTable, parts,
-            [&](std::string&& key) {
-                if (!failed && !seen.insert(key).second) {
-                    failed = true;
-                }
-            },
-            &failed);
-        if (failed) {
-            throwDuplicateError(constraintName);
-        }
-    }
-}
-
-void UniqueConstraintChecker::validateTableConstraints(main::ClientContext* context, Table* table) {
-    auto transaction = transaction::Transaction::Get(*context);
-    auto catalog = Catalog::Get(*context);
-    if (table->getTableType() == TableType::NODE) {
-        const auto tableID = table->getTableID();
-        auto constraints = catalog->getConstraintEntries(transaction, tableID);
-        if (constraints.empty()) {
-            return;
-        }
-        auto* tableEntry = catalog->getTableCatalogEntry(transaction, tableID);
-        for (auto* constraint : constraints) {
-            validateNoDuplicates(context, table, resolveParts(tableEntry, constraint),
-                constraint->getConstraintName());
-        }
-        return;
-    }
-    auto* relTable = table->ptrCast<RelTable>();
-    const auto groupID = relTable->getRelGroupID();
-    auto constraints = catalog->getConstraintEntries(transaction, groupID);
+void UniqueConstraintChecker::rebuildTableConstraintIndexes(main::ClientContext* context,
+    TableCatalogEntry* tableEntry, bool stageInLocalStorage) {
+    auto* transaction = transaction::Transaction::Get(*context);
+    auto* catalog = Catalog::Get(*context);
+    auto constraints = catalog->getConstraintEntries(transaction, tableEntry->getTableID());
     if (constraints.empty()) {
         return;
     }
-    auto* groupEntry = catalog->getTableCatalogEntry(transaction, groupID);
+    auto* storageManager = StorageManager::Get(*context);
+    auto* localStorage = transaction->getLocalStorage();
     for (auto* constraint : constraints) {
-        validateRelGroupNoDuplicates(context, groupEntry, resolveParts(groupEntry, constraint),
-            constraint->getConstraintName());
+        const auto parts = resolveParts(tableEntry, constraint);
+        auto rebuilt =
+            buildConstraintIndex(context, tableEntry, parts, constraint->getConstraintName(),
+                true /* includeUncommitted */, false /* failOnDuplicate */);
+        if (stageInLocalStorage && localStorage != nullptr) {
+            localStorage->stageReplacedConstraintIndex(storageManager, constraint->getOID(),
+                std::move(rebuilt));
+        } else {
+            storageManager->addConstraintIndex(constraint->getOID(), std::move(rebuilt));
+        }
     }
 }
 
@@ -581,73 +833,367 @@ void UniqueConstraintChecker::checkInsert(main::ClientContext* context, Table* t
     if (context == nullptr) {
         return;
     }
-    auto transaction = transaction::Transaction::Get(*context);
+    auto* transaction = transaction::Transaction::Get(*context);
     if (transaction == nullptr || transaction->isRecovery()) {
         return;
     }
-    auto catalog = Catalog::Get(*context);
-    if (table->getTableType() == TableType::NODE) {
-        const auto tableID = table->getTableID();
-        auto constraints = catalog->getConstraintEntries(transaction, tableID);
-        if (constraints.empty()) {
-            return;
-        }
-        auto* tableEntry = catalog->getTableCatalogEntry(transaction, tableID);
-        for (auto* constraint : constraints) {
-            auto parts = resolveParts(tableEntry, constraint);
-            std::vector<ValueVector*> keyVectors;
-            for (auto& part : parts) {
-                if (part.kind != ResolvedPart::Kind::PROPERTY ||
-                    part.propertyPosition >= propertyVectors.size()) {
-                    throw RuntimeException(std::format(
-                        "Unique constraint {} internal error: insert state has {} vectors.",
-                        constraint->getConstraintName(), propertyVectors.size()));
-                }
-                keyVectors.push_back(propertyVectors[part.propertyPosition]);
-            }
-            if (hasDuplicate(context, table, parts, keyVectors)) {
-                throwDuplicateError(constraint->getConstraintName());
-            }
-        }
+    auto* catalog = Catalog::Get(*context);
+    const bool isRel = table->getTableType() == TableType::REL;
+    const auto targetTableID =
+        isRel ? table->ptrCast<RelTable>()->getRelGroupID() : table->getTableID();
+    auto constraints = catalog->getConstraintEntries(transaction, targetTableID);
+    if (constraints.empty()) {
         return;
     }
-    auto* relTable = table->ptrCast<RelTable>();
+    if (isRel && hasNullEndpoint(srcNodeIDVector, dstNodeIDVector)) {
+        return;
+    }
+    auto* tableEntry = catalog->getTableCatalogEntry(transaction, targetTableID);
+    auto* storageManager = StorageManager::Get(*context);
+    auto* localStorage = transaction->getLocalStorage();
+    for (auto* constraint : constraints) {
+        const auto parts = resolveParts(tableEntry, constraint);
+        auto keyVectors = gatherInsertKeyVectors(parts, constraint->getConstraintName(), isRel,
+            propertyVectors, srcNodeIDVector, dstNodeIDVector);
+        const auto key = ArtKey::encodeCompositeSelected(keyVectors);
+        if (!key.has_value()) {
+            continue;
+        }
+        auto* committedArt = getConstraintIndex(context, constraint);
+        DASSERT(committedArt != nullptr);
+        bool deletedInTxn = false;
+        if (localStorage != nullptr && localStorage->constraintKeyExistsInDelta(storageManager,
+                                           constraint->getOID(), *key, deletedInTxn)) {
+            throwDuplicateError(constraint->getConstraintName());
+        }
+        if (!deletedInTxn && committedArt != nullptr && committedArt->containsKey(*key)) {
+            throwDuplicateError(constraint->getConstraintName());
+        }
+    }
+}
+
+void UniqueConstraintChecker::recordInsert(main::ClientContext* context, Table* table,
+    const std::vector<ValueVector*>& propertyVectors, const ValueVector* srcNodeIDVector,
+    const ValueVector* dstNodeIDVector) {
+    if (context == nullptr) {
+        return;
+    }
+    auto* transaction = transaction::Transaction::Get(*context);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* catalog = Catalog::Get(*context);
+    const bool isRel = table->getTableType() == TableType::REL;
+    const auto targetTableID =
+        isRel ? table->ptrCast<RelTable>()->getRelGroupID() : table->getTableID();
+    auto constraints = catalog->getConstraintEntries(transaction, targetTableID);
+    if (constraints.empty()) {
+        return;
+    }
+    if (isRel && hasNullEndpoint(srcNodeIDVector, dstNodeIDVector)) {
+        return;
+    }
+    auto* tableEntry = catalog->getTableCatalogEntry(transaction, targetTableID);
+    auto* storageManager = StorageManager::Get(*context);
+    auto* localStorage = transaction->getLocalStorage();
+    for (auto* constraint : constraints) {
+        const auto parts = resolveParts(tableEntry, constraint);
+        auto keyVectors = gatherInsertKeyVectors(parts, constraint->getConstraintName(), isRel,
+            propertyVectors, srcNodeIDVector, dstNodeIDVector);
+        const auto key = ArtKey::encodeCompositeSelected(keyVectors);
+        if (!key.has_value()) {
+            continue;
+        }
+        auto* committedArt = getConstraintIndex(context, constraint);
+        localStorage->recordConstraintInsert(storageManager, constraint->getOID(),
+            constraint->getConstraintName(), committedArt, *key);
+    }
+}
+
+UniqueConstraintChecker::PendingDeleteKeys UniqueConstraintChecker::prepareNodeDelete(
+    main::ClientContext* context, NodeTable* table, offset_t nodeOffset,
+    NodeDeleteConstraintHelper* helper) {
+    PendingDeleteKeys result;
+    if (context == nullptr) {
+        return result;
+    }
+    auto* transaction = transaction::Transaction::Get(*context);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return result;
+    }
+    if (helper != nullptr) {
+        helper->captureNode(transaction, nodeOffset, result);
+        return result;
+    }
+    NodeDeleteConstraintHelper oneShot;
+    oneShot.init(context, table);
+    oneShot.captureNode(transaction, nodeOffset, result);
+    return result;
+}
+
+void UniqueConstraintChecker::commitPreparedDelete(main::ClientContext* context,
+    PendingDeleteKeys&& pending) {
+    if (pending.empty() || context == nullptr) {
+        return;
+    }
+    auto* transaction = transaction::Transaction::Get(*context);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* localStorage = transaction->getLocalStorage();
+    for (const auto& entry : pending.entries) {
+        auto* committedArt =
+            localStorage->getEffectiveConstraintIndex(pending.storageManager, entry.constraintOID);
+        localStorage->recordConstraintDelete(pending.storageManager, entry.constraintOID,
+            entry.constraintName, committedArt, entry.key);
+    }
+}
+
+void UniqueConstraintChecker::checkAndRecordNodeBatchInsert(main::ClientContext* context,
+    NodeTable* table, const InMemChunkedNodeGroup& chunkedGroup,
+    const std::vector<column_id_t>& insertColumnIDs, const std::vector<idx_t>& outputDataColumns,
+    offset_t numRowsWritten) {
+    if (context == nullptr || numRowsWritten == 0) {
+        return;
+    }
+    auto* transaction = transaction::Transaction::Get(*context);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* catalog = Catalog::Get(*context);
+    const auto tableID = table->getTableID();
+    auto constraints = catalog->getConstraintEntries(transaction, tableID);
+    if (constraints.empty()) {
+        return;
+    }
+    auto* tableEntry = catalog->getTableCatalogEntry(transaction, tableID);
+    auto* storageManager = StorageManager::Get(*context);
+    auto* localStorage = transaction->getLocalStorage();
+    auto* mm = MemoryManager::Get(*context);
+
+    for (auto* constraint : constraints) {
+        auto* committedArt = getConstraintIndex(context, constraint);
+        DASSERT(committedArt != nullptr);
+        const auto parts = resolveParts(tableEntry, constraint);
+        std::vector<const ColumnChunkData*> keyChunks;
+        keyChunks.reserve(parts.size());
+        std::vector<LogicalType> keyTypes;
+        keyTypes.reserve(parts.size());
+        for (const auto& part : parts) {
+            DASSERT(part.kind == ResolvedPart::Kind::PROPERTY);
+            const auto it =
+                std::find(insertColumnIDs.begin(), insertColumnIDs.end(), part.scanColumnID);
+            DASSERT(it != insertColumnIDs.end());
+            const auto chunkIdx =
+                outputDataColumns[static_cast<idx_t>(std::distance(insertColumnIDs.begin(), it))];
+            const auto& chunkData = chunkedGroup.getColumnChunk(chunkIdx);
+            keyChunks.push_back(&chunkData);
+            keyTypes.push_back(chunkData.getDataType().copy());
+        }
+        auto dataChunk = Table::constructDataChunk(mm, std::move(keyTypes));
+        std::vector<ValueVector*> keyVecs;
+        keyVecs.reserve(dataChunk.valueVectors.size());
+        for (auto& vec : dataChunk.valueVectors) {
+            keyVecs.push_back(vec.get());
+        }
+        std::vector<uint8_t> keyBuf;
+        keyBuf.reserve(parts.size() * 8);
+        for (offset_t start = 0; start < numRowsWritten; start += DEFAULT_VECTOR_CAPACITY) {
+            const auto batchSize =
+                std::min<offset_t>(DEFAULT_VECTOR_CAPACITY, numRowsWritten - start);
+            dataChunk.state->getSelVectorUnsafe().setToUnfiltered(batchSize);
+            for (auto c = 0u; c < keyChunks.size(); ++c) {
+                keyChunks[c]->scan(*keyVecs[c], start, batchSize);
+            }
+            for (auto i = 0u; i < batchSize; ++i) {
+                if (!encodeRowKey(keyVecs, static_cast<sel_t>(i), keyBuf)) {
+                    continue;
+                }
+                if (!localStorage->checkAndRecordConstraintKey(storageManager, constraint->getOID(),
+                        constraint->getConstraintName(), committedArt, keyBuf, true /* isBulk */)) {
+                    throwDuplicateError(constraint->getConstraintName());
+                }
+            }
+        }
+    }
+}
+
+void UniqueConstraintChecker::checkAndRecordNodeRangeInsert(main::ClientContext* context,
+    NodeTable* table, offset_t startOffset, offset_t endOffset) {
+    if (context == nullptr || startOffset >= endOffset) {
+        return;
+    }
+    auto* transaction = transaction::Transaction::Get(*context);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* catalog = Catalog::Get(*context);
+    const auto tableID = table->getTableID();
+    auto constraints = catalog->getConstraintEntries(transaction, tableID);
+    if (constraints.empty()) {
+        return;
+    }
+    auto* tableEntry = catalog->getTableCatalogEntry(transaction, tableID);
+    auto* storageManager = StorageManager::Get(*context);
+    auto* localStorage = transaction->getLocalStorage();
+    auto* mm = MemoryManager::Get(*context);
+
+    for (auto* constraint : constraints) {
+        auto* committedArt = getConstraintIndex(context, constraint);
+        DASSERT(committedArt != nullptr);
+        const auto parts = resolveParts(tableEntry, constraint);
+        std::vector<column_id_t> colIDs;
+        std::vector<LogicalType> colTypes;
+        colIDs.reserve(parts.size());
+        colTypes.reserve(parts.size());
+        for (const auto& part : parts) {
+            colIDs.push_back(part.scanColumnID);
+            colTypes.push_back(table->getColumn(part.scanColumnID).getDataType().copy());
+        }
+        auto chunk = Table::constructDataChunk(mm, std::move(colTypes));
+        std::vector<ValueVector*> outVecs;
+        outVecs.reserve(chunk.valueVectors.size());
+        for (auto& vec : chunk.valueVectors) {
+            outVecs.push_back(vec.get());
+        }
+        auto scanState = std::make_unique<NodeTableScanState>(nullptr, outVecs, chunk.state);
+        scanState->setToTable(transaction, table, colIDs, {});
+        scanState->source = TableScanSource::COMMITTED;
+        const auto firstGroup = StorageUtils::getNodeGroupIdx(startOffset);
+        const auto lastGroup = StorageUtils::getNodeGroupIdx(endOffset - 1);
+        std::vector<uint8_t> keyBuf;
+        keyBuf.reserve(parts.size() * 8);
+        for (auto groupIdx = firstGroup;
+             groupIdx <= lastGroup && groupIdx < table->getNumNodeGroups(); ++groupIdx) {
+            auto* group = table->getNodeGroup(groupIdx);
+            if (group == nullptr || group->getNumChunkedGroups() == 0) {
+                continue;
+            }
+            const auto groupStart = StorageUtils::getStartOffsetOfNodeGroup(groupIdx);
+            const auto rangeStartInGroup = startOffset > groupStart ? startOffset - groupStart : 0;
+            const auto rangeEndInGroup =
+                std::min<offset_t>(group->getNumRows(), endOffset - groupStart);
+            if (rangeStartInGroup >= rangeEndInGroup) {
+                continue;
+            }
+            scanState->nodeGroup = group;
+            scanState->nodeGroupIdx = groupIdx;
+            group->initializeScanState(transaction, *scanState);
+            for (offset_t posInGroup = rangeStartInGroup; posInGroup < rangeEndInGroup;
+                 posInGroup += DEFAULT_VECTOR_CAPACITY) {
+                const auto numToScan =
+                    std::min<offset_t>(DEFAULT_VECTOR_CAPACITY, rangeEndInGroup - posInGroup);
+                const auto scanRes = group->scan(transaction, *scanState, posInGroup, numToScan);
+                if (scanRes == NODE_GROUP_SCAN_EMPTY_RESULT) {
+                    continue;
+                }
+                const auto& sel = chunk.state->getSelVector();
+                for (auto s = 0u; s < sel.getSelSize(); ++s) {
+                    if (!encodeRowKey(outVecs, sel[s], keyBuf)) {
+                        continue;
+                    }
+                    if (!localStorage->checkAndRecordConstraintKey(storageManager,
+                            constraint->getOID(), constraint->getConstraintName(), committedArt,
+                            keyBuf, true /* isBulk */)) {
+                        throwDuplicateError(constraint->getConstraintName());
+                    }
+                }
+            }
+        }
+    }
+}
+
+void UniqueConstraintChecker::checkAndRecordRelBatchInsert(main::ClientContext* context,
+    RelTable* relTable, const InMemChunkedCSRNodeGroup& chunkedGroup,
+    const InMemChunkedCSRHeader& csrHeader, offset_t startNodeOffset, offset_t numNodes,
+    const std::vector<column_id_t>& insertColumnIDs, const std::vector<idx_t>& outputDataColumns) {
+    if (context == nullptr || numNodes == 0) {
+        return;
+    }
+    auto* transaction = transaction::Transaction::Get(*context);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* catalog = Catalog::Get(*context);
     const auto groupID = relTable->getRelGroupID();
     auto constraints = catalog->getConstraintEntries(transaction, groupID);
     if (constraints.empty()) {
         return;
     }
     auto* groupEntry = catalog->getTableCatalogEntry(transaction, groupID);
-    auto storageManager = StorageManager::Get(*context);
+    auto* storageManager = StorageManager::Get(*context);
+    auto* localStorage = transaction->getLocalStorage();
+    auto* mm = MemoryManager::Get(*context);
+    const auto fromTableID = relTable->getFromNodeTableID();
+
     for (auto* constraint : constraints) {
-        auto parts = resolveParts(groupEntry, constraint);
-        std::vector<ValueVector*> keyVectors;
-        for (auto& part : parts) {
+        auto* committedArt = getConstraintIndex(context, constraint);
+        DASSERT(committedArt != nullptr);
+        const auto parts = resolveParts(groupEntry, constraint);
+        std::vector<const ColumnChunkData*> keyChunks;
+        std::vector<LogicalType> keyTypes;
+        std::vector<int64_t> partToVecIdx;
+        partToVecIdx.reserve(parts.size());
+        for (const auto& part : parts) {
             if (part.kind == ResolvedPart::Kind::SRC) {
-                keyVectors.push_back(const_cast<ValueVector*>(srcNodeIDVector));
-            } else if (part.kind == ResolvedPart::Kind::DST) {
-                keyVectors.push_back(const_cast<ValueVector*>(dstNodeIDVector));
-            } else {
-                if (part.propertyPosition >= propertyVectors.size()) {
-                    throw RuntimeException(std::format(
-                        "Unique constraint {} internal error: insert state has {} vectors.",
-                        constraint->getConstraintName(), propertyVectors.size()));
-                }
-                keyVectors.push_back(propertyVectors[part.propertyPosition]);
+                partToVecIdx.push_back(-1);
+                continue;
             }
+            const auto it =
+                std::find(insertColumnIDs.begin(), insertColumnIDs.end(), part.scanColumnID);
+            DASSERT(it != insertColumnIDs.end());
+            const auto chunkIdx =
+                outputDataColumns[static_cast<idx_t>(std::distance(insertColumnIDs.begin(), it))];
+            const auto& chunkData = chunkedGroup.getColumnChunk(chunkIdx);
+            partToVecIdx.push_back(static_cast<int64_t>(keyChunks.size()));
+            keyChunks.push_back(&chunkData);
+            keyTypes.push_back(chunkData.getDataType().copy());
         }
-        // A null endpoint means the row is not inserted at all (see LocalRelTable::insert),
-        // so there is nothing to check.
-        if (std::any_of(keyVectors.begin(), keyVectors.end(),
-                [](ValueVector* vec) { return vec == nullptr; })) {
-            continue;
+        auto dataChunk = Table::constructDataChunk(mm, std::move(keyTypes));
+        std::vector<ValueVector*> keyVecs;
+        keyVecs.reserve(dataChunk.valueVectors.size());
+        for (auto& vec : dataChunk.valueVectors) {
+            keyVecs.push_back(vec.get());
         }
-        // The constraint spans the whole rel group: check every (src, dst) pair table.
-        auto& relGroupEntry = groupEntry->constCast<RelGroupCatalogEntry>();
-        for (auto& pairInfo : relGroupEntry.getRelEntryInfos()) {
-            auto* pairTable = storageManager->getTable(pairInfo.oid);
-            if (hasDuplicate(context, pairTable, parts, keyVectors)) {
-                throwDuplicateError(constraint->getConstraintName());
+        std::vector<uint8_t> keyBuf;
+        keyBuf.reserve(parts.size() * 8);
+
+        for (offset_t nodeIdx = 0; nodeIdx < numNodes; ++nodeIdx) {
+            const auto len = csrHeader.getCSRLength(nodeIdx);
+            if (len == 0) {
+                continue;
+            }
+            const auto srcNodeID = nodeID_t{startNodeOffset + nodeIdx, fromTableID};
+            const auto startRow = csrHeader.getStartCSROffset(nodeIdx);
+            for (offset_t offsetInList = 0; offsetInList < len;
+                 offsetInList += DEFAULT_VECTOR_CAPACITY) {
+                const auto batchSize =
+                    std::min<offset_t>(DEFAULT_VECTOR_CAPACITY, len - offsetInList);
+                dataChunk.state->getSelVectorUnsafe().setToUnfiltered(batchSize);
+                for (auto c = 0u; c < keyChunks.size(); ++c) {
+                    keyChunks[c]->scan(*keyVecs[c], startRow + offsetInList, batchSize);
+                }
+                for (auto i = 0u; i < batchSize; ++i) {
+                    keyBuf.clear();
+                    bool hasNull = false;
+                    for (auto p = 0u; p < parts.size(); ++p) {
+                        if (parts[p].kind == ResolvedPart::Kind::SRC) {
+                            ArtKey::appendNodeIDKeyPart(keyBuf, srcNodeID);
+                        } else if (!ArtKey::appendExactKeyPart(keyBuf, keyVecs[partToVecIdx[p]],
+                                       i)) {
+                            hasNull = true;
+                            break;
+                        }
+                    }
+                    if (hasNull || keyBuf.empty()) {
+                        continue;
+                    }
+                    if (!localStorage->checkAndRecordConstraintKey(storageManager,
+                            constraint->getOID(), constraint->getConstraintName(), committedArt,
+                            keyBuf, true /* isBulk */)) {
+                        throwDuplicateError(constraint->getConstraintName());
+                    }
+                }
             }
         }
     }

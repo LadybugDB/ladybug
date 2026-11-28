@@ -75,9 +75,13 @@ struct LBUG_API NodeTableUpdateState : TableUpdateState {
     }
 };
 
+struct NodeDeleteConstraintHelper;
+
 struct LBUG_API NodeTableDeleteState : TableDeleteState {
     common::ValueVector& nodeIDVector;
     common::ValueVector& pkVector;
+    bool updateConstraintIndexes = true;
+    NodeDeleteConstraintHelper* constraintHelper = nullptr;
 
     explicit NodeTableDeleteState(common::ValueVector& nodeIDVector, common::ValueVector& pkVector)
         : nodeIDVector{nodeIDVector}, pkVector{pkVector} {}

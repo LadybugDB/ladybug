@@ -17,6 +17,8 @@ class Transaction;
 }
 namespace storage {
 class MemoryManager;
+struct RelDeleteConstraintHelper;
+struct RelDetachDeleteConstraintHelper;
 
 struct LocalRelTableScanState;
 // Exported for extensions providing columnar table storage (e.g. the lance extension).
@@ -165,6 +167,7 @@ struct LBUG_API RelTableDeleteState final : TableDeleteState {
     common::ValueVector& dstNodeIDVector;
     common::ValueVector& relIDVector;
     common::RelDataDirection detachDeleteDirection;
+    RelDeleteConstraintHelper* constraintHelper = nullptr;
 
     common::ValueVector& getBoundNodeIDVector(common::RelDataDirection direction) const {
         return direction == common::RelDataDirection::FWD ? srcNodeIDVector : dstNodeIDVector;
@@ -304,7 +307,8 @@ private:
 
     void detachDeleteForCSRRels(transaction::Transaction* transaction, RelTableData* tableData,
         RelTableData* reverseTableData, RelTableScanState* relDataReadState,
-        RelTableDeleteState* deleteState);
+        RelTableDeleteState* deleteState,
+        const RelDetachDeleteConstraintHelper* constraintHelper = nullptr);
 
     void checkRelMultiplicityConstraint(transaction::Transaction* transaction,
         const TableInsertState& state) const;

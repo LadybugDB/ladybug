@@ -382,3 +382,348 @@ Runtime exception: Unique constraint my cons violated: duplicate key.
 -STATEMENT DROP CONSTRAINT `my cons`
 ---- 1
 Constraint my cons has been dropped.
+
+-CASE MultiPairRelGroupAndDropConnection
+-STATEMENT CREATE NODE TABLE A(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE NODE TABLE C(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE REL TABLE LINK(FROM A TO B, FROM A TO C, tag STRING)
+---- ok
+-STATEMENT CREATE (:A {id: 1})
+---- ok
+-STATEMENT CREATE (:B {id: 10})
+---- ok
+-STATEMENT CREATE (:C {id: 20})
+---- ok
+-STATEMENT CREATE CONSTRAINT link_tag FOR ()-[r:LINK]-() REQUIRE r.tag IS UNIQUE
+---- 1
+Constraint link_tag has been created.
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 10}) CREATE (a)-[:LINK {tag: 'shared'}]->(b)
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (c:C {id: 20}) CREATE (a)-[:LINK {tag: 'shared'}]->(c)
+---- error
+Runtime exception: Unique constraint link_tag violated: duplicate key.
+-STATEMENT MATCH (a:A {id: 1}), (c:C {id: 20}) CREATE (a)-[:LINK {tag: 'other'}]->(c)
+---- ok
+-STATEMENT ALTER TABLE LINK DROP FROM A TO B
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (c:C {id: 20}) CREATE (a)-[:LINK {tag: 'shared'}]->(c)
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (c:C {id: 20}) CREATE (a)-[:LINK {tag: 'other'}]->(c)
+---- error
+Runtime exception: Unique constraint link_tag violated: duplicate key.
+-STATEMENT MATCH ()-[r:LINK]->() RETURN count(*)
+---- 1
+2
+
+-CASE DetachDeleteFreesConstraintKeys
+-STATEMENT CREATE NODE TABLE U(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM U TO P, k INT64)
+---- ok
+-STATEMENT CREATE (:U {id: 1})
+---- ok
+-STATEMENT CREATE (:U {id: 2})
+---- ok
+-STATEMENT CREATE (:P {id: 10})
+---- ok
+-STATEMENT CREATE (:P {id: 20})
+---- ok
+-STATEMENT CREATE CONSTRAINT r_k FOR ()-[r:R]-() REQUIRE r.k IS UNIQUE
+---- 1
+Constraint r_k has been created.
+-STATEMENT CREATE CONSTRAINT r_ep FOR ()-[r:R]-() REQUIRE (r.src, r.dst) IS UNIQUE
+---- 1
+Constraint r_ep has been created.
+-STATEMENT MATCH (u:U {id: 1}), (p:P {id: 10}) CREATE (u)-[:R {k: 100}]->(p)
+---- ok
+-STATEMENT MATCH (u:U {id: 2}), (p:P {id: 20}) CREATE (u)-[:R {k: 200}]->(p)
+---- ok
+-STATEMENT MATCH (u:U {id: 1}) DETACH DELETE u
+---- ok
+-STATEMENT MATCH (u:U {id: 2}), (p:P {id: 10}) CREATE (u)-[:R {k: 100}]->(p)
+---- ok
+-STATEMENT MATCH (p:P {id: 20}) DETACH DELETE p
+---- ok
+-STATEMENT CREATE (:P {id: 30})
+---- ok
+-STATEMENT MATCH (u:U {id: 2}), (p:P {id: 30}) CREATE (u)-[:R {k: 200}]->(p)
+---- ok
+-STATEMENT MATCH (u:U {id: 2}), (p:P {id: 30}) CREATE (u)-[:R {k: 201}]->(p)
+---- error
+Runtime exception: Unique constraint r_ep violated: duplicate key.
+-STATEMENT MATCH ()-[r:R]->() RETURN count(*)
+---- 1
+2
+
+-CASE CheckpointAndDiskBackedReload
+-STATEMENT CREATE NODE TABLE U(id INT64, email STRING, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE REL TABLE BUY(FROM U TO P, code STRING)
+---- ok
+-STATEMENT CREATE (:U {id: 1, email: 'a@x'})
+---- ok
+-STATEMENT CREATE (:U {id: 2, email: 'b@x'})
+---- ok
+-STATEMENT CREATE (:P {id: 10})
+---- ok
+-STATEMENT MATCH (u:U {id: 1}), (p:P {id: 10}) CREATE (u)-[:BUY {code: 'c1'}]->(p)
+---- ok
+-STATEMENT CREATE CONSTRAINT u_email FOR (u:U) REQUIRE u.email IS UNIQUE
+---- 1
+Constraint u_email has been created.
+-STATEMENT CREATE CONSTRAINT buy_code FOR ()-[r:BUY]-() REQUIRE (r.src, r.code, r.dst) IS UNIQUE
+---- 1
+Constraint buy_code has been created.
+-STATEMENT CHECKPOINT
+---- ok
+-RELOADDB
+-STATEMENT CREATE (:U {id: 3, email: 'a@x'})
+---- error
+Runtime exception: Unique constraint u_email violated: duplicate key.
+-STATEMENT MATCH (u:U {id: 1}), (p:P {id: 10}) CREATE (u)-[:BUY {code: 'c1'}]->(p)
+---- error
+Runtime exception: Unique constraint buy_code violated: duplicate key.
+-STATEMENT MATCH (u:U {id: 1})-[r:BUY {code: 'c1'}]->(p:P {id: 10}) DELETE r
+---- ok
+-STATEMENT MATCH (u:U {id: 1}), (p:P {id: 10}) CREATE (u)-[:BUY {code: 'c1'}]->(p)
+---- ok
+-STATEMENT CREATE (:U {id: 3, email: 'c@x'})
+---- ok
+-STATEMENT CHECKPOINT
+---- ok
+-RELOADDB
+-STATEMENT CREATE (:U {id: 4, email: 'c@x'})
+---- error
+Runtime exception: Unique constraint u_email violated: duplicate key.
+-STATEMENT MATCH (u:U {id: 1}), (p:P {id: 10}) CREATE (u)-[:BUY {code: 'c1'}]->(p)
+---- error
+Runtime exception: Unique constraint buy_code violated: duplicate key.
+
+-CASE TransactionCommitAndRollback
+-STATEMENT CREATE NODE TABLE U(id INT64, k INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:U {id: 1, k: 10})
+---- ok
+-STATEMENT CREATE CONSTRAINT uk FOR (u:U) REQUIRE u.k IS UNIQUE
+---- 1
+Constraint uk has been created.
+-STATEMENT BEGIN TRANSACTION
+---- ok
+-STATEMENT CREATE (:U {id: 2, k: 20})
+---- ok
+-STATEMENT ROLLBACK
+---- ok
+-STATEMENT CREATE (:U {id: 2, k: 20})
+---- ok
+-STATEMENT BEGIN TRANSACTION
+---- ok
+-STATEMENT MATCH (u:U {id: 1}) DELETE u
+---- ok
+-STATEMENT ROLLBACK
+---- ok
+-STATEMENT CREATE (:U {id: 3, k: 10})
+---- error
+Runtime exception: Unique constraint uk violated: duplicate key.
+-STATEMENT BEGIN TRANSACTION
+---- ok
+-STATEMENT MATCH (u:U {id: 1}) DELETE u
+---- ok
+-STATEMENT CREATE (:U {id: 3, k: 10})
+---- ok
+-STATEMENT COMMIT
+---- ok
+-STATEMENT CREATE (:U {id: 4, k: 10})
+---- error
+Runtime exception: Unique constraint uk violated: duplicate key.
+-STATEMENT BEGIN TRANSACTION
+---- ok
+-STATEMENT DROP CONSTRAINT uk
+---- 1
+Constraint uk has been dropped.
+-STATEMENT ROLLBACK
+---- ok
+-STATEMENT CREATE (:U {id: 5, k: 20})
+---- error
+Runtime exception: Unique constraint uk violated: duplicate key.
+-STATEMENT BEGIN TRANSACTION
+---- ok
+-STATEMENT DROP CONSTRAINT uk
+---- 1
+Constraint uk has been dropped.
+-STATEMENT CREATE CONSTRAINT uk FOR (u:U) REQUIRE u.k IS UNIQUE
+---- 1
+Constraint uk has been created.
+-STATEMENT ROLLBACK
+---- ok
+-STATEMENT CREATE (:U {id: 6, k: 20})
+---- error
+Runtime exception: Unique constraint uk violated: duplicate key.
+
+-CASE WalReplayInsertAndDeleteAfterCheckpoint
+-STATEMENT CREATE NODE TABLE U(id INT64, k INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM U TO P, k INT64)
+---- ok
+-STATEMENT CREATE (:U {id: 1, k: 10})
+---- ok
+-STATEMENT CREATE (:U {id: 2, k: 20})
+---- ok
+-STATEMENT CREATE (:P {id: 100})
+---- ok
+-STATEMENT MATCH (u:U {id: 1}), (p:P {id: 100}) CREATE (u)-[:R {k: 1}]->(p)
+---- ok
+-STATEMENT CREATE CONSTRAINT uk FOR (u:U) REQUIRE u.k IS UNIQUE
+---- 1
+Constraint uk has been created.
+-STATEMENT CREATE CONSTRAINT rk FOR ()-[r:R]-() REQUIRE r.k IS UNIQUE
+---- 1
+Constraint rk has been created.
+-STATEMENT CHECKPOINT
+---- ok
+-STATEMENT CREATE (:U {id: 3, k: 30})
+---- ok
+-STATEMENT MATCH (u:U {id: 2}) DELETE u
+---- ok
+-STATEMENT MATCH (u:U {id: 1})-[r:R {k: 1}]->() DELETE r
+---- ok
+-STATEMENT MATCH (u:U {id: 3}), (p:P {id: 100}) CREATE (u)-[:R {k: 2}]->(p)
+---- ok
+-RELOADDB
+-STATEMENT CREATE (:U {id: 4, k: 30})
+---- error
+Runtime exception: Unique constraint uk violated: duplicate key.
+-STATEMENT CREATE (:U {id: 4, k: 20})
+---- ok
+-STATEMENT MATCH (u:U {id: 3}), (p:P {id: 100}) CREATE (u)-[:R {k: 2}]->(p)
+---- error
+Runtime exception: Unique constraint rk violated: duplicate key.
+-STATEMENT MATCH (u:U {id: 3}), (p:P {id: 100}) CREATE (u)-[:R {k: 1}]->(p)
+---- ok
+
+-CASE DropTableAndRecreateSameConstraint
+-STATEMENT CREATE NODE TABLE T(id INT64, k INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:T {id: 1, k: 1})
+---- ok
+-STATEMENT CREATE CONSTRAINT tc FOR (t:T) REQUIRE t.k IS UNIQUE
+---- 1
+Constraint tc has been created.
+-STATEMENT CHECKPOINT
+---- ok
+-STATEMENT DROP TABLE T
+---- ok
+-STATEMENT CREATE NODE TABLE T(id INT64, k INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE CONSTRAINT tc FOR (t:T) REQUIRE t.k IS UNIQUE
+---- 1
+Constraint tc has been created.
+-STATEMENT CREATE (:T {id: 1, k: 1})
+---- ok
+-STATEMENT CREATE (:T {id: 2, k: 1})
+---- error
+Runtime exception: Unique constraint tc violated: duplicate key.
+-STATEMENT CHECKPOINT
+---- ok
+
+
+-CASE DropConstraintRollbackVsConcurrentInsert
+-STATEMENT CALL enable_multi_writes=true
+---- ok
+-STATEMENT CREATE NODE TABLE T(id INT64, k INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE CONSTRAINT ck FOR (t:T) REQUIRE t.k IS UNIQUE
+---- 1
+Constraint ck has been created.
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION
+---- ok
+-STATEMENT DROP CONSTRAINT ck
+---- 1
+Constraint ck has been dropped.
+-STATEMENT [conn2] CREATE (:T {id: 1, k: 10})
+---- ok
+-STATEMENT ROLLBACK
+---- ok
+-STATEMENT CREATE (:T {id: 2, k: 10})
+---- error
+Runtime exception: Unique constraint ck violated: duplicate key.
+
+-CASE CreateConstraintWhileOtherWriterOpen
+-STATEMENT CALL enable_multi_writes=true
+---- ok
+-STATEMENT CREATE NODE TABLE T(id INT64, k INT64, PRIMARY KEY(id))
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] BEGIN TRANSACTION
+---- ok
+-STATEMENT [conn2] CREATE (:T {id: 1, k: 10})
+---- ok
+-STATEMENT CREATE CONSTRAINT ck FOR (t:T) REQUIRE t.k IS UNIQUE
+---- error
+Catalog exception: Write-write conflict on creating constraint ck on table T: another transaction has uncommitted writes to it.
+-STATEMENT [conn2] COMMIT
+---- ok
+-STATEMENT CREATE CONSTRAINT ck FOR (t:T) REQUIRE t.k IS UNIQUE
+---- 1
+Constraint ck has been created.
+-STATEMENT CREATE (:T {id: 2, k: 10})
+---- error
+Runtime exception: Unique constraint ck violated: duplicate key.
+
+-CASE WriterSnapshotPredatesNewConstraintConflicts
+-STATEMENT CALL enable_multi_writes=true
+---- ok
+-STATEMENT CREATE NODE TABLE T(id INT64, k INT64, PRIMARY KEY(id))
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] BEGIN TRANSACTION
+---- ok
+-STATEMENT CREATE CONSTRAINT ck FOR (t:T) REQUIRE t.k IS UNIQUE
+---- 1
+Constraint ck has been created.
+-STATEMENT [conn2] CREATE (:T {id: 1, k: 10})
+---- error
+Catalog exception: Write-write conflict on modifying table T: a UNIQUE constraint was created on it by another transaction.
+-STATEMENT CREATE (:T {id: 1, k: 10})
+---- ok
+-STATEMENT CREATE (:T {id: 2, k: 10})
+---- error
+Runtime exception: Unique constraint ck violated: duplicate key.
+
+-CASE DropAndRecreateConstraintSameNameConcurrentWriter
+-STATEMENT CALL enable_multi_writes=true
+---- ok
+-STATEMENT CREATE NODE TABLE T(id INT64, k INT64, m INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE CONSTRAINT ck FOR (t:T) REQUIRE t.k IS UNIQUE
+---- 1
+Constraint ck has been created.
+-CREATE_CONNECTION conn2
+-STATEMENT [conn2] BEGIN TRANSACTION
+---- ok
+-STATEMENT [conn2] CREATE (:T {id: 1, k: 10, m: 100})
+---- ok
+-STATEMENT DROP CONSTRAINT ck
+---- 1
+Constraint ck has been dropped.
+-STATEMENT [conn2] COMMIT
+---- error
+Catalog exception: Write-write conflict on constraint ck: it was dropped by another transaction.
+-STATEMENT CREATE CONSTRAINT ck FOR (t:T) REQUIRE t.m IS UNIQUE
+---- 1
+Constraint ck has been created.
+-STATEMENT CREATE (:T {id: 2, k: 10, m: 100})
+---- ok
+-STATEMENT CREATE (:T {id: 3, k: 10, m: 100})
+---- error
+Runtime exception: Unique constraint ck violated: duplicate key.

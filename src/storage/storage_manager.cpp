@@ -33,6 +33,7 @@
 #include "storage/table/ice_disk_rel_table.h"
 #include "storage/table/node_table.h"
 #include "storage/table/rel_table.h"
+#include "storage/unique_constraint_checker.h"
 #include "storage/wal/wal_replayer.h"
 #include "transaction/transaction.h"
 #include <format>
@@ -196,6 +197,9 @@ void StorageManager::recover(main::ClientContext& clientContext, bool throwOnWal
     bool enableChecksums) {
     const auto walReplayer = std::make_unique<WALReplayer>(clientContext);
     walReplayer->replay(throwOnWalReplayFailure, enableChecksums);
+    // Rebuild any missing UNIQUE constraint ART indexes once at open (after WAL replay and
+    // before user transactions start) from committed storage only, e.g. for v52/v53 databases.
+    UniqueConstraintChecker::buildMissingConstraintIndexesOnOpen(clientContext);
 }
 
 namespace {

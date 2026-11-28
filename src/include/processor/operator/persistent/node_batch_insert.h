@@ -89,6 +89,7 @@ struct NodeBatchInsertTarget {
     std::optional<IndexBuilder> globalIndexBuilder;
     std::unique_ptr<NoIndexPKValidator> noIndexPKValidator;
     bool usePrimaryKeyIndexCommitInsert = false;
+    common::offset_t startOffsetBeforeCopy = 0;
     std::unique_ptr<storage::InMemChunkedNodeGroup> sharedNodeGroup;
 };
 
@@ -97,6 +98,7 @@ struct NodeBatchInsertSharedState final : BatchInsertSharedState {
     common::column_id_t pkColumnID;
     common::LogicalType pkType;
     bool skipDuplicatePK;
+    bool deferConstraintCheck;
 
     function::TableFuncSharedState* tableFuncSharedState;
 
@@ -125,7 +127,7 @@ struct NodeBatchInsertSharedState final : BatchInsertSharedState {
 
     explicit NodeBatchInsertSharedState(std::shared_ptr<FactorizedTable> fTable)
         : BatchInsertSharedState{std::move(fTable)}, pkColumnID{0}, skipDuplicatePK{false},
-          tableFuncSharedState{nullptr},
+          deferConstraintCheck{false}, tableFuncSharedState{nullptr},
           duplicatePKSkipResult{std::make_shared<DuplicatePKSkipResult>()} {}
 
     void initTargetPKIndex(const ExecutionContext* context, NodeBatchInsertTarget& target);

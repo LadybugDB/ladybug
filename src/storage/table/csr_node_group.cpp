@@ -927,6 +927,40 @@ void CSRNodeGroup::update(const Transaction* transaction, CSRNodeGroupScanSource
 }
 
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
+bool CSRNodeGroup::lookupRow(const Transaction* transaction, CSRNodeGroupScanSource source,
+    row_idx_t rowIdxInGroup, const TableScanState& state, NodeGroupScanState& nodeGroupScanState,
+    sel_t posInOutput) const {
+    switch (source) {
+    case CSRNodeGroupScanSource::COMMITTED_PERSISTENT: {
+        DASSERT(persistentChunkGroup);
+        for (auto i = 0u; i < state.columnIDs.size(); ++i) {
+            if (state.columnIDs[i] == INVALID_COLUMN_ID ||
+                state.columnIDs[i] == ROW_IDX_COLUMN_ID) {
+                continue;
+            }
+            persistentChunkGroup->getColumnChunk(state.columnIDs[i])
+                .initializeScanState(nodeGroupScanState.chunkStates[i], state.columns[i]);
+        }
+        return persistentChunkGroup->lookup(transaction, state, nodeGroupScanState, rowIdxInGroup,
+            posInOutput);
+    }
+    case CSRNodeGroupScanSource::COMMITTED_IN_MEMORY: {
+        auto [chunkIdx, rowInChunk] = StorageUtils::getQuotientRemainder(rowIdxInGroup,
+            StorageConfig::CHUNKED_NODE_GROUP_CAPACITY);
+        const auto lock = chunkedGroups.lock();
+        if (chunkIdx >= chunkedGroups.getNumGroups(lock)) {
+            return false;
+        }
+        const auto chunkedGroup = chunkedGroups.getGroup(lock, chunkIdx);
+        return chunkedGroup->lookup(transaction, state, nodeGroupScanState, rowInChunk,
+            posInOutput);
+    }
+    default: {
+        return false;
+    }
+    }
+}
+
 bool CSRNodeGroup::delete_(const Transaction* transaction, CSRNodeGroupScanSource source,
     row_idx_t rowIdxInGroup) {
     switch (source) {

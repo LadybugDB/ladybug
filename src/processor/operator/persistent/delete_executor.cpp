@@ -126,6 +126,11 @@ void NodeDeleteExecutor::flushBatch(const std::vector<internalID_t>& nodeIDs,
 void SingleLabelNodeDeleteExecutor::init(ResultSet* resultSet, ExecutionContext* context) {
     NodeDeleteExecutor::init(resultSet, context);
     tableInfo.init(*resultSet);
+    constraintHelper = std::make_unique<NodeDeleteConstraintHelper>();
+    constraintHelper->init(context->clientContext, tableInfo.table);
+    if (!constraintHelper->active()) {
+        constraintHelper.reset();
+    }
 }
 
 void SingleLabelNodeDeleteExecutor::finalize(ExecutionContext* context) {
@@ -145,10 +150,10 @@ void SingleLabelNodeDeleteExecutor::finalize(ExecutionContext* context) {
 
 void SingleLabelNodeDeleteExecutor::delete_(ExecutionContext* context) {
     DASSERT(tableInfo.pkVector->state == info.nodeIDVector->state);
-    auto deleteState =
-        std::make_unique<NodeTableDeleteState>(*info.nodeIDVector, *tableInfo.pkVector);
+    NodeTableDeleteState deleteState{*info.nodeIDVector, *tableInfo.pkVector};
+    deleteState.constraintHelper = constraintHelper.get();
     auto transaction = Transaction::Get(*context->clientContext);
-    if (!tableInfo.table->delete_(transaction, *deleteState)) {
+    if (!tableInfo.table->delete_(transaction, deleteState)) {
         return;
     }
     switch (info.deleteType) {
@@ -175,8 +180,14 @@ void SingleLabelNodeDeleteExecutor::delete_(ExecutionContext* context) {
 void MultiLabelNodeDeleteExecutor::init(ResultSet* resultSet_, ExecutionContext* context) {
     NodeDeleteExecutor::init(resultSet_, context);
     resultSet = resultSet_;
-    for (auto& [_, tableInfo] : tableInfos) {
+    constraintHelpers.clear();
+    for (auto& [tableID, tableInfo] : tableInfos) {
         tableInfo.init(*resultSet);
+        auto helper = std::make_unique<NodeDeleteConstraintHelper>();
+        helper->init(context->clientContext, tableInfo.table);
+        if (helper->active()) {
+            constraintHelpers.emplace(tableID, std::move(helper));
+        }
     }
 }
 
@@ -226,10 +237,12 @@ void MultiLabelNodeDeleteExecutor::delete_(ExecutionContext* context) {
     }
     const auto nodeID = info.nodeIDVector->getValue<internalID_t>(pos);
     const auto& tableInfo = resolveTable(context, nodeID.tableID);
-    auto deleteState =
-        std::make_unique<NodeTableDeleteState>(*info.nodeIDVector, *tableInfo.pkVector);
+    NodeTableDeleteState deleteState{*info.nodeIDVector, *tableInfo.pkVector};
+    if (const auto it = constraintHelpers.find(nodeID.tableID); it != constraintHelpers.end()) {
+        deleteState.constraintHelper = it->second.get();
+    }
     auto transaction = Transaction::Get(*context->clientContext);
-    if (!tableInfo.table->delete_(transaction, *deleteState)) {
+    if (!tableInfo.table->delete_(transaction, deleteState)) {
         return;
     }
     switch (info.deleteType) {
@@ -257,10 +270,32 @@ void RelDeleteExecutor::init(ResultSet* resultSet, ExecutionContext*) {
     info.init(*resultSet);
 }
 
+void SingleLabelRelDeleteExecutor::init(ResultSet* resultSet, ExecutionContext* context) {
+    RelDeleteExecutor::init(resultSet, context);
+    constraintHelper = std::make_unique<RelDeleteConstraintHelper>();
+    constraintHelper->init(context->clientContext, table);
+    if (!constraintHelper->active()) {
+        constraintHelper.reset();
+    }
+}
+
 void SingleLabelRelDeleteExecutor::delete_(ExecutionContext* context) {
-    auto deleteState = std::make_unique<RelTableDeleteState>(*info.srcNodeIDVector,
-        *info.dstNodeIDVector, *info.relIDVector);
-    table->delete_(Transaction::Get(*context->clientContext), *deleteState);
+    RelTableDeleteState deleteState{*info.srcNodeIDVector, *info.dstNodeIDVector,
+        *info.relIDVector};
+    deleteState.constraintHelper = constraintHelper.get();
+    table->delete_(Transaction::Get(*context->clientContext), deleteState);
+}
+
+void MultiLabelRelDeleteExecutor::init(ResultSet* resultSet, ExecutionContext* context) {
+    RelDeleteExecutor::init(resultSet, context);
+    constraintHelpers.clear();
+    for (auto& [tableID, relTable] : tableIDToTableMap) {
+        auto helper = std::make_unique<RelDeleteConstraintHelper>();
+        helper->init(context->clientContext, relTable);
+        if (helper->active()) {
+            constraintHelpers.emplace(tableID, std::move(helper));
+        }
+    }
 }
 
 void MultiLabelRelDeleteExecutor::delete_(ExecutionContext* context) {
@@ -270,9 +305,12 @@ void MultiLabelRelDeleteExecutor::delete_(ExecutionContext* context) {
     const auto relID = info.relIDVector->getValue<internalID_t>(pos);
     DASSERT(tableIDToTableMap.contains(relID.tableID));
     auto table = tableIDToTableMap.at(relID.tableID);
-    auto deleteState = std::make_unique<RelTableDeleteState>(*info.srcNodeIDVector,
-        *info.dstNodeIDVector, *info.relIDVector);
-    table->delete_(Transaction::Get(*context->clientContext), *deleteState);
+    RelTableDeleteState deleteState{*info.srcNodeIDVector, *info.dstNodeIDVector,
+        *info.relIDVector};
+    if (const auto it = constraintHelpers.find(relID.tableID); it != constraintHelpers.end()) {
+        deleteState.constraintHelper = it->second.get();
+    }
+    table->delete_(Transaction::Get(*context->clientContext), deleteState);
 }
 
 } // namespace processor

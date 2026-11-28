@@ -12,6 +12,7 @@
 #include "storage/partition_storage_registry.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
+#include "storage/unique_constraint_checker.h"
 #include "storage/wal/wal_replayer.h"
 
 using namespace lbug::catalog;
@@ -153,6 +154,7 @@ void WALReplayer::replayCreateCatalogEntryRecord(WALRecord& walRecord) const {
         auto* constraintEntry =
             record.ownedCatalogEntry->ptrCast<catalog::ConstraintCatalogEntry>();
         const auto recordedTableID = constraintEntry->getTableID();
+        const auto constraintName = constraintEntry->getConstraintName();
         // The referenced table replayed earlier in WAL order; translate the recorded ID
         // through the entry-type map like INDEX_ENTRY does. Rel targets replay as
         // REL_GROUP_ENTRY, node targets as NODE_TABLE_ENTRY.
@@ -166,6 +168,14 @@ void WALReplayer::replayCreateCatalogEntryRecord(WALRecord& walRecord) const {
             catalog->createConstraint(transaction, std::move(record.ownedCatalogEntry));
         recordReplayedEntryID(CatalogEntryType::CONSTRAINT_ENTRY, recordedConstraintID,
             replayedConstraintID);
+        auto* createdConstraint = catalog->getConstraint(transaction, constraintName);
+        auto* tableEntry = catalog->getTableCatalogEntry(transaction, replayedTableID);
+        if (createdConstraint != nullptr && tableEntry != nullptr) {
+            const auto parts = UniqueConstraintChecker::resolveParts(tableEntry, createdConstraint);
+            auto art = UniqueConstraintChecker::buildConstraintIndex(&clientContext, tableEntry,
+                parts, constraintName, true /* includeUncommitted */, false /* failOnDuplicate */);
+            storageManager->addConstraintIndex(replayedConstraintID, std::move(art));
+        }
     } break;
     case CatalogEntryType::INDEX_ENTRY: {
         auto* indexEntry = record.ownedCatalogEntry->ptrCast<IndexCatalogEntry>();
