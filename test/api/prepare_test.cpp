@@ -473,6 +473,17 @@ TEST_F(ApiTest, PreparedStatementCloseUnregistersCachedPlan) {
     ASSERT_TRUE(manager.containsStatement(name));
     preparedStatement.reset();
     ASSERT_FALSE(manager.containsStatement(name));
+    ASSERT_EQ(manager.getCachedStatement(name), nullptr);
+}
+
+TEST_F(ApiTest, ExecuteStatementPreparedOnAnotherConnection) {
+    auto preparedStatement = conn->prepare("RETURN 1 AS x");
+    ASSERT_TRUE(preparedStatement->isSuccess());
+    auto otherConn = std::make_unique<Connection>(database.get());
+    auto result = otherConn->execute(preparedStatement.get());
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_EQ(result->getErrorMessage(),
+        "Cannot find prepared statement with name " + preparedStatement->getName() + ".");
 }
 
 TEST_F(ApiTest, FailedPrepareIsReleasedOnDestroy) {

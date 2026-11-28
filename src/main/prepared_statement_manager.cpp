@@ -1,6 +1,5 @@
 #include "main/prepared_statement_manager.h"
 
-#include "common/assert.h"
 #include "main/prepared_statement.h"
 
 namespace lbug {
@@ -27,8 +26,8 @@ bool CachedPreparedStatementManager::containsStatement(const std::string& name) 
 CachedPreparedStatement* CachedPreparedStatementManager::getCachedStatement(
     const std::string& name) const {
     std::unique_lock lck{mtx};
-    DASSERT(statementMap.contains(name));
-    return statementMap.at(name).get();
+    auto it = statementMap.find(name);
+    return it == statementMap.end() ? nullptr : it->second.get();
 }
 
 void CachedPreparedStatementManager::removeStatement(const std::string& name) {

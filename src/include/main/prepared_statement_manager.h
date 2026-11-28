@@ -24,7 +24,8 @@ public:
 
     bool containsStatement(const std::string& name) const;
 
-    // The returned statement stays valid after the call: removing another name does not move it.
+    // Returns nullptr if no statement is registered under `name`. The returned statement stays
+    // valid after the call: removing another name does not move it.
     // The caller keeps the owning PreparedStatement and its connection alive while using it.
     CachedPreparedStatement* getCachedStatement(const std::string& name) const;
 
