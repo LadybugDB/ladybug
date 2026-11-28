@@ -10,7 +10,9 @@ namespace optimizer {
 // Database Management System".
 class HashJoinSIPOptimizer final : public LogicalOperatorVisitor {
 public:
-    void rewrite(const planner::LogicalPlan* plan);
+    // Returns true when at least one BUILD_TO_PROBE semi-mask was applied to a RECURSIVE_EXTEND
+    // (enabling a follow-up LimitPushDownOptimizer pass to push limits through the now-1:1 join).
+    bool rewrite(const planner::LogicalPlan* plan);
 
 private:
     void visitOperator(planner::LogicalOperator* op);
@@ -20,6 +22,8 @@ private:
     void visitIntersect(planner::LogicalOperator* op) override;
 
     void visitPathPropertyProbe(planner::LogicalOperator* op) override;
+
+    bool appliedRecExtendBuildToProbeMask = false;
 };
 
 } // namespace optimizer

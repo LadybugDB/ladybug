@@ -569,14 +569,22 @@ static bool findPath(planner::LogicalOperator* op, planner::LogicalOperator* tar
 
 // True when every op on the path preserves row count (no fan-out), so the
 // (group key, element) rows formed at the top correspond 1:1 to collect groups
-// modulo reduction.
+// modulo reduction. Restricts to unary non-lookup operators (plus INTERSECT), since
+// the collect-membership rewrites do not rewrite across joins (MARK/COUNT/INNER) or
+// primary-key lookups.
 static bool pathHasFanOut(const std::vector<planner::LogicalOperator*>& path) {
     for (auto* op : path) {
+        const auto type = op->getOperatorType();
+        if (type == LogicalOperatorType::INTERSECT) {
+            continue;
+        }
+        if (op->getNumChildren() != 1 || type == LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP ||
+            type == LogicalOperatorType::INDEX_LOOK_UP) {
+            return true;
+        }
         const auto sem = analyzeOperator(*op);
-        if (sem.neverDuplicatesChild0Rows() ||
-            op->getOperatorType() == LogicalOperatorType::ORDER_BY ||
-            op->getOperatorType() == LogicalOperatorType::MULTIPLICITY_REDUCER ||
-            op->getOperatorType() == LogicalOperatorType::INTERSECT) {
+        if (sem.neverDuplicatesChild0Rows() || type == LogicalOperatorType::ORDER_BY ||
+            type == LogicalOperatorType::MULTIPLICITY_REDUCER) {
             continue;
         }
         return true;

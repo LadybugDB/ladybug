@@ -1,5 +1,6 @@
 #include "optimizer/top_k_optimizer.h"
 
+#include "binder/expression/expression_util.h"
 #include "planner/operator/logical_limit.h"
 #include "planner/operator/logical_order_by.h"
 
@@ -50,6 +51,29 @@ std::shared_ptr<LogicalOperator> TopKOptimizer::visitLimitReplace(
         return op;
     }
     DASSERT(orderBy != nullptr);
+    if (orderBy->hasLimitNum() || orderBy->hasSkipNum()) {
+        // Already folded an inner SKIP/LIMIT into this ORDER_BY. Only a pure outer LIMIT (no SKIP)
+        // can safely tighten an existing literal limit without changing the skipped offset.
+        if (limit->hasSkipNum()) {
+            return op;
+        }
+        if (orderBy->hasLimitNum()) {
+            if (!binder::ExpressionUtil::canEvaluateAsLiteral(*orderBy->getLimitNum()) ||
+                !binder::ExpressionUtil::canEvaluateAsLiteral(*limit->getLimitNum())) {
+                return op;
+            }
+            const auto oldLimit =
+                binder::ExpressionUtil::evaluateAsSkipLimit(*orderBy->getLimitNum());
+            const auto newLimit =
+                binder::ExpressionUtil::evaluateAsSkipLimit(*limit->getLimitNum());
+            if (newLimit < oldLimit) {
+                orderBy->setLimitNum(limit->getLimitNum());
+            }
+            return projectionOrOrderBy;
+        }
+        orderBy->setLimitNum(limit->getLimitNum());
+        return projectionOrOrderBy;
+    }
     if (limit->hasLimitNum()) {
         orderBy->setLimitNum(limit->getLimitNum());
     }
