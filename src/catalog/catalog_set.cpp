@@ -323,6 +323,23 @@ void CatalogSet::readHeadEntryOfOID(oid_t oid,
     read(head);
 }
 
+bool CatalogSet::hasUnseenLiveHeadEntry(const Transaction* transaction,
+    const std::function<bool(const CatalogEntry&)>& predicate) const {
+    if (transaction == nullptr || transaction->isRecovery()) {
+        return false;
+    }
+    std::shared_lock lck{mtx};
+    for (const auto& [_, entry] : entries) {
+        if (entry->isDeleted()) {
+            continue;
+        }
+        if (checkWWConflict(transaction, entry.get()) && predicate(*entry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void CatalogSet::serialize(Serializer serializer) const {
     std::vector<CatalogEntry*> entriesToSerialize;
     for (auto& [_, entry] : entries) {

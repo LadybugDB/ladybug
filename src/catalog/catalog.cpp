@@ -562,6 +562,12 @@ std::vector<ConstraintCatalogEntry*> Catalog::getConstraintEntries(const Transac
     return result;
 }
 
+bool Catalog::hasUnseenLatestConstraint(const Transaction* transaction, table_id_t tableID) const {
+    return constraints->hasUnseenLiveHeadEntry(transaction, [tableID](const CatalogEntry& entry) {
+        return entry.constCast<ConstraintCatalogEntry>().getTableID() == tableID;
+    });
+}
+
 oid_t Catalog::createConstraint(Transaction* transaction,
     std::unique_ptr<CatalogEntry> constraintCatalogEntry, bool skipLoggingToWAL) {
     DASSERT(constraintCatalogEntry->getType() == CatalogEntryType::CONSTRAINT_ENTRY);
