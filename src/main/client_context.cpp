@@ -406,14 +406,12 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
         return QueryResult::getQueryResultWithError(e.what());
     }
     auto name = preparedStatement->getName();
-    // LCOV_EXCL_START
-    // The following should never happen. But we still throw just in case.
-    if (!cachedPreparedStatementManager->containsStatement(name)) {
+    // The name is registered only on the connection that prepared the statement.
+    auto cachedStatement = cachedPreparedStatementManager->getCachedStatement(name);
+    if (cachedStatement == nullptr) {
         return QueryResult::getQueryResultWithError(
             std::format("Cannot find prepared statement with name {}.", name));
     }
-    // LCOV_EXCL_STOP
-    auto cachedStatement = cachedPreparedStatementManager->getCachedStatement(name);
     auto* activeTransaction = transactionContext->getActiveTransaction();
     const bool planStale =
         cachedStatement->planVersion != localDatabase->getCatalog()->getPlanVersion() ||
