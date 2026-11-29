@@ -1,0 +1,58 @@
+-DATASET CSV empty
+
+--
+
+-CASE Issue1734ChainedAllShortestEmpty
+# Two chained ALL SHORTEST (or ALL SHORTEST + SHORTEST) recursive patterns
+# whose combined result is empty killed the process with SIGSEGV. The first
+# pattern's destinations writer dereferenced a null multiplicities pointer:
+# with an empty output mask, terminate() is already true on the first
+# iteration (0 reached == 0 targets), so the edge compute returned before
+# any beginFrontierCompute pinned the current multiplicities. The
+# MultiplicitiesPair now defaults to the sparse references, so an empty
+# search yields an empty result instead of crashing.
+
+-STATEMENT CREATE NODE TABLE V(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE T(FROM V TO V);
+---- ok
+-STATEMENT CREATE (:V {id:0}), (:V {id:1}), (:V {id:2}), (:V {id:3});
+---- ok
+-STATEMENT MATCH p1=(x:V {id:0})-[:T* ALL SHORTEST 1..2]->(h:V), p2=(h)-[:T* ALL SHORTEST 1..2]->(y:V {id:1}) RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH p1=(x:V {id:0})-[:T* ALL SHORTEST 1..2]->(h:V), p2=(h)-[:T* ALL SHORTEST 1..2]->(y:V {id:1}) RETURN h.id;
+---- 0
+-STATEMENT MATCH p1=(x:V {id:0})-[:T* ALL SHORTEST 1..2]->(h:V) RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH p1=(x:V {id:0})-[:T* SHORTEST 1..2]->(h:V), p2=(h)-[:T* SHORTEST 1..2]->(y:V {id:1}) RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH p1=(x:V {id:0})-[:T* 1..2]->(h:V), p2=(h)-[:T* 1..2]->(y:V {id:1}) RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH p1=(x:V {id:0})-[:T* ALL SHORTEST 1..2]->(h:V), p2=(h)-[:T* SHORTEST 1..2]->(y:V {id:1}) RETURN count(*);
+---- 1
+0
+
+-CASE Issue1734ChainedAllShortestPartialMatch
+# Edge set I from the issue: {0->2}. The first ALL SHORTEST finds h=2 but the
+# second produces an empty output mask (2 has no path to 1), triggering the
+# same null-multiplicities deref as the all-empty case before the fix.
+-STATEMENT CREATE NODE TABLE V(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE T(FROM V TO V);
+---- ok
+-STATEMENT CREATE (:V {id:0}), (:V {id:1}), (:V {id:2}), (:V {id:3});
+---- ok
+-STATEMENT MATCH (a:V {id:0}), (b:V {id:2}) CREATE (a)-[:T]->(b);
+---- ok
+-STATEMENT MATCH p1=(x:V {id:0})-[:T* ALL SHORTEST 1..2]->(h:V), p2=(h)-[:T* ALL SHORTEST 1..2]->(y:V {id:1}) RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH p1=(x:V {id:0})-[:T* ALL SHORTEST 1..2]->(h:V), p2=(h)-[:T* ALL SHORTEST 1..2]->(y:V {id:1}) RETURN h.id;
+---- 0
+-STATEMENT MATCH p1=(x:V {id:0})-[:T* ALL SHORTEST 1..2]->(h:V), p2=(h)-[:T* SHORTEST 1..2]->(y:V {id:1}) RETURN count(*);
+---- 1
+0
