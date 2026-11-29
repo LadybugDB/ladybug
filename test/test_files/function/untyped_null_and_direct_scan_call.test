@@ -26,10 +26,10 @@ Binder exception: Cannot resolve recursive data type for expression
 Binder exception: Cannot resolve recursive data type for expression
 -STATEMENT RETURN LIST_SORT([[1]])
 ---- error
-Binder exception: Unsupported inner data type for LIST_SORT: LIST
+Binder exception: LIST_SORT does not support nested element type: LIST
 -STATEMENT RETURN LIST_REVERSE_SORT([[1]])
 ---- error
-Binder exception: Unsupported inner data type for LIST_REVERSE_SORT: LIST
+Binder exception: LIST_REVERSE_SORT does not support nested element type: LIST
 -STATEMENT RETURN `ALL`(NULL, NULL)
 ---- error
 Binder exception: The second argument of ALL should be a lambda expression but got LITERAL.
