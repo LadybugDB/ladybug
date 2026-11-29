@@ -65,7 +65,7 @@ static std::unique_ptr<FunctionBindData> ListSortBindFunc(ScalarBindFuncInput in
             scalarFunction->execFunc = getListSortExecFunction<ListSort<T>>(input.arguments);
         },
         [&input, &childType](auto) {
-            throw BinderException(std::format("Unsupported inner data type for {}: {}",
+            throw BinderException(std::format("{} does not support nested element type: {}",
                 input.definition->name, LogicalTypeUtils::toString(childType.getLogicalTypeID())));
         });
     return getSortBindData(input.arguments);
@@ -94,7 +94,7 @@ static std::unique_ptr<FunctionBindData> ListReverseSortBindFunc(const ScalarBin
             scalarFunction->execFunc = getListSortExecFunction<ListReverseSort<T>>(input.arguments);
         },
         [&input, &childType](auto) {
-            throw BinderException(std::format("Unsupported inner data type for {}: {}",
+            throw BinderException(std::format("{} does not support nested element type: {}",
                 input.definition->name, LogicalTypeUtils::toString(childType.getLogicalTypeID())));
         });
     return getSortBindData(input.arguments);

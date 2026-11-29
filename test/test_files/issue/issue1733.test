@@ -1,0 +1,29 @@
+-DATASET CSV empty
+
+--
+
+-CASE Issue1733ListSortNestedList
+# list_sort (and list_reverse_sort) over a LIST whose elements are themselves
+# LISTs/STRUCTs used to fall through the child-type dispatch to
+# UNREACHABLE_CODE and abort the process. Nested element types are not
+# sortable, so the binder must reject them with a clean Binder exception
+# instead of reaching the internal assertion.
+
+-STATEMENT RETURN list_sort([3, 1, 2]);
+---- 1
+[1,2,3]
+-STATEMENT RETURN list_sort([[2, 1], [1, 2]]);
+---- error
+Binder exception: LIST_SORT does not support nested element type: LIST
+-STATEMENT RETURN list_reverse_sort([[2, 1], [1, 2]]);
+---- error
+Binder exception: LIST_REVERSE_SORT does not support nested element type: LIST
+-STATEMENT UNWIND [1, 2] AS i WITH collect([i, i]) AS L RETURN list_sort(L);
+---- error
+Binder exception: LIST_SORT does not support nested element type: LIST
+-STATEMENT RETURN list_sort([{a: 1}, {a: 0}]);
+---- error
+Binder exception: LIST_SORT does not support nested element type: STRUCT
+-STATEMENT RETURN list_reverse_sort([{a: 1}, {a: 0}]);
+---- error
+Binder exception: LIST_REVERSE_SORT does not support nested element type: STRUCT
