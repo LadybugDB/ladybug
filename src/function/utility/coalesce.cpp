@@ -49,16 +49,32 @@ static void execFunc(const std::vector<std::shared_ptr<common::ValueVector>>& pa
 static bool selectFunc(const std::vector<std::shared_ptr<ValueVector>>& params,
     SelectionVector& selVector, void* /* dataPtr */) {
     DASSERT(!params.empty());
-    // Iterate over the filter's incoming selection, not over a parameter's selection.
-    // Parameters may be flat (e.g. an uncorrelated comparison result evaluated per hash-join
-    // build probe) while the filter chunk selects a different position; driving the loop from
-    // a flat parameter's size-1 selection vector would overwrite the incoming position with 0
-    // and keep the wrong row (issue #1701).
+    ValueVector* unflatParam = nullptr;
+    for (auto& param : params) {
+        if (!param->state->isFlat()) {
+            unflatParam = param.get();
+            break;
+        }
+    }
+    // Function select paths treat `selVector` as output-only (e.g. CaseExpressionEvaluator passes
+    // an empty output buffer `whenSelVector`). When every operand is flat, evaluate once and
+    // return the boolean directly without touching `selVector` (matches
+    // BinaryFunctionExecutor::selectComparison and ExpressionEvaluator::updateSelectedPos;
+    // writing position 0 into `selVector` overwrote non-zero filter positions in #1701-#1703).
+    if (unflatParam == nullptr) {
+        for (auto& param : params) {
+            auto paramPos = param->state->getSelVector()[0];
+            if (!param->isNull(paramPos)) {
+                return param->getValue<bool>(paramPos);
+            }
+        }
+        return false;
+    }
     auto numSelectedValues = 0u;
     auto selectedPositionsBuffer = selVector.getMutableBuffer();
-    const auto selSize = selVector.getSelSize();
-    for (auto i = 0u; i < selSize; ++i) {
-        auto resultPos = selVector[i];
+    const auto& unflatSelVector = unflatParam->state->getSelVector();
+    for (auto i = 0u; i < unflatSelVector.getSelSize(); ++i) {
+        auto resultPos = unflatSelVector[i];
         auto resultValue = false;
         for (auto& param : params) {
             auto paramPos = param->state->isFlat() ? param->state->getSelVector()[0] : resultPos;

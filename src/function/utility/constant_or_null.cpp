@@ -41,12 +41,27 @@ static void execFunc(const std::vector<std::shared_ptr<common::ValueVector>>& pa
 static bool selectFunc(const std::vector<std::shared_ptr<ValueVector>>& params,
     SelectionVector& selVector, void* /* dataPtr */) {
     DASSERT(params.size() == 2);
-    // Iterate over the filter's incoming selection (see CoalesceFunction::selectFunc).
+    ValueVector* unflatParam = nullptr;
+    if (!params[0]->state->isFlat()) {
+        unflatParam = params[0].get();
+    } else if (!params[1]->state->isFlat()) {
+        unflatParam = params[1].get();
+    }
+    // See CoalesceFunction::selectFunc: `selVector` is output-only, so return directly when
+    // all operands are flat, and iterate over the unflat operand's selection otherwise.
+    if (unflatParam == nullptr) {
+        auto firstParamPos = params[0]->state->getSelVector()[0];
+        auto secondParamPos = params[1]->state->getSelVector()[0];
+        if (params[1]->isNull(secondParamPos) || params[0]->isNull(firstParamPos)) {
+            return false;
+        }
+        return params[0]->getValue<bool>(firstParamPos);
+    }
     auto numSelectedValues = 0u;
     auto selectedPositionsBuffer = selVector.getMutableBuffer();
-    const auto selSize = selVector.getSelSize();
-    for (auto i = 0u; i < selSize; ++i) {
-        auto resultPos = selVector[i];
+    const auto& unflatSelVector = unflatParam->state->getSelVector();
+    for (auto i = 0u; i < unflatSelVector.getSelSize(); ++i) {
+        auto resultPos = unflatSelVector[i];
         auto resultValue = false;
         auto firstParamPos =
             params[0]->state->isFlat() ? params[0]->state->getSelVector()[0] : resultPos;
