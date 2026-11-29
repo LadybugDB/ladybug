@@ -6,6 +6,7 @@
 #include <optional>
 #include <unordered_set>
 
+#include "binder/expression/lambda_expression.h"
 #include "binder/expression/literal_expression.h"
 #include "binder/expression/property_expression.h"
 #include "binder/expression/scalar_function_expression.h"
@@ -14,6 +15,9 @@
 #include "catalog/catalog_entry/index_catalog_entry.h"
 #include "catalog/catalog_entry/table_catalog_entry.h"
 #include "common/string_utils.h"
+#include "function/arithmetic/vector_arithmetic_functions.h"
+#include "function/list/vector_list_functions.h"
+#include "function/sequence/sequence_functions.h"
 #include "main/attached_database.h"
 #include "main/client_context.h"
 #include "main/database_manager.h"
@@ -76,8 +80,109 @@ bool isPredicateEvaluableInSchema(const Schema& schema, const Expression& expres
     return true;
 }
 
-// True when evaluating `expr` against `childSchema` cannot throw a runtime error (unlike casts,
-// division, list indexing, or arbitrary scalar functions). Guards pushing predicates across
+// True for numeric casts that cannot overflow or fail at runtime (e.g. INT64 -> DOUBLE for
+// `e1 < 5.5` implicit casts, or narrower -> wider integer promotions).
+bool isWideningNumericCast(LogicalTypeID src, LogicalTypeID dst) {
+    if (src == dst) {
+        return true;
+    }
+    switch (src) {
+    case LogicalTypeID::INT8:
+        return dst == LogicalTypeID::INT16 || dst == LogicalTypeID::INT32 ||
+               dst == LogicalTypeID::INT64 || dst == LogicalTypeID::INT128 ||
+               dst == LogicalTypeID::FLOAT || dst == LogicalTypeID::DOUBLE;
+    case LogicalTypeID::INT16:
+        return dst == LogicalTypeID::INT32 || dst == LogicalTypeID::INT64 ||
+               dst == LogicalTypeID::INT128 || dst == LogicalTypeID::FLOAT ||
+               dst == LogicalTypeID::DOUBLE;
+    case LogicalTypeID::INT32:
+        return dst == LogicalTypeID::INT64 || dst == LogicalTypeID::INT128 ||
+               dst == LogicalTypeID::FLOAT || dst == LogicalTypeID::DOUBLE;
+    case LogicalTypeID::INT64:
+        return dst == LogicalTypeID::INT128 || dst == LogicalTypeID::FLOAT ||
+               dst == LogicalTypeID::DOUBLE;
+    case LogicalTypeID::INT128:
+        return dst == LogicalTypeID::FLOAT || dst == LogicalTypeID::DOUBLE;
+    case LogicalTypeID::UINT8:
+        return dst == LogicalTypeID::UINT16 || dst == LogicalTypeID::UINT32 ||
+               dst == LogicalTypeID::UINT64 || dst == LogicalTypeID::INT16 ||
+               dst == LogicalTypeID::INT32 || dst == LogicalTypeID::INT64 ||
+               dst == LogicalTypeID::INT128 || dst == LogicalTypeID::FLOAT ||
+               dst == LogicalTypeID::DOUBLE;
+    case LogicalTypeID::UINT16:
+        return dst == LogicalTypeID::UINT32 || dst == LogicalTypeID::UINT64 ||
+               dst == LogicalTypeID::INT32 || dst == LogicalTypeID::INT64 ||
+               dst == LogicalTypeID::INT128 || dst == LogicalTypeID::FLOAT ||
+               dst == LogicalTypeID::DOUBLE;
+    case LogicalTypeID::UINT32:
+        return dst == LogicalTypeID::UINT64 || dst == LogicalTypeID::INT64 ||
+               dst == LogicalTypeID::INT128 || dst == LogicalTypeID::FLOAT ||
+               dst == LogicalTypeID::DOUBLE;
+    case LogicalTypeID::UINT64:
+        return dst == LogicalTypeID::INT128 || dst == LogicalTypeID::FLOAT ||
+               dst == LogicalTypeID::DOUBLE;
+    case LogicalTypeID::FLOAT:
+        return dst == LogicalTypeID::DOUBLE;
+    default:
+        return false;
+    }
+}
+
+// True when `expr` depends on or mutates observable session state (nextval, setval, setseed,
+// currval). Unlike stateless random() / gen_random_uuid(), reordering other filters ahead of
+// these changes observable call counts or returned sequence values (issue #1633).
+bool isStateDependentVolatile(const Expression& expr) {
+    if (expr.expressionType == ExpressionType::LAMBDA) {
+        auto body = expr.constCast<LambdaExpression>().getFunctionExpr();
+        if (body != nullptr && isStateDependentVolatile(*body)) {
+            return true;
+        }
+    }
+    if (expr.expressionType == ExpressionType::FUNCTION) {
+        const auto& func = expr.constCast<ScalarFunctionExpression>().getFunction();
+        if (!func.isReadOnly || func.name == function::SetSeedFunction::name ||
+            func.name == function::CurrValFunction::name) {
+            return true;
+        }
+    }
+    for (auto& child : ExpressionChildrenCollector::collectChildren(expr)) {
+        if (isStateDependentVolatile(*child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// True when `op` evaluates a new volatile expression (not already materialized in `childSchema`),
+// so pushing filters below `op` would change how many times the volatile expression runs.
+bool computesVolatileExpression(const LogicalOperator& op, const Schema& childSchema) {
+    auto hasComputedVolatile = [&](const expression_vector& exprs) {
+        for (auto& expr : exprs) {
+            if (!childSchema.isExpressionInScope(*expr) && ExpressionVisitor::isVolatile(*expr)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    switch (op.getOperatorType()) {
+    case LogicalOperatorType::PROJECTION:
+        return hasComputedVolatile(op.constCast<LogicalProjection>().getExpressionsToProject());
+    case LogicalOperatorType::DISTINCT: {
+        const auto& distinct = op.constCast<LogicalDistinct>();
+        return hasComputedVolatile(distinct.getKeys()) ||
+               hasComputedVolatile(distinct.getPayloads());
+    }
+    case LogicalOperatorType::AGGREGATE: {
+        const auto& agg = op.constCast<LogicalAggregate>();
+        return hasComputedVolatile(agg.getAllKeys()) || hasComputedVolatile(agg.getAggregates());
+    }
+    default:
+        return false;
+    }
+}
+
+// True when evaluating `expr` against `childSchema` cannot throw a runtime error (unlike narrowing
+// casts, division, list indexing, or arbitrary scalar functions). Guards pushing predicates across
 // WITH/PROJECTION/JOIN/AGGREGATE/EXTEND boundaries where inner filters may guard fallible ops.
 bool isNonThrowingInSchema(const Expression& expr, const Schema& childSchema) {
     if (childSchema.isExpressionInScope(expr)) {
@@ -102,6 +207,25 @@ bool isNonThrowingInSchema(const Expression& expr, const Schema& childSchema) {
     case ExpressionType::GREATER_THAN_EQUALS:
     case ExpressionType::LESS_THAN:
     case ExpressionType::LESS_THAN_EQUALS: {
+        for (auto& child : expr.getChildren()) {
+            if (!isNonThrowingInSchema(*child, childSchema)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case ExpressionType::FUNCTION: {
+        const auto& func = expr.constCast<ScalarFunctionExpression>();
+        const auto& name = func.getFunction().name;
+        const bool safeFunc =
+            name == function::ListContainsFunction::name ||
+            name == function::ListCreationFunction::name ||
+            (func.isCast() && func.getNumChildren() == 1 &&
+                isWideningNumericCast(func.getChild(0)->getDataType().getLogicalTypeID(),
+                    func.getDataType().getLogicalTypeID()));
+        if (!safeFunc) {
+            return false;
+        }
         for (auto& child : expr.getChildren()) {
             if (!isNonThrowingInSchema(*child, childSchema)) {
                 return false;
@@ -218,10 +342,19 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitFilterReplace(
     const std::shared_ptr<LogicalOperator>& op) {
     auto& filter = op->constCast<LogicalFilter>();
     auto predicate = filter.getPredicate();
-    // A volatile predicate (e.g. nextval/setval/currval/random) cannot be split, reordered, or
-    // pushed past row-count-changing operators, nor can outer predicates move ahead of it.
-    if (ExpressionVisitor::isVolatile(*predicate)) {
+    // State-dependent volatile predicates (nextval/setval/setseed/currval) are full barriers:
+    // neither they nor filters above them can be reordered across the boundary (issue #1633).
+    if (isStateDependentVolatile(*predicate)) {
         return visitChildren(op);
+    }
+    // Stateless random predicates (random()/gen_random_uuid()) stay intact at this position so
+    // they are not pushed across row-count-changing operators, while outer non-volatile filters
+    // already in `predicateSet` still pass through (e.g. `WHERE random() < 2.0 AND n.v = m.v`
+    // converts CROSS_PRODUCT to HASH_JOIN regardless of conjunct order).
+    if (ExpressionVisitor::isVolatile(*predicate)) {
+        op->setChild(0, visitOperator(filter.getChild(0)));
+        op->computeFlatSchema();
+        return op;
     }
     for (auto& conjunct : predicate->splitOnAND()) {
         if (conjunct->expressionType == ExpressionType::LITERAL) {
@@ -248,11 +381,24 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitUnaryPassThroughR
         return visitChildren(op);
     }
     auto childSchema = op->getChild(0)->getSchema();
+    // Do not push filters past a PROJECTION that computes a volatile expression (e.g. nextval),
+    // which would change how many times it executes.
+    if (computesVolatileExpression(*op, *childSchema)) {
+        return visitChildren(op);
+    }
+    // When a PROJECTION sits directly over AGGREGATE/DISTINCT (the standard WITH ... AGGREGATE
+    // plan shape), allow evaluable fallible predicates to reach visitGroupKeySplitReplace so
+    // group-key predicates like `e1 = entity_id + 0` can still move directly below the aggregate
+    // (visitGroupKeySplitReplace never pushes fallible predicates past inner filters).
+    const auto childType = op->getChild(0)->getOperatorType();
+    const bool allowFallibleToGroupKeySplit =
+        op->getOperatorType() == LogicalOperatorType::PROJECTION &&
+        (childType == LogicalOperatorType::AGGREGATE || childType == LogicalOperatorType::DISTINCT);
     PredicateSet childPSet;
     PredicateSet remainingPSet;
     for (auto& p : predicateSet.getAllPredicates()) {
         if (isPredicateEvaluableInSchema(*childSchema, *p) &&
-            isNonThrowingInSchema(*p, *childSchema)) {
+            (allowFallibleToGroupKeySplit || isNonThrowingInSchema(*p, *childSchema))) {
             childPSet.addPredicate(p);
         } else {
             remainingPSet.addPredicate(p);
@@ -269,6 +415,10 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitUnaryPassThroughR
 std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitGroupKeySplitReplace(
     const std::shared_ptr<LogicalOperator>& op) {
     if (predicateSet.isEmpty() || op->getNumChildren() != 1) {
+        return visitChildren(op);
+    }
+    auto childSchema = op->getChild(0)->getSchema();
+    if (computesVolatileExpression(*op, *childSchema)) {
         return visitChildren(op);
     }
     std::unordered_set<std::string> groupKeyNames;
@@ -288,21 +438,70 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitGroupKeySplitRepl
     if (groupKeyNames.empty()) {
         return visitChildren(op);
     }
-    auto childSchema = op->getChild(0)->getSchema();
     PredicateSet childPSet;
+    // Key-only predicates that may throw (e.g. arithmetic functions like `e1 = entity_id + 0`)
+    // cannot push past inner filters/guards, but placing them directly under the aggregate sees
+    // the exact same key values, avoids building filtered-out groups, and still lets an immediate
+    // regular CROSS_PRODUCT (optionally under a pure PROJECTION) convert into a computed-key
+    // HASH_JOIN.
+    PredicateSet directChildPSet;
     PredicateSet remainingPSet;
     for (auto& p : predicateSet.getAllPredicates()) {
         if (isComposedFromGroupKeys(*p, groupKeyNames) &&
-            isPredicateEvaluableInSchema(*childSchema, *p) &&
-            isNonThrowingInSchema(*p, *childSchema)) {
-            childPSet.addPredicate(p);
+            isPredicateEvaluableInSchema(*childSchema, *p)) {
+            if (isNonThrowingInSchema(*p, *childSchema)) {
+                childPSet.addPredicate(p);
+            } else {
+                directChildPSet.addPredicate(p);
+            }
         } else {
             remainingPSet.addPredicate(p);
         }
     }
     auto childOptimizer =
         FilterPushDownOptimizer(context, cardinalityEstimator, std::move(childPSet));
-    op->setChild(0, childOptimizer.visitOperator(op->getChild(0)));
+    auto childResult = childOptimizer.visitOperator(op->getChild(0));
+    if (!directChildPSet.isEmpty()) {
+        // Look through a single pure non-volatile PROJECTION directly below AGGREGATE/DISTINCT
+        // (the standard `AGGREGATE -> PROJECTION -> CROSS_PRODUCT` shape) so computed-key join
+        // predicates like `e1 = entity_id + 0` still convert CROSS_PRODUCT into HASH_JOIN without
+        // crossing any inner FILTER.
+        auto* cpTarget = childResult.get();
+        LogicalOperator* cpParent = nullptr;
+        if (cpTarget->getOperatorType() == LogicalOperatorType::PROJECTION &&
+            cpTarget->getNumChildren() == 1 &&
+            !computesVolatileExpression(*cpTarget, *cpTarget->getChild(0)->getSchema())) {
+            cpParent = cpTarget;
+            cpTarget = cpTarget->getChild(0).get();
+        }
+        bool canRewriteCP =
+            cpTarget->getOperatorType() == LogicalOperatorType::CROSS_PRODUCT &&
+            !isOptionalAccumulate(cpTarget->constCast<LogicalCrossProduct>().getAccumulateType());
+        if (canRewriteCP && cpParent != nullptr) {
+            const auto* cpSchema = cpTarget->getSchema();
+            for (auto& p : directChildPSet.getAllPredicates()) {
+                if (!isPredicateEvaluableInSchema(*cpSchema, *p)) {
+                    canRewriteCP = false;
+                    break;
+                }
+            }
+        }
+        if (canRewriteCP) {
+            if (cpParent != nullptr) {
+                auto cpShared = cpParent->getChild(0);
+                cpParent->setChild(0,
+                    rewriteCrossProductJoinConditions(cpShared, std::move(directChildPSet)));
+                cpParent->computeFlatSchema();
+            } else {
+                childResult =
+                    rewriteCrossProductJoinConditions(childResult, std::move(directChildPSet));
+            }
+        } else {
+            childResult =
+                appendFiltersStatsAware(directChildPSet.getAllPredicates(), std::move(childResult));
+        }
+    }
+    op->setChild(0, std::move(childResult));
     op->computeFlatSchema();
     predicateSet = std::move(remainingPSet);
     return finishPushDown(op);
@@ -434,6 +633,11 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitCrossProductRepla
         return finishPushDown(op);
     }
 
+    return rewriteCrossProductJoinConditions(op, std::move(remainingPSet));
+}
+
+std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::rewriteCrossProductJoinConditions(
+    const std::shared_ptr<LogicalOperator>& op, PredicateSet remainingPSet) {
     auto probeSchema = op->getChild(0)->getSchema();
     auto buildSchema = op->getChild(1)->getSchema();
     expression_vector predicates;
@@ -471,8 +675,11 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitCrossProductRepla
             computedJoinPredicates.end());
     }
     if (joinConditions.empty()) { // Nothing to push down. Terminate.
-        predicateSet = std::move(remainingPSet);
-        return finishPushDown(op);
+        auto allPredicates = remainingPSet.getAllPredicates();
+        if (allPredicates.empty()) {
+            return op;
+        }
+        return appendFiltersStatsAware(std::move(allPredicates), op);
     }
     auto probeChild = op->getChild(0);
     auto buildChild = op->getChild(1);

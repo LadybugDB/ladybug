@@ -84,6 +84,10 @@ private:
     //   S(a)           S(b)                            S(a)             S(b)
     std::shared_ptr<planner::LogicalOperator> visitCrossProductReplace(
         const std::shared_ptr<planner::LogicalOperator>& op);
+    // Rewrite equality predicates spanning both inputs of a non-optional CROSS_PRODUCT into an
+    // INNER HASH_JOIN, applying any remaining predicates above the join.
+    std::shared_ptr<planner::LogicalOperator> rewriteCrossProductJoinConditions(
+        const std::shared_ptr<planner::LogicalOperator>& op, PredicateSet remainingPSet);
 
     // Push FILTER into SCAN_NODE_TABLE, and turn index lookup into INDEX_SCAN.
     std::shared_ptr<planner::LogicalOperator> visitScanNodeTableReplace(

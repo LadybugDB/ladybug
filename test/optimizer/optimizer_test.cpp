@@ -17,6 +17,7 @@
 #include "graph_test/private_graph_test.h"
 #include "optimizer/remove_unnecessary_distinct_optimizer.h"
 #include "planner/join_order/cost_model.h"
+#include "planner/operator/extend/logical_extend.h"
 #include "planner/operator/extend/logical_recursive_extend.h"
 #include "planner/operator/logical_filter.h"
 #include "planner/operator/logical_hash_join.h"
@@ -3048,16 +3049,15 @@ TEST_F(OptimizerTest, FilterPushDownThroughOptionalMatchProbeToPrimaryKeyScan) {
 }
 
 TEST_F(OptimizerTest, FilterPushDownDoesNotPushBuildPredicateIntoOptionalMatch) {
-    // Build-only filter above OPTIONAL MATCH (LEFT join) must stay above the join:
-    // filtering the build side would synthesize NULL-padded rows instead of returning 0 rows.
+    // Regression guard for the new pass-through/split paths: build-only filters above OPTIONAL
+    // MATCH (LEFT join or OPTIONAL CROSS_PRODUCT) must stay above the join so they return 0 rows
+    // rather than synthesizing NULL-padded rows.
     const std::string leftQuery = "MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b:person) "
                                   "WITH a, b WHERE b.ID = 9999 RETURN a.ID, b.ID";
     auto leftRes = conn->query(leftQuery);
     ASSERT_TRUE(leftRes->isSuccess()) << leftRes->getErrorMessage();
     EXPECT_EQ(leftRes->getNumTuples(), 0u);
 
-    // Build-only filter above uncorrelated OPTIONAL MATCH (OPTIONAL CROSS_PRODUCT) must also
-    // stay above the cross product and return 0 rows (not 8 NULL-padded rows).
     const std::string cpQuery = "MATCH (a:person) OPTIONAL MATCH (b:organisation) "
                                 "WITH a, b WHERE b.ID = 9999 RETURN a.ID, b.ID";
     auto cpRes = conn->query(cpQuery);
@@ -3089,13 +3089,257 @@ TEST_F(OptimizerTest, FilterPushDownThroughExtendAndDistinctToPrimaryKeyScan) {
 }
 
 TEST_F(OptimizerTest, FilterPushDownPreservesWithGuardBeforeFalliblePredicate) {
-    // tinysnb has a person with age = 35; dividing by (a.age - 35) throws if evaluated before
-    // the inner WHERE a.age > 35 guard.
+    // Regression guard for the new PROJECTION pass-through: tinysnb has a person with age = 35,
+    // so dividing by (a.age - 35) must not push ahead of the inner WHERE a.age > 35 guard.
     const std::string query =
         "MATCH (a:person) WHERE a.age > 35 WITH a WHERE 100 / (a.age - 35) > 0 RETURN a.ID";
     auto res = conn->query(query);
     ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
     EXPECT_GT(res->getNumTuples(), 0u);
+}
+
+TEST_F(OptimizerTest, FilterPushDownGroupKeyFunctionCastAndInPredicates) {
+    // Group-key predicates using IN, widening casts (INT64 -> DOUBLE), or computed arithmetic
+    // expressions must still move below AGGREGATE so the aggregate does not materialize full
+    // cross-product groups.
+    main::SystemConfig cfg(64 * 1024 * 1024 /* 64 MiB buffer pool */);
+    auto memDb = std::make_unique<main::Database>("", cfg);
+    auto memConn = std::make_unique<main::Connection>(memDb.get());
+    ASSERT_TRUE(
+        memConn->query("CREATE NODE TABLE Person(id INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(memConn->query("UNWIND range(1, 500) AS i CREATE (:Person {id: i});")->isSuccess());
+
+    // 1) IN over literals pushes all the way below AGGREGATE into the p1 scan branch.
+    {
+        const std::string q = "MATCH (p0:Person) WITH p0.id AS entity_id, COUNT(p0.id) AS m0 "
+                              "MATCH (p1:Person) WITH entity_id, m0, p1.id AS e1, AVG(p1.id) AS m1 "
+                              "WHERE e1 IN [1, 2, 3] RETURN COUNT(*)";
+        auto plan = TestRunner::getLogicalPlan(q, *memConn);
+        auto* agg =
+            findOperator(plan->getLastOperator().get(), planner::LogicalOperatorType::AGGREGATE);
+        ASSERT_NE(agg, nullptr);
+        EXPECT_TRUE(hasOperatorType(agg->getChild(0).get(), planner::LogicalOperatorType::FILTER))
+            << plan->getLastOperator()->toString();
+        auto res = memConn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 1500);
+    }
+
+    // 2) Implicit widening cast (e1 < 5.5 -> CAST_TO_DOUBLE(e1) < 5.5) pushes below AGGREGATE.
+    {
+        const std::string q = "MATCH (p0:Person) WITH p0.id AS entity_id, COUNT(p0.id) AS m0 "
+                              "MATCH (p1:Person) WITH entity_id, m0, p1.id AS e1, AVG(p1.id) AS m1 "
+                              "WHERE e1 < 5.5 RETURN COUNT(*)";
+        auto plan = TestRunner::getLogicalPlan(q, *memConn);
+        auto* agg =
+            findOperator(plan->getLastOperator().get(), planner::LogicalOperatorType::AGGREGATE);
+        ASSERT_NE(agg, nullptr);
+        EXPECT_TRUE(hasOperatorType(agg->getChild(0).get(), planner::LogicalOperatorType::FILTER))
+            << plan->getLastOperator()->toString();
+        auto res = memConn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 2500);
+    }
+
+    // 3) Potentially-throwing group-key equality (`e1 = entity_id + 0`) moves directly under
+    //    AGGREGATE and converts the underlying CROSS_PRODUCT into a computed-key HASH_JOIN.
+    {
+        const std::string q = "MATCH (p0:Person) WITH p0.id AS entity_id, COUNT(p0.id) AS m0 "
+                              "MATCH (p1:Person) WITH entity_id, m0, p1.id AS e1, AVG(p1.id) AS m1 "
+                              "WHERE e1 = entity_id + 0 RETURN COUNT(*)";
+        auto plan = TestRunner::getLogicalPlan(q, *memConn);
+        auto* agg =
+            findOperator(plan->getLastOperator().get(), planner::LogicalOperatorType::AGGREGATE);
+        ASSERT_NE(agg, nullptr);
+        EXPECT_TRUE(
+            hasOperatorType(agg->getChild(0).get(), planner::LogicalOperatorType::HASH_JOIN))
+            << plan->getLastOperator()->toString();
+        auto res = memConn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 500);
+    }
+
+    // 4) Potentially-throwing group-key filter after an inner guard stays above the inner guard
+    //    (below AGGREGATE), never throwing divide-by-zero.
+    {
+        const std::string q = "MATCH (a:person) WHERE a.age > 35 "
+                              "WITH a.age AS age, count(*) AS c "
+                              "WHERE 100 / (age - 35) > 0 RETURN age, c";
+        auto res = conn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        EXPECT_GT(res->getNumTuples(), 0u);
+    }
+}
+
+TEST_F(OptimizerTest, FilterPushDownRandomVsStatefulVolatileBarriers) {
+    auto memDb = std::make_unique<main::Database>("", main::SystemConfig());
+    auto memConn = std::make_unique<main::Connection>(memDb.get());
+    ASSERT_TRUE(
+        memConn->query("CREATE NODE TABLE K(id INT64, v INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(
+        memConn->query("UNWIND range(1, 500) AS i CREATE (:K {id: i, v: i});")->isSuccess());
+
+    // Stateless random() must NOT hold back a join equality written after it: `n.v = m.v` still
+    // converts the CROSS_PRODUCT into a HASH_JOIN with the random() FILTER above the join.
+    {
+        const std::string q =
+            "MATCH (n:K), (m:K) WHERE random() < 2.0 AND n.v = m.v RETURN count(*)";
+        auto plan = TestRunner::getLogicalPlan(q, *memConn);
+        EXPECT_TRUE(
+            hasOperatorType(plan->getLastOperator().get(), planner::LogicalOperatorType::HASH_JOIN))
+            << plan->getLastOperator()->toString();
+        EXPECT_FALSE(hasOperatorType(plan->getLastOperator().get(),
+            planner::LogicalOperatorType::CROSS_PRODUCT))
+            << plan->getLastOperator()->toString();
+        auto res = memConn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 500);
+    }
+
+    // Filters must NOT push through a PROJECTION or DISTINCT that computes nextval('s'), which
+    // would reduce how many times nextval() executes and alter currval('s').
+    ASSERT_TRUE(memConn->query("CREATE NODE TABLE T(id INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(memConn->query("UNWIND range(1, 10000) AS i CREATE (:T {id: i});")->isSuccess());
+    ASSERT_TRUE(memConn->query("CALL threads=1;")->isSuccess());
+    {
+        ASSERT_TRUE(memConn->query("CREATE SEQUENCE s1;")->isSuccess());
+        auto res = memConn->query("MATCH (t:T) WITH t, nextval('s1') AS n "
+                                  "WHERE t.id > 9990 RETURN count(*), min(n), max(n);");
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        auto tuple = res->getNext();
+        EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), 10);
+        EXPECT_EQ(tuple->getValue(1)->getValue<int64_t>(), 5);
+        EXPECT_EQ(tuple->getValue(2)->getValue<int64_t>(), 5);
+        auto curr = memConn->query("RETURN currval('s1');");
+        ASSERT_TRUE(curr->isSuccess()) << curr->getErrorMessage();
+        EXPECT_EQ(curr->getNext()->getValue(0)->getValue<int64_t>(), 5);
+    }
+    {
+        ASSERT_TRUE(memConn->query("CREATE SEQUENCE s2;")->isSuccess());
+        auto res = memConn->query("MATCH (t:T) WITH DISTINCT t.id AS id, nextval('s2') AS n "
+                                  "WHERE id > 9990 RETURN count(*), min(n), max(n);");
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        auto tuple = res->getNext();
+        EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), 10);
+        EXPECT_EQ(tuple->getValue(1)->getValue<int64_t>(), 5);
+        EXPECT_EQ(tuple->getValue(2)->getValue<int64_t>(), 5);
+        auto curr = memConn->query("RETURN currval('s2');");
+        ASSERT_TRUE(curr->isSuccess()) << curr->getErrorMessage();
+        EXPECT_EQ(curr->getNext()->getValue(0)->getValue<int64_t>(), 5);
+    }
+}
+
+TEST_F(OptimizerTest, FilterPushDownMarkCountInnerBuildAndPackedExtend) {
+    // 1) MARK join (EXISTS subquery): probe-only predicate pushes to PRIMARY_KEY_SCAN.
+    {
+        const std::string q = "MATCH (a:person) WITH a, EXISTS { MATCH (a)-[:knows]->(:person) } "
+                              "AS hasFriend WHERE a.ID = 0 RETURN a.ID, hasFriend";
+        auto plan = getRoot(q);
+        std::vector<planner::LogicalOperator*> scans;
+        collectOperators(plan->getLastOperator().get(),
+            planner::LogicalOperatorType::SCAN_NODE_TABLE, scans);
+        bool foundPKScan = false;
+        for (auto* op : scans) {
+            if (op->constCast<planner::LogicalScanNodeTable>().getScanType() ==
+                planner::LogicalScanNodeTableType::PRIMARY_KEY_SCAN) {
+                foundPKScan = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(foundPKScan) << plan->getLastOperator()->toString();
+        auto res = conn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        ASSERT_EQ(res->getNumTuples(), 1u);
+        auto tuple = res->getNext();
+        EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), 0);
+        EXPECT_TRUE(tuple->getValue(1)->getValue<bool>());
+    }
+
+    // 2) COUNT join (COUNT subquery): probe-only predicate pushes to PRIMARY_KEY_SCAN.
+    {
+        const std::string q = "MATCH (a:person) WITH a, COUNT { MATCH (a)-[:knows]->(:person) } "
+                              "AS numFriends WHERE a.ID = 0 RETURN a.ID, numFriends";
+        auto plan = getRoot(q);
+        std::vector<planner::LogicalOperator*> scans;
+        collectOperators(plan->getLastOperator().get(),
+            planner::LogicalOperatorType::SCAN_NODE_TABLE, scans);
+        bool foundPKScan = false;
+        for (auto* op : scans) {
+            if (op->constCast<planner::LogicalScanNodeTable>().getScanType() ==
+                planner::LogicalScanNodeTableType::PRIMARY_KEY_SCAN) {
+                foundPKScan = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(foundPKScan) << plan->getLastOperator()->toString();
+        auto res = conn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        ASSERT_EQ(res->getNumTuples(), 1u);
+        auto tuple = res->getNext();
+        EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), 0);
+        EXPECT_EQ(tuple->getValue(1)->getValue<int64_t>(), 3);
+    }
+
+    // 3) INNER hash join build-side push: predicate on build-only column pushes into build scan.
+    {
+        const std::string q = "MATCH (a:person)-[:knows]->(b:person), (c:person)-[:knows]->(b) "
+                              "WITH a, b, c WHERE c.ID = 0 RETURN count(*)";
+        auto plan = getRoot(q);
+        std::vector<planner::LogicalOperator*> scans;
+        collectOperators(plan->getLastOperator().get(),
+            planner::LogicalOperatorType::SCAN_NODE_TABLE, scans);
+        bool foundPKScan = false;
+        for (auto* op : scans) {
+            if (op->constCast<planner::LogicalScanNodeTable>().getScanType() ==
+                planner::LogicalScanNodeTableType::PRIMARY_KEY_SCAN) {
+                foundPKScan = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(foundPKScan) << plan->getLastOperator()->toString();
+        auto res = conn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        EXPECT_GT(res->getNext()->getValue(0)->getValue<int64_t>(), 0);
+    }
+
+    // 4) PACKED_EXTEND zone map pushdown with enable_packed_path_extend=true.
+    {
+        auto memDb = std::make_unique<main::Database>("", main::SystemConfig());
+        auto memConn = std::make_unique<main::Connection>(memDb.get());
+        ASSERT_TRUE(memConn->query("CREATE NODE TABLE N(id INT64, PRIMARY KEY(id));")->isSuccess());
+        ASSERT_TRUE(memConn->query("CREATE REL TABLE E(FROM N TO N, w INT64);")->isSuccess());
+        ASSERT_TRUE(memConn->query("UNWIND range(1, 10) AS i CREATE (:N {id: i});")->isSuccess());
+        ASSERT_TRUE(
+            memConn
+                ->query("MATCH (a:N), (b:N) WHERE b.id = a.id + 1 CREATE (a)-[:E {w: a.id}]->(b);")
+                ->isSuccess());
+        ASSERT_TRUE(memConn->query("CALL enable_packed_path_extend=true;")->isSuccess());
+        // Put the rel-property predicates after WITH (without projecting a.id/c.id so no
+        // QUERY_PRIMARY_KEY_LOOKUP sits in between) so the MATCH plans PACKED_EXTEND and
+        // FilterPushDownOptimizer pushes the edge predicates into PACKED_EXTEND's zone maps.
+        const std::string q = "MATCH (a:N)-[r1:E]->(b:N)-[r2:E]->(c:N) "
+                              "WITH r1, r2 WHERE r1.w > 3 AND r2.w < 8 "
+                              "RETURN r1.w, r2.w";
+        auto plan = TestRunner::getLogicalPlan(q, *memConn);
+        std::vector<planner::LogicalOperator*> packedExtends;
+        collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::PACKED_EXTEND,
+            packedExtends);
+        ASSERT_FALSE(packedExtends.empty()) << plan->getLastOperator()->toString();
+        bool hasZoneMapPredicate = false;
+        for (auto* op : packedExtends) {
+            for (const auto& predSet :
+                op->constCast<planner::LogicalExtend>().getPropertyPredicates()) {
+                if (!predSet.isEmpty()) {
+                    hasZoneMapPredicate = true;
+                    break;
+                }
+            }
+        }
+        EXPECT_TRUE(hasZoneMapPredicate) << plan->getLastOperator()->toString();
+        auto res = memConn->query(q);
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        EXPECT_EQ(res->getNumTuples(), 3u);
+    }
 }
 
 } // namespace testing
