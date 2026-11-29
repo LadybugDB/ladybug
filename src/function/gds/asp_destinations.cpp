@@ -89,6 +89,12 @@ public:
         denseObjects = GDSDenseObjectManager<std::atomic<multiplicity_t>>();
         curDenseMultiplicities = std::make_unique<DenseMultiplicitiesReference>(denseObjects);
         nextDenseMultiplicities = std::make_unique<DenseMultiplicitiesReference>(denseObjects);
+        // The destinations writer reads the current multiplicities even when the edge
+        // compute terminates before pinning any table (e.g. an empty output mask makes
+        // terminate() true on the first iteration, before any beginFrontierCompute).
+        // Default to the sparse references so the writer never sees null (see #1734).
+        curMultiplicities = curSparseMultiplicities.get();
+        nextMultiplicities = nextSparseMultiplicities.get();
     }
 
     void pinCurTableID(table_id_t tableID) {
