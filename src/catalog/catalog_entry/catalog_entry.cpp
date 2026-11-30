@@ -8,8 +8,10 @@
 #include "catalog/catalog_entry/sequence_catalog_entry.h"
 #include "catalog/catalog_entry/table_catalog_entry.h"
 #include "catalog/catalog_entry/type_catalog_entry.h"
+#include "common/exception/runtime.h"
 #include "common/serializer/deserializer.h"
 #include "transaction/transaction.h"
+#include <format>
 
 namespace lbug {
 namespace catalog {
@@ -64,7 +66,9 @@ std::unique_ptr<CatalogEntry> CatalogEntry::deserialize(common::Deserializer& de
         entry = GraphCatalogEntry::deserialize(deserializer);
     } break;
     default:
-        UNREACHABLE_CODE;
+        // Not UNREACHABLE_CODE: the type comes from the file, so a corrupted catalog gets here.
+        throw common::RuntimeException(std::format(
+            "Corrupted catalog: unknown catalog entry type {}.", static_cast<uint32_t>(type)));
     }
     entry->type = type;
     entry->name = std::move(name);

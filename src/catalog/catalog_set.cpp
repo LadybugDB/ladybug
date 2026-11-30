@@ -414,6 +414,7 @@ std::unique_ptr<CatalogSet> CatalogSet::deserialize(Catalog* catalog, Deserializ
     uint64_t numEntries = 0;
     deserializer.validateDebuggingInfo(debuggingInfo, "numEntries");
     deserializer.deserializeValue<uint64_t>(numEntries);
+    deserializer.validateLength(numEntries);
     for (uint64_t i = 0; i < numEntries; i++) {
         auto entry = CatalogEntry::deserialize(deserializer);
         if (entry != nullptr) {

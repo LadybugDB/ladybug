@@ -57,6 +57,10 @@ public:
     bool finished() override;
 
     uint64_t getReadOffset() const override { return fileOffset - bufferSize + bufferOffset; }
+    uint64_t getRemainingSize() const override {
+        const auto readOffset = getReadOffset();
+        return readOffset < fileSize ? fileSize - readOffset : 0;
+    }
     FileInfo* getFileInfo() const { return &fileInfo; }
 
 private:

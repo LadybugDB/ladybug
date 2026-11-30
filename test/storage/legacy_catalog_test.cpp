@@ -5,6 +5,7 @@
 
 #include "catalog/catalog_entry/graph_catalog_entry.h"
 #include "catalog/catalog_set.h"
+#include "common/exception/runtime.h"
 #include "common/file_system/local_file_system.h"
 #include "common/serializer/buffer_writer.h"
 #include "common/serializer/serializer.h"
@@ -86,6 +87,20 @@ protected:
         return toBytes(*writer);
     }
 
+    // A `graphs` catalog set whose only entry has the given type and a name with the given
+    // length prefix, but no bytes behind it.
+    static std::vector<uint8_t> serializeTruncatedEntry(CatalogEntryType type,
+        uint64_t nameLength) {
+        auto writer = std::make_shared<BufferWriter>();
+        Serializer serializer{writer};
+        writeCatalogSetPrefix(serializer, 1);
+        serializer.writeDebuggingInfo("type");
+        serializer.serializeValue(type);
+        serializer.writeDebuggingInfo("name");
+        serializer.serializeValue<uint64_t>(nameLength);
+        return toBytes(*writer);
+    }
+
     // Rewrites the database as storage version 40 with an empty catalog followed by
     // bytesAfterCatalog. With legacyHeader, the header ends at the database ID and is followed by
     // byteAfterHeader, as before 0.15.0; otherwise it keeps the 0.15.0+ format byte.
@@ -125,6 +140,25 @@ protected:
         }
         fileInfo->writeFile(headerBytes.data(), headerBytes.size(), 0);
         fileInfo->syncFile();
+    }
+
+    std::vector<uint8_t> readDatabaseFile() const {
+        LocalFileSystem fileSystem{""};
+        auto fileInfo = fileSystem.openFile(databasePath, FileOpenFlags(FileFlags::READ_ONLY));
+        std::vector<uint8_t> bytes(fileInfo->getFileSize());
+        fileInfo->readFromFile(bytes.data(), bytes.size(), 0);
+        return bytes;
+    }
+
+    void expectOpenFailsWith(const std::string& expectedMessage) {
+        const auto bytesBeforeOpen = readDatabaseFile();
+        try {
+            createDBAndConn();
+            FAIL() << "Expected the corrupted catalog to be rejected.";
+        } catch (const RuntimeException& e) {
+            EXPECT_NE(std::string{e.what()}.find(expectedMessage), std::string::npos) << e.what();
+        }
+        EXPECT_EQ(readDatabaseFile(), bytesBeforeOpen);
     }
 };
 
@@ -182,6 +216,35 @@ TEST_F(LegacyCatalogTest, Version40WithFormatByteReadsGraphs) {
         rewriteAsVersion40(serializeGraphsSet("kept"), false /* legacyHeader */));
     createDBAndConn();
     EXPECT_EQ(getGraphNames(), std::vector<std::string>{"kept"});
+}
+
+TEST_F(LegacyCatalogTest, OversizedNameLengthIsRejected) {
+    if (inMemMode) {
+        GTEST_SKIP();
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        rewriteAsVersion40(serializeTruncatedEntry(CatalogEntryType::GRAPH_ENTRY, 1ull << 40),
+            false /* legacyHeader */));
+    expectOpenFailsWith("Corrupted data");
+}
+
+TEST_F(LegacyCatalogTest, OversizedEntryCountIsRejected) {
+    if (inMemMode) {
+        GTEST_SKIP();
+    }
+    // nextOID and numEntries both read as 2^64 - 1.
+    ASSERT_NO_FATAL_FAILURE(
+        rewriteAsVersion40(std::vector<uint8_t>(64, 0xFF), false /* legacyHeader */));
+    expectOpenFailsWith("Corrupted data");
+}
+
+TEST_F(LegacyCatalogTest, UnknownEntryTypeIsRejected) {
+    if (inMemMode) {
+        GTEST_SKIP();
+    }
+    ASSERT_NO_FATAL_FAILURE(rewriteAsVersion40(
+        serializeTruncatedEntry(static_cast<CatalogEntryType>(99), 0), false /* legacyHeader */));
+    expectOpenFailsWith("unknown catalog entry type 99");
 }
 
 } // namespace testing
