@@ -314,8 +314,9 @@ public:
 
     void serialize(common::Serializer& ser) const;
     void serializeSnapshot(common::Serializer& ser, common::transaction_t snapshotTS) const;
-    // hasGraphs is false for files written before 0.15.0, which end at internalFunctions.
-    void deserialize(common::Deserializer& deSer, bool hasGraphs = true);
+    // hasGraphs is false for files written before 0.15.0, which end at internalFunctions. It has
+    // no default: a caller that reads a `graphs` set from such a file parses stale bytes.
+    void deserialize(common::Deserializer& deSer, bool hasGraphs);
 
     template<class TARGET>
     TARGET* ptrCast() {

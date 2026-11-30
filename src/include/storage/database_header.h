@@ -28,6 +28,12 @@ struct DatabaseHeader {
     bool legacyLayout{false};
 
     // The `graphs` catalog set and the header format byte were both first released in 0.15.0.
+    // For storage version 40 the answer is a best effort, wrong in two cases. Both read the bytes
+    // after the catalog as a `graphs` set, which is what every reader did before this check:
+    // - the byte after a pre-0.15.0 header is uninitialized and happens to hold the format byte;
+    // - 0.15.x or 0.16.x opened a pre-0.15.0 file and checkpointed it without a catalog change.
+    //   That rewrites the header with the format byte and leaves the old catalog in place. Those
+    //   releases had already read the same bytes as a `graphs` set to open the file.
     bool hasGraphCatalogSet() const {
         return storageVersion > StorageVersionInfo::STORAGE_VERSION_40 || !legacyLayout;
     }
