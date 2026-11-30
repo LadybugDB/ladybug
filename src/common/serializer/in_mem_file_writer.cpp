@@ -19,7 +19,9 @@ void InMemFileWriter::write(const uint8_t* data, uint64_t size) {
                 memcpy(lastPage->getData() + pageOffset, data + (size - remaining), toCopy);
                 remaining -= toCopy;
             }
-            pages.push_back(mm.allocateBuffer(false, LBUG_PAGE_SIZE));
+            // Zeroed: whole pages are flushed to the database file, so whatever follows the
+            // serialized bytes would otherwise put stale process memory on disk.
+            pages.push_back(mm.allocateBuffer(true, LBUG_PAGE_SIZE));
             pageOffset = 0;
         }
         auto toCopy = std::min(remaining, LBUG_PAGE_SIZE - pageOffset);
