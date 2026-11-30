@@ -32,6 +32,7 @@ std::unique_ptr<CreateIndexRecord> CreateIndexRecord::deserialize(Deserializer& 
     retVal->indexInfo = std::make_unique<IndexInfo>(IndexInfo::deserialize(deserializer));
     uint64_t treeSize = 0;
     deserializer.deserializeValue<uint64_t>(treeSize);
+    deserializer.validateLength(treeSize);
     retVal->treeBytes.resize(treeSize);
     if (treeSize > 0) {
         deserializer.read(retVal->treeBytes.data(), treeSize);

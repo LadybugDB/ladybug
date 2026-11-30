@@ -26,6 +26,7 @@ public:
         auto lockGuard = lock();
         uint64_t numGroups = 0;
         deSer.deserializeValue<uint64_t>(numGroups);
+        deSer.validateLength(numGroups);
         groups.clear();
         groups.reserve(numGroups);
         for (auto i = 0u; i < numGroups; i++) {

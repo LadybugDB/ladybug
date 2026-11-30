@@ -199,6 +199,7 @@ std::unique_ptr<NodeTableCatalogEntry> NodeTableCatalogEntry::deserialize(
                 ::lbug::storage::StorageVersionInfo::STORAGE_VERSION_47) {
                 auto numListKeys = uint64_t{0};
                 deserializer.deserializeValue(numListKeys);
+                deserializer.validateLength(numListKeys);
                 nodeTableEntry->listPartitionKeys.reserve(numListKeys);
                 for (auto i = 0u; i < numListKeys; i++) {
                     std::string encodedKey;

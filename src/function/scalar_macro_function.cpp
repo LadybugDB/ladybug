@@ -46,6 +46,7 @@ std::unique_ptr<ScalarMacroFunction> ScalarMacroFunction::deserialize(Deserializ
     default_macro_args defaultArgs;
     uint64_t vectorSize = 0;
     deserializer.deserializeValue(vectorSize);
+    deserializer.validateLength(vectorSize);
     defaultArgs.reserve(vectorSize);
     for (auto i = 0u; i < vectorSize; i++) {
         std::string key;
