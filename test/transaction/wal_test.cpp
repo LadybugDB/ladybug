@@ -2,7 +2,9 @@
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -1515,6 +1517,51 @@ TEST_F(WalTest, TornWALTailInsideLargeStringRecord) {
     ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
     ASSERT_TRUE(res->hasNext());
     EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 0);
+}
+
+// A corrupted length prefix inside a record must be reported before anything is allocated for
+// it: the record's checksum is only verified after the whole record has been read.
+TEST_F(WalTest, CorruptedWALHugeLengthIsRejectedBeforeAllocating) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    const std::string tableName = "TableWithAnEasilyFoundNameInTheWAL";
+    ASSERT_TRUE(conn->query("CALL force_checkpoint_on_close=false")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL auto_checkpoint=false")->isSuccess());
+    ASSERT_TRUE(conn->query(std::format("CREATE NODE TABLE {}(id INT64 PRIMARY KEY);", tableName))
+                    ->isSuccess());
+    auto walFilePath = lbug::storage::StorageUtils::getWALFilePath(databasePath);
+    conn.reset();
+    database.reset();
+
+    std::string wal;
+    {
+        std::ifstream walFile(walFilePath, std::ios::binary);
+        wal.assign(std::istreambuf_iterator<char>(walFile), std::istreambuf_iterator<char>());
+    }
+    // The table name is serialized as a 64-bit length followed by its bytes.
+    const auto nameLength = static_cast<uint64_t>(tableName.size());
+    const auto nameWithLength =
+        std::string(reinterpret_cast<const char*>(&nameLength), sizeof(nameLength)) + tableName;
+    const auto lengthOffset = wal.find(nameWithLength);
+    ASSERT_NE(lengthOffset, std::string::npos);
+    const uint64_t hugeLength = 1ull << 40;
+    {
+        std::fstream walFile(walFilePath, std::ios::binary | std::ios::in | std::ios::out);
+        walFile.seekp(static_cast<std::streamoff>(lengthOffset));
+        walFile.write(reinterpret_cast<const char*>(&hugeLength), sizeof(hugeLength));
+    }
+
+    // Strict recovery reports the damage as a database error, not as std::bad_alloc.
+    systemConfig->throwOnWalReplayFailure = true;
+    EXPECT_THROW(createDBAndConn(), lbug::common::Exception);
+    // Non-strict recovery drops the damaged transaction.
+    systemConfig->throwOnWalReplayFailure = false;
+    createDBAndConn();
+    auto res =
+        conn->query(std::format("CALL show_tables() WHERE name = '{}' RETURN *;", tableName));
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    EXPECT_EQ(res->getNumTuples(), 0);
 }
 
 TEST_F(WalTest, WALFileLeftoverFromPreviousDBNewReadOnlyDB) {
