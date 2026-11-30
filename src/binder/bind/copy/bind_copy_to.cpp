@@ -20,7 +20,7 @@ std::unique_ptr<BoundStatement> Binder::bindCopyToClause(const Statement& statem
     auto fileTypeInfo = bindFileTypeInfo({boundFilePath});
     std::vector<std::string> columnNames;
     auto parsedQuery = copyToStatement.getStatement();
-    auto query = bindQuery(*parsedQuery);
+    auto query = bind(*parsedQuery);
     auto columns = query->getStatementResult()->getColumns();
     auto fileTypeStr = fileTypeInfo.fileTypeStr;
     auto name = std::format("COPY_{}", fileTypeStr);
