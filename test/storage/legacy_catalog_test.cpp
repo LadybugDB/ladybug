@@ -101,6 +101,28 @@ protected:
         return toBytes(*writer);
     }
 
+    // A `graphs` catalog set whose only entry is an index that announces an auxiliary buffer of
+    // the given size, but has no bytes behind it.
+    static std::vector<uint8_t> serializeIndexEntryWithAuxBufferSize(uint64_t auxBufferSize) {
+        auto writer = std::make_shared<BufferWriter>();
+        Serializer serializer{writer};
+        writeCatalogSetPrefix(serializer, 1);
+        serializer.writeDebuggingInfo("type");
+        serializer.serializeValue(CatalogEntryType::INDEX_ENTRY);
+        serializer.writeDebuggingInfo("name");
+        serializer.serializeValue(std::string{"idx"});
+        serializer.writeDebuggingInfo("oid");
+        serializer.serializeValue<oid_t>(0);
+        serializer.writeDebuggingInfo("hasParent_");
+        serializer.serializeValue(false);
+        serializer.serializeValue(std::string{"HASH"});
+        serializer.serializeValue<table_id_t>(0);
+        serializer.serializeValue(std::string{"idx"});
+        serializer.serializeVector(std::vector<property_id_t>{0});
+        serializer.serializeValue<uint64_t>(auxBufferSize);
+        return toBytes(*writer);
+    }
+
     // Rewrites the database as storage version 40 with an empty catalog followed by
     // bytesAfterCatalog. With legacyHeader, the header ends at the database ID and is followed by
     // byteAfterHeader, as before 0.15.0; otherwise it keeps the 0.15.0+ format byte.
@@ -235,6 +257,15 @@ TEST_F(LegacyCatalogTest, OversizedEntryCountIsRejected) {
     // nextOID and numEntries both read as 2^64 - 1.
     ASSERT_NO_FATAL_FAILURE(
         rewriteAsVersion40(std::vector<uint8_t>(64, 0xFF), false /* legacyHeader */));
+    expectOpenFailsWith("Corrupted data");
+}
+
+TEST_F(LegacyCatalogTest, OversizedIndexAuxBufferIsRejected) {
+    if (inMemMode) {
+        GTEST_SKIP();
+    }
+    ASSERT_NO_FATAL_FAILURE(rewriteAsVersion40(serializeIndexEntryWithAuxBufferSize(1ull << 40),
+        false /* legacyHeader */));
     expectOpenFailsWith("Corrupted data");
 }
 

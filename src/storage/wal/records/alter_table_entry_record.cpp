@@ -101,6 +101,7 @@ static decltype(auto) deserializeAlterRecord(Deserializer& deserializer) {
     case AlterType::SET_SORTED_BY: {
         uint64_t numProperties = 0;
         deserializer.deserializeValue(numProperties);
+        deserializer.validateLength(numProperties);
         std::vector<BoundSortedByProperty> properties;
         properties.reserve(numProperties);
         for (auto i = 0u; i < numProperties; ++i) {

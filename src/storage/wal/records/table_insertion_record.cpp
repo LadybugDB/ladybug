@@ -51,6 +51,7 @@ std::unique_ptr<TableInsertionRecord> TableInsertionRecord::deserialize(Deserial
     if (deserializer.hasRemainingData()) {
         deserializer.validateDebuggingInfo(key, "num_vectors");
         deserializer.deserializeValue(numVectors);
+        deserializer.validateLength(numVectors);
         auto vectorsState = DataChunkState::getSingleValueDataChunkState();
         vectors.reserve(numVectors);
         for (auto i = 0u; i < numVectors; i++) {

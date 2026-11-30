@@ -1373,6 +1373,7 @@ void NodeTable::deserialize(main::ClientContext* context, StorageManager* storag
     std::vector<std::unique_ptr<uint8_t[]>> storageInfoBuffers;
     uint64_t numIndexes = 0u;
     deSer.deserializeValue<uint64_t>(numIndexes);
+    deSer.validateLength(numIndexes);
     indexInfos.reserve(numIndexes);
     storageInfoBufferSizes.reserve(numIndexes);
     storageInfoBuffers.reserve(numIndexes);
@@ -1381,6 +1382,7 @@ void NodeTable::deserialize(main::ClientContext* context, StorageManager* storag
         indexInfos.push_back(indexInfo);
         uint64_t storageInfoSize = 0u;
         deSer.deserializeValue<uint64_t>(storageInfoSize);
+        deSer.validateLength(storageInfoSize);
         storageInfoBufferSizes.push_back(storageInfoSize);
         auto storageInfoBuffer = std::make_unique<uint8_t[]>(storageInfoSize);
         deSer.read(storageInfoBuffer.get(), storageInfoSize);

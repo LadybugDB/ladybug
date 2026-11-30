@@ -926,6 +926,7 @@ std::unique_ptr<Value> Value::deserialize(Deserializer& deserializer) {
     case PhysicalTypeID::ARRAY:
     case PhysicalTypeID::LIST:
     case PhysicalTypeID::STRUCT: {
+        deserializer.validateLength(val->childrenSize);
         val->children.resize(val->childrenSize);
         for (auto i = 0u; i < val->childrenSize; i++) {
             val->children[i] = deserialize(deserializer);
