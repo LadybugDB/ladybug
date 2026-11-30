@@ -74,11 +74,11 @@ public:
 
     void validateDebuggingInfo(std::string& value, const std::string& expectedVal);
 
-    // Throws if a length prefix asks for more elements than the input has bytes left. Every
-    // serialized element takes at least one byte, so a larger length can only come from a
+    // Throws if a length prefix asks for more elements than the input can still hold, given
+    // that each takes at least minElementSize bytes. A larger length can only come from a
     // corrupted or misread stream, and allocating for it first would exhaust memory instead of
     // reporting the error.
-    void validateLength(uint64_t length) const;
+    void validateLength(uint64_t length, uint64_t minElementSize = 1) const;
 
     template<typename T>
     void deserializeOptionalValue(std::unique_ptr<T>& value) {
@@ -93,7 +93,7 @@ public:
     void deserializeMap(std::map<T1, T2>& values) {
         uint64_t mapSize = 0;
         deserializeValue<uint64_t>(mapSize);
-        validateLength(mapSize);
+        validateLength(mapSize, minSerializedSize<T1>());
         for (auto i = 0u; i < mapSize; i++) {
             T1 key;
             deserializeValue<T1>(key);
@@ -106,7 +106,7 @@ public:
     void deserializeUnorderedMap(std::unordered_map<T1, T2>& values) {
         uint64_t mapSize = 0;
         deserializeValue<uint64_t>(mapSize);
-        validateLength(mapSize);
+        validateLength(mapSize, minSerializedSize<T1>() + minSerializedSize<T2>());
         for (auto i = 0u; i < mapSize; i++) {
             T1 key;
             deserializeValue<T1>(key);
@@ -120,7 +120,7 @@ public:
     void deserializeUnorderedMapOfPtrs(std::unordered_map<T1, std::unique_ptr<T2>>& values) {
         uint64_t mapSize = 0;
         deserializeValue<uint64_t>(mapSize);
-        validateLength(mapSize);
+        validateLength(mapSize, minSerializedSize<T1>());
         values.reserve(mapSize);
         for (auto i = 0u; i < mapSize; i++) {
             T1 key;
@@ -134,7 +134,11 @@ public:
     void deserializeVector(std::vector<T>& values) {
         uint64_t vectorSize = 0;
         deserializeValue(vectorSize);
-        validateLength(vectorSize);
+        if constexpr (requires(Deserializer& deser) { T::deserialize(deser); }) {
+            validateLength(vectorSize);
+        } else {
+            validateLength(vectorSize, minSerializedSize<T>());
+        }
         values.resize(vectorSize);
         for (auto& value : values) {
             if constexpr (requires(Deserializer& deser) { T::deserialize(deser); }) {
@@ -184,12 +188,19 @@ public:
     void deserializeUnorderedSet(std::unordered_set<T>& values) {
         uint64_t setSize = 0;
         deserializeValue(setSize);
-        validateLength(setSize);
+        validateLength(setSize, minSerializedSize<T>());
         for (auto i = 0u; i < setSize; i++) {
             T value;
             deserializeValue<T>(value);
             values.insert(value);
         }
+    }
+
+private:
+    // The fewest bytes deserializeValue<T> reads: the value itself, or a string's length prefix.
+    template<typename T>
+    static constexpr uint64_t minSerializedSize() {
+        return std::is_same_v<std::string, T> ? sizeof(uint64_t) : sizeof(T);
     }
 
 private:

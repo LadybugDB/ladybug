@@ -15,13 +15,12 @@ void Deserializer::deserializeValue(std::string& value) {
     this->read(reinterpret_cast<uint8_t*>(value.data()), valueLength);
 }
 
-void Deserializer::validateLength(uint64_t length) const {
+void Deserializer::validateLength(uint64_t length, uint64_t minElementSize) const {
     const auto remainingSize = reader->getRemainingSize();
-    if (length > remainingSize) {
-        throw RuntimeException(
-            std::format("Corrupted data: read a length of {} at offset {}, but only {} bytes "
-                        "remain.",
-                length, getReadOffset(), remainingSize));
+    if (length > remainingSize / minElementSize) {
+        throw RuntimeException(std::format(
+            "Corrupted data: read a length of {} at offset {}, but only {} bytes remain.", length,
+            getReadOffset(), remainingSize));
     }
 }
 

@@ -160,6 +160,7 @@ static decltype(auto) deserializeAlterRecord(Deserializer& deserializer) {
     case AlterType::SET_SORTED_BY: {
         uint64_t numProperties = 0;
         deserializer.deserializeValue(numProperties);
+        deserializer.validateLength(numProperties);
         std::vector<BoundSortedByProperty> properties;
         properties.reserve(numProperties);
         for (auto i = 0u; i < numProperties; ++i) {
@@ -248,6 +249,7 @@ std::unique_ptr<CreateIndexRecord> CreateIndexRecord::deserialize(Deserializer& 
     retVal->indexInfo = std::make_unique<IndexInfo>(IndexInfo::deserialize(deserializer));
     uint64_t treeSize = 0;
     deserializer.deserializeValue<uint64_t>(treeSize);
+    deserializer.validateLength(treeSize);
     retVal->treeBytes.resize(treeSize);
     if (treeSize > 0) {
         deserializer.read(retVal->treeBytes.data(), treeSize);
@@ -307,6 +309,7 @@ std::unique_ptr<{{ dc.name }}> {{ dc.name }}::deserialize(Deserializer&{% if dc.
         deserializer.validateDebuggingInfo(key, "{{ wire_name }}");
 {% endif -%}
         deserializer.deserializeValue(num{{ name[0:1]|upper }}{{ name[1:] }});
+        deserializer.validateLength(num{{ name[0:1]|upper }}{{ name[1:] }});
         auto {{ name }}State = DataChunkState::getSingleValueDataChunkState();
         {{ name }}.reserve(num{{ name[0:1]|upper }}{{ name[1:] }});
         for (auto i = 0u; i < num{{ name[0:1]|upper }}{{ name[1:] }}; i++) {
