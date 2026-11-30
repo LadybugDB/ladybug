@@ -65,7 +65,7 @@ void ChecksumReader::onObjectEnd() {
 }
 
 uint64_t ChecksumReader::getRemainingSize() const {
-    return deserializer.getReader()->getRemainingSize();
+    return deserializer.getReader()->cast<common::BufferedFileReader>()->getRemainingSize();
 }
 
 uint64_t ChecksumReader::getReadOffset() const {

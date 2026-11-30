@@ -928,6 +928,7 @@ void StorageManager::deserialize(main::ClientContext* context, const Catalog* ca
     deSer.validateDebuggingInfo(key, "num_node_tables");
     uint64_t numNodeTables = 0;
     deSer.deserializeValue<uint64_t>(numNodeTables);
+    deSer.validateLength(numNodeTables, sizeof(table_id_t));
     for (auto i = 0u; i < numNodeTables; i++) {
         deSer.validateDebuggingInfo(key, "table_id");
         table_id_t tableID = INVALID_TABLE_ID;
@@ -978,6 +979,7 @@ void StorageManager::deserialize(main::ClientContext* context, const Catalog* ca
     deSer.validateDebuggingInfo(key, "num_rel_groups");
     uint64_t numRelGroups = 0;
     deSer.deserializeValue<uint64_t>(numRelGroups);
+    deSer.validateLength(numRelGroups, sizeof(table_id_t));
     for (auto i = 0u; i < numRelGroups; i++) {
         deSer.validateDebuggingInfo(key, "rel_group_id");
         table_id_t relGroupID = INVALID_TABLE_ID;
@@ -989,6 +991,7 @@ void StorageManager::deserialize(main::ClientContext* context, const Catalog* ca
         deSer.validateDebuggingInfo(key, "num_inner_rel_tables");
         uint64_t numInnerRelTables = 0;
         deSer.deserializeValue<uint64_t>(numInnerRelTables);
+        deSer.validateLength(numInnerRelTables);
         auto relGroupEntry = catalog->getTableCatalogEntry(&DUMMY_TRANSACTION, relGroupID)
                                  ->ptrCast<RelGroupCatalogEntry>();
         for (auto k = 0u; k < numInnerRelTables; k++) {

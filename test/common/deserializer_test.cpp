@@ -76,3 +76,38 @@ TEST(DeserializerTest, SetLengthBeyondInputThrows) {
     std::unordered_set<uint64_t> values;
     EXPECT_THROW(deserializer.deserializeUnorderedSet(values), RuntimeException);
 }
+
+// Eight bytes follow the length, so a count of eight passes a bytes-only bound although eight
+// uint64_t need 64 bytes.
+TEST(DeserializerTest, VectorLengthIsBoundedByElementSize) {
+    auto writer = std::make_shared<BufferWriter>();
+    Serializer serializer{writer};
+    serializer.serializeValue<uint64_t>(8);
+    serializer.serializeValue<uint64_t>(42);
+    std::vector<uint8_t> bytes{writer->getBlobData(), writer->getBlobData() + writer->getSize()};
+
+    auto deserializer = deserializerOver(bytes);
+    std::vector<uint64_t> values;
+    EXPECT_THROW(deserializer.deserializeVector(values), RuntimeException);
+
+    auto bytesDeserializer = deserializerOver(bytes);
+    std::vector<uint8_t> byteValues;
+    bytesDeserializer.deserializeVector(byteValues);
+    EXPECT_EQ(byteValues.size(), 8u);
+}
+
+// A fixed-size read past the end of the buffer must throw instead of reading other memory.
+TEST(DeserializerTest, BufferReaderRejectsReadPastEnd) {
+    std::vector<uint8_t> bytes(4, 0x01);
+    auto deserializer = deserializerOver(bytes);
+    uint64_t value = 0;
+    EXPECT_THROW(deserializer.deserializeValue(value), RuntimeException);
+
+    auto exactDeserializer = deserializerOver(bytes);
+    uint32_t exactValue = 0;
+    exactDeserializer.deserializeValue(exactValue);
+    EXPECT_EQ(exactValue, 0x01010101u);
+    EXPECT_TRUE(exactDeserializer.finished());
+    uint8_t oneMore = 0;
+    EXPECT_THROW(exactDeserializer.deserializeValue(oneMore), RuntimeException);
+}
