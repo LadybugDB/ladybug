@@ -24,6 +24,7 @@ public:
     void onObjectEnd() override;
 
     uint64_t getReadOffset() const override;
+    uint64_t getRemainingSize() const override;
 
 private:
     common::Deserializer deserializer;
