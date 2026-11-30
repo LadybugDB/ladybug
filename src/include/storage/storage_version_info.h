@@ -14,7 +14,10 @@ using storage_version_t = uint64_t;
 struct StorageVersionInfo {
     // Storage version 40 spans 0.12.0 to 0.16.1. The layout changed once inside it: 0.15.0 added
     // the `graphs` catalog set and the header format byte without a version bump, so readers tell
-    // the two apart by that byte (see DatabaseHeader::hasGraphCatalogSet).
+    // the two apart by that byte (see DatabaseHeader::hasGraphCatalogSet). The byte describes the
+    // header, not the catalog: 0.15.x and 0.16.x rewrite the header at every checkpoint but the
+    // catalog only when it changed, so a file from an older release that they checkpointed
+    // without a catalog change has the byte and still no `graphs` set.
     static constexpr storage_version_t STORAGE_VERSION_40 = 40;
     // Storage version 41 adds the table storage FORMAT field to catalog entries (enum encoding).
     static constexpr storage_version_t STORAGE_VERSION_41 = 41;
