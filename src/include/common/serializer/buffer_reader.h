@@ -17,6 +17,9 @@ struct BufferReader final : Reader {
 
     bool finished() override { return readSize >= dataSize; }
     uint64_t getReadOffset() const override { return readSize; }
+    uint64_t getRemainingSize() const override {
+        return readSize < dataSize ? dataSize - readSize : 0;
+    }
 
     uint8_t* data;
     size_t dataSize;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 
 #include "common/cast.h"
 
@@ -16,6 +17,8 @@ public:
 
     virtual bool finished() = 0;
     virtual uint64_t getReadOffset() const { return 0; }
+    // Number of bytes left to read, or the maximum value when the reader cannot tell.
+    virtual uint64_t getRemainingSize() const { return std::numeric_limits<uint64_t>::max(); }
     virtual void skip(uint64_t size) {
         std::array<uint8_t, 4096> buffer{};
         while (size > 0) {
