@@ -10,6 +10,7 @@
 #include "graph_test/private_graph_test.h"
 #include "storage/buffer_manager/memory_manager.h"
 #include "storage/database_header.h"
+#include <span>
 
 using namespace lbug::common;
 using namespace lbug::storage;
