@@ -70,7 +70,7 @@ struct StorageVersionInfo {
             {"0.21.0", STORAGE_VERSION_47}, {"0.21.1", STORAGE_VERSION_47},
             {"0.21.2", STORAGE_VERSION_47}, {"0.22.0", STORAGE_VERSION_49},
             {"0.22.1", STORAGE_VERSION_49}, {"0.23.0", STORAGE_VERSION_53},
-            {"0.23.1", STORAGE_VERSION_53}};
+            {"0.23.1", STORAGE_VERSION_53}, {"0.24.0", STORAGE_VERSION_53}};
     }
 
     static LBUG_API storage_version_t getStorageVersion();
