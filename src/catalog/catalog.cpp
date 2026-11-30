@@ -955,7 +955,7 @@ void Catalog::serializeSnapshot(Serializer& ser, common::transaction_t snapshotT
     graphs->serializeSnapshot(ser, &snapshotTxn);
 }
 
-void Catalog::deserialize(Deserializer& deSer) {
+void Catalog::deserialize(Deserializer& deSer, bool hasGraphs) {
     tables = CatalogSet::deserialize(this, deSer);
     sequences = CatalogSet::deserialize(this, deSer);
     functions = CatalogSet::deserialize(this, deSer);
@@ -973,7 +973,13 @@ void Catalog::deserialize(Deserializer& deSer) {
     internalTables = CatalogSet::deserialize(this, deSer);
     internalSequences = CatalogSet::deserialize(this, deSer);
     internalFunctions = CatalogSet::deserialize(this, deSer);
-    graphs = CatalogSet::deserialize(this, deSer);
+    // The graphs set was added in 0.15.0 without a storage version bump. A file written before
+    // that ends here, and the bytes after it are whatever the writer's page buffer held.
+    if (hasGraphs) {
+        graphs = CatalogSet::deserialize(this, deSer);
+    } else {
+        graphs = std::make_unique<CatalogSet>(this);
+    }
 }
 
 } // namespace catalog

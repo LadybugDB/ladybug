@@ -742,7 +742,7 @@ void Checkpointer::readCheckpoint(main::ClientContext* context, catalog::Catalog
     if (currentHeader->catalogPageRange.startPageIdx != common::INVALID_PAGE_IDX) {
         deSer.getReader()->cast<common::BufferedFileReader>()->resetReadOffset(
             currentHeader->catalogPageRange.startPageIdx * common::LBUG_PAGE_SIZE);
-        catalog->deserialize(deSer);
+        catalog->deserialize(deSer, currentHeader->hasGraphCatalogSet());
         auto* partitionRegistry = PartitionStorageRegistry::Get(context);
         partitionRegistry->openAllChildren(context, *catalog, applyPartitionCheckpointShadows);
         if (applyPartitionCheckpointShadows) {

@@ -314,7 +314,8 @@ public:
 
     void serialize(common::Serializer& ser) const;
     void serializeSnapshot(common::Serializer& ser, common::transaction_t snapshotTS) const;
-    void deserialize(common::Deserializer& deSer);
+    // hasGraphs is false for files written before 0.15.0, which end at internalFunctions.
+    void deserialize(common::Deserializer& deSer, bool hasGraphs = true);
 
     template<class TARGET>
     TARGET* ptrCast() {
