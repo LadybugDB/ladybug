@@ -1,0 +1,116 @@
+-DATASET CSV empty
+-SKIP_IN_MEM
+--
+
+-CASE Issue1745CopyToWithNode
+# Inside COPY (...) TO, Binder::bindCopyToClause called bindQuery() directly
+# instead of bind(), skipping BoundStatementRewriter's visitUnsafe passes
+# (WithClauseProjectionRewriter, NormalizedQueryPartMatchRewriter,
+# MatchClausePatternLabelRewriter). Passing a node through WITH then failed
+# with "Cannot evaluate expression with type PROPERTY." or planned a
+# CROSS_PRODUCT instead of joining on the node's internal ID.
+
+-STATEMENT CREATE NODE TABLE User(name STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE Post(id INT64 PRIMARY KEY, likes DOUBLE);
+---- ok
+-STATEMENT CREATE REL TABLE FOLLOWS(FROM User TO User);
+---- ok
+-STATEMENT CREATE REL TABLE POSTED(FROM User TO Post);
+---- ok
+-STATEMENT CREATE (:User {name: 'alice'}), (:User {name: 'bob'}), (:User {name: 'carol'});
+---- ok
+-STATEMENT CREATE (:Post {id: 1, likes: 10.0}), (:Post {id: 2, likes: 1.0}), (:Post {id: 3, likes: 100.0});
+---- ok
+-STATEMENT MATCH (a:User {name: 'alice'}), (p:Post {id: 1}) CREATE (a)-[:POSTED]->(p);
+---- ok
+-STATEMENT MATCH (a:User {name: 'bob'}), (p:Post {id: 2}) CREATE (a)-[:POSTED]->(p);
+---- ok
+-STATEMENT MATCH (a:User {name: 'carol'}), (p:Post {id: 3}) CREATE (a)-[:POSTED]->(p);
+---- ok
+-STATEMENT MATCH (a:User {name: 'alice'}), (b:User {name: 'bob'}) CREATE (a)-[:FOLLOWS]->(b);
+---- ok
+-STATEMENT MATCH (a:User {name: 'bob'}), (b:User {name: 'alice'}) CREATE (a)-[:FOLLOWS]->(b);
+---- ok
+
+# Case A: node through WITH, then reading its property (Parquet and CSV).
+-STATEMENT COPY (MATCH (u:User) WITH u RETURN u.name AS name) TO '${DATABASE_PATH}/a.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/a.parquet' RETURN name ORDER BY name;
+-CHECK_ORDER
+---- 3
+alice
+bob
+carol
+-STATEMENT COPY (MATCH (u:User) WITH u RETURN u.name AS name) TO '${DATABASE_PATH}/a.csv' (header=true);
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/a.csv' (header=true) RETURN name ORDER BY name;
+-CHECK_ORDER
+---- 3
+alice
+bob
+carol
+
+# Case B: grouped by node in WITH, then node reused in a later MATCH (Parquet and CSV).
+-STATEMENT COPY (MATCH (u:User)-[:POSTED]->(p:Post) WITH u, sum(p.likes) AS likes MATCH (u)-[:FOLLOWS]->(f:User) RETURN f.name AS follows, likes) TO '${DATABASE_PATH}/b.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/b.parquet' RETURN follows, likes ORDER BY follows;
+-CHECK_ORDER
+---- 2
+alice|1.000000
+bob|10.000000
+-STATEMENT COPY (MATCH (u:User)-[:POSTED]->(p:Post) WITH u, sum(p.likes) AS likes MATCH (u)-[:FOLLOWS]->(f:User) RETURN f.name AS follows, likes) TO '${DATABASE_PATH}/b.csv' (header=true);
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/b.csv' (header=true) RETURN follows, likes ORDER BY follows;
+-CHECK_ORDER
+---- 2
+alice|1.000000
+bob|10.000000
+
+# Case C: grouped by node and a node property in WITH, then node reused in a later MATCH.
+-STATEMENT COPY (MATCH (u:User)-[:POSTED]->(p:Post) WITH u, u.name AS name, sum(p.likes) AS likes MATCH (u)-[:FOLLOWS]->(f:User) RETURN f.name AS follows, likes) TO '${DATABASE_PATH}/c.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/c.parquet' RETURN follows, likes ORDER BY follows;
+-CHECK_ORDER
+---- 2
+alice|1.000000
+bob|10.000000
+
+# Case D: property through WITH, node matched again by primary key.
+-STATEMENT COPY (MATCH (u:User)-[:POSTED]->(p:Post) WITH u.name AS name, sum(p.likes) AS likes MATCH (u:User {name: name})-[:FOLLOWS]->(f:User) RETURN f.name AS follows, likes) TO '${DATABASE_PATH}/d.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/d.parquet' RETURN follows, likes ORDER BY follows;
+-CHECK_ORDER
+---- 2
+alice|1.000000
+bob|10.000000
+
+# Reading node property in RETURN after an aggregating WITH (late property fetch path).
+-STATEMENT COPY (MATCH (u:User)-[:POSTED]->(p:Post) WITH u, sum(p.likes) AS likes RETURN u.name AS name, likes) TO '${DATABASE_PATH}/late_prop.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/late_prop.parquet' RETURN name, likes ORDER BY name;
+-CHECK_ORDER
+---- 3
+alice|10.000000
+bob|1.000000
+carol|100.000000
+
+# Recursive rel path passed through WITH (ensures WithClauseProjectionRewriter runs once).
+-STATEMENT COPY (MATCH p = (u:User)-[:FOLLOWS*1..2]->(f:User) WITH p, u, f RETURN u.name AS src, f.name AS dst, length(p) AS len) TO '${DATABASE_PATH}/path.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/path.parquet' RETURN src, dst, len ORDER BY src, dst, len;
+-CHECK_ORDER
+---- 4
+alice|alice|2
+alice|bob|1
+bob|alice|1
+bob|bob|2
+
+# Consecutive MATCH clauses inside COPY TO.
+-STATEMENT COPY (MATCH (u:User) MATCH (u)-[:FOLLOWS]->(f:User) RETURN u.name AS src, f.name AS dst) TO '${DATABASE_PATH}/multi_match.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/multi_match.parquet' RETURN src, dst ORDER BY src, dst;
+-CHECK_ORDER
+---- 2
+alice|bob
+bob|alice
