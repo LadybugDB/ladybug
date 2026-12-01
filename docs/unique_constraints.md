@@ -104,9 +104,8 @@ persist them on the next checkpoint.
   until commit. `DROP CONSTRAINT` and `ALTER TABLE ... DROP FROM/TO` similarly stage
   index changes in `LocalStorage` so a rolled-back DDL never overwrites concurrent
   commits.
-- NaN handling: identical NaN bit patterns conflict; NaN never equals anything else is
-  not distinguished (documented divergence from `Value::operator==`, which is false
-  for NaN).
+- NaN handling: every NaN bit pattern is one key, so a second NaN conflicts, matching
+  `Value::operator==`.
 - Concurrent writers (`enableMultiWrites=true`): uncommitted inserts are re-checked and
   touched disk-backed indexes materialized under the commit publication lock before
   committed table storage is mutated; a second committer with a conflicting key aborts
