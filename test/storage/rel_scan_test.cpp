@@ -722,5 +722,40 @@ TEST_F(CSRHeaderDecodeTest, RefillRunsThroughAdjacentLists) {
     EXPECT_EQ(csrState().numCachedRows, 5u);
 }
 
+// Regression test for #1750: appending many rels to nodes with existing rels
+// (non-sequential CSR index path) and rolling back a partial in-memory append
+// (startRow > 0) before appending again must preserve sorted CSR indices and exact counts.
+TEST_F(EmptyVertexScanTest, CSRIndexNonSequentialAppendAndPartialRollback) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE N(id INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE REL TABLE R(FROM N TO N);")->isSuccess());
+    ASSERT_TRUE(conn->query("UNWIND range(0, 7) AS i CREATE (:N {id: i});")->isSuccess());
+
+    // Seed existing rels on nodes 0 and 1 so subsequent appends hit the non-sequential CSR path.
+    ASSERT_TRUE(conn->query("MATCH (a:N), (b:N) WHERE a.id < 2 AND b.id = a.id + 2 "
+                            "CREATE (a)-[:R]->(b);")
+                    ->isSuccess());
+
+    // Append a batch of rels to nodes 0 and 1 (Mode B from #1750).
+    ASSERT_TRUE(conn->query("MATCH (a:N), (b:N) WHERE a.id < 2 AND b.id = a.id + 2 "
+                            "UNWIND range(1, 2000) AS i CREATE (a)-[:R]->(b);")
+                    ->isSuccess());
+    auto res = conn->query("MATCH ()-[r:R]->() RETURN count(r);");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 4002);
+
+    // Roll back a partial in-memory COPY append (exercises CSRNodeGroup::rollbackInsert with
+    // startRow > 0) and append again.
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY R FROM (UNWIND range(1, 10) AS i RETURN 0, 2);")->isSuccess());
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+
+    ASSERT_TRUE(conn->query("MATCH (a:N {id: 0}), (b:N {id: 2}) "
+                            "UNWIND range(1, 5) AS i CREATE (a)-[:R]->(b);")
+                    ->isSuccess());
+    res = conn->query("MATCH (a:N {id: 0})-[r:R]->(b:N {id: 2}) RETURN count(r);");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 2006);
+}
+
 } // namespace testing
 } // namespace lbug

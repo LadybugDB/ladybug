@@ -805,12 +805,34 @@ NodeGroupScanResult CSRNodeGroup::scanCommittedInMemRandom(const Transaction* tr
 
 void CSRNodeGroup::rollbackInsert(row_idx_t startRow) {
     NodeGroup::rollbackInsert(startRow);
-    // appendChunkedCSRGroup mutates csrIndex outside versioned storage. When every
-    // in-memory row is rolled back, drop the index so the next COPY cannot append
-    // onto stale row ranges and inflate counts after a later COMMIT.
+    // append / appendChunkedCSRGroup mutates csrIndex outside versioned storage.
+    // Drop or truncate csrIndex entries >= startRow so later appends cannot collide
+    // with rolled-back row ranges or leave rowIndices unsorted.
+    const auto lock = chunkedGroups.lock();
+    if (!csrIndex) {
+        return;
+    }
     if (startRow == 0) {
-        const auto lock = chunkedGroups.lock();
         csrIndex.reset();
+        return;
+    }
+    auto& index = getCSRIndexForAppend(lock);
+    for (auto& nodeCSRIndex : index.indices) {
+        if (nodeCSRIndex.rowIndices.empty()) {
+            continue;
+        }
+        if (nodeCSRIndex.isSequential) {
+            const auto seqStart = nodeCSRIndex.rowIndices[0];
+            const auto seqLen = nodeCSRIndex.rowIndices[1];
+            if (seqStart >= startRow) {
+                nodeCSRIndex.clear();
+            } else if (seqStart + seqLen > startRow) {
+                nodeCSRIndex.rowIndices[1] = startRow - seqStart;
+            }
+        } else {
+            std::erase_if(nodeCSRIndex.rowIndices,
+                [startRow](row_idx_t row) { return row != INVALID_ROW_IDX && row >= startRow; });
+        }
     }
 }
 
@@ -891,11 +913,20 @@ void CSRNodeGroup::updateCSRIndex(CSRIndex& index, offset_t boundNodeOffsetInGro
             nodeCSRIndex.rowIndices[1] = length;
         }
     } else {
+        // In the common single-writer append path, startRow exceeds all existing
+        // rowIndices, so push_back preserves sorted order in O(length) time instead
+        // of re-sorting on every append (which made N appends to one node O(N^2 log N);
+        // see #1750). Fall back to sorting only if an out-of-order append occurs (e.g.
+        // concurrent writers acquiring chunkedGroups.lock() out of startRow order).
         nodeCSRIndex.isSequential = false;
+        const bool alreadySorted =
+            nodeCSRIndex.rowIndices.empty() || nodeCSRIndex.rowIndices.back() < startRow;
         for (auto j = 0u; j < length; j++) {
             nodeCSRIndex.rowIndices.push_back(startRow + j);
         }
-        std::sort(nodeCSRIndex.rowIndices.begin(), nodeCSRIndex.rowIndices.end());
+        if (!alreadySorted) {
+            std::sort(nodeCSRIndex.rowIndices.begin(), nodeCSRIndex.rowIndices.end());
+        }
     }
 }
 
