@@ -1995,6 +1995,11 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
     } else {
         appendHashJoin(joinConditions, JoinType::LEFT, mark, leftPlan, rightPlan, leftPlan);
     }
+    if (info.subqueryType == SubqueryPlanningType::CORRELATED) {
+        // Correlated decorrelation joins each outer row back to its own EXPRESSIONS_SCAN
+        // replay, so NULL correlated bindings must match (IS NOT DISTINCT FROM); see #1755.
+        leftPlan.getLastOperator()->cast<LogicalHashJoin>().setMatchNullKeys(true);
+    }
 }
 
 // Helpers for bound expand (generalized lookup join for adjacency). They mirror the
@@ -2496,6 +2501,9 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
     } break;
     default:
         UNREACHABLE_CODE;
+    }
+    if (info.subqueryType == SubqueryPlanningType::CORRELATED) {
+        outerPlan.getLastOperator()->cast<LogicalHashJoin>().setMatchNullKeys(true);
     }
 }
 

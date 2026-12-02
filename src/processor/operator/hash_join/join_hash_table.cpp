@@ -15,8 +15,8 @@ namespace lbug {
 namespace processor {
 
 JoinHashTable::JoinHashTable(MemoryManager& memoryManager, logical_type_vec_t keyTypes,
-    FactorizedTableSchema tableSchema)
-    : BaseHashTable{memoryManager, std::move(keyTypes)} {
+    FactorizedTableSchema tableSchema, bool matchNullKeys)
+    : BaseHashTable{memoryManager, std::move(keyTypes)}, matchNullKeys{matchNullKeys} {
     auto numSlotsPerBlock = HASH_BLOCK_SIZE / sizeof(uint8_t*);
     initSlotConstant(numSlotsPerBlock);
     // Prev pointer is always the last column in the table.
@@ -61,7 +61,7 @@ uint64_t JoinHashTable::appendVectors(const std::vector<ValueVector*>& keyVector
     const std::vector<ValueVector*>& payloadVectors, DataChunkState* keyState) {
     // Discarding null keys compacts the unflat key state's selection vector, which the child
     // writes its next batch through. Compact a copy and give the child's back afterwards.
-    if (!mayHaveNullUnflatKeys(keyVectors)) {
+    if (matchNullKeys || !mayHaveNullUnflatKeys(keyVectors)) {
         return appendVectorsDiscardingNulls(keyVectors, payloadVectors, keyState);
     }
     if (nullFreeSelVector == nullptr) {
@@ -77,7 +77,11 @@ uint64_t JoinHashTable::appendVectors(const std::vector<ValueVector*>& keyVector
 
 uint64_t JoinHashTable::appendVectorsDiscardingNulls(const std::vector<ValueVector*>& keyVectors,
     const std::vector<ValueVector*>& payloadVectors, DataChunkState* keyState) {
-    if (!discardNullFromKeys(keyVectors)) {
+    if (matchNullKeys) {
+        if (keyState->getSelVector().getSelSize() == 0) {
+            return 0;
+        }
+    } else if (!discardNullFromKeys(keyVectors)) {
         return 0;
     }
     auto numTuplesToAppend = keyState->getSelVector().getSelSize();
@@ -177,7 +181,12 @@ void JoinHashTable::probe(const std::vector<ValueVector*>& keyVectors, ValueVect
     if (getNumEntries() == 0) {
         return;
     }
-    if (!discardNullFromKeys(keyVectors)) {
+    if (matchNullKeys) {
+        if (keyVectors[0]->state->getSelVector().getSelSize() == 0) {
+            probedTuples[0] = nullptr;
+            return;
+        }
+    } else if (!discardNullFromKeys(keyVectors)) {
         // A null flat key keeps its selection size, so drop the chain left by the previous probe.
         probedTuples[0] = nullptr;
         return;
@@ -218,9 +227,21 @@ sel_t JoinHashTable::matchUnFlatKey(ValueVector* keyVector, uint8_t** probedTupl
     auto numMatchedTuples = 0;
     for (auto i = 0u; i < keyVector->state->getSelVector().getSelSize(); ++i) {
         auto pos = keyVector->state->getSelVector()[i];
+        const auto isKeyNull = matchNullKeys && keyVector->isNull(pos);
         while (probedTuples[i]) {
             auto currentTuple = probedTuples[i];
-            auto entryCompareResult = compareEntryFuncs[0](keyVector, pos, currentTuple);
+            bool entryCompareResult = false;
+            if (matchNullKeys) {
+                const auto isEntryNull = factorizedTable->isNonOverflowColNull(
+                    currentTuple + getTableSchema()->getNullMapOffset(), 0);
+                if (isKeyNull && isEntryNull) {
+                    entryCompareResult = true;
+                } else if (isKeyNull == isEntryNull) {
+                    entryCompareResult = compareEntryFuncs[0](keyVector, pos, currentTuple);
+                }
+            } else {
+                entryCompareResult = compareEntryFuncs[0](keyVector, pos, currentTuple);
+            }
             if (entryCompareResult) {
                 matchedTuples[numMatchedTuples] = currentTuple;
                 matchedTuplesSelVector[numMatchedTuples] = pos;

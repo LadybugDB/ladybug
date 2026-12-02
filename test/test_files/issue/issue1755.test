@@ -1,0 +1,55 @@
+-DATASET CSV empty
+
+--
+
+-CASE Issue1755CorrelatedNullKeys
+
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64, val INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E1(FROM A TO A);
+---- ok
+-STATEMENT CREATE (n1:A {id: 4, flag: 0, val: NULL}), (n2:A {id: 2, flag: 1, val: NULL}), (n1)-[:E1]->(n2);
+---- ok
+
+-LOG OptionalMatchDisjunctiveOuterNull
+-STATEMENT MATCH (a:A {id: 4})
+           OPTIONAL MATCH (a)-[:E1]->(b) WHERE (b.flag = 1 OR a.val = b.val)
+           RETURN a.id AS aid, b.id AS bid;
+---- 1
+4|2
+
+-LOG OptionalMatchDisconnectedOuterNull
+-STATEMENT MATCH (a:A {id: 4})
+           OPTIONAL MATCH (b:A) WHERE (b.flag = 1 OR a.val = b.val)
+           RETURN a.id AS aid, b.id AS bid;
+---- 1
+4|2
+
+-LOG OptionalMatchUnwindNullKey
+-STATEMENT UNWIND [NULL, 1] AS x
+           OPTIONAL MATCH (b:A) WHERE (b.flag = 1 OR x = b.val)
+           RETURN x, b.id AS bid ORDER BY x;
+---- 2
+1|2
+|2
+
+-LOG ExistsSubqueryOuterNull
+-STATEMENT MATCH (a:A {id: 4})
+           RETURN a.id AS aid,
+                  EXISTS { MATCH (a)-[:E1]->(b) WHERE (b.flag = 1 OR a.val = b.val) } AS has_match;
+---- 1
+4|True
+
+-LOG CountSubqueryOuterNull
+-STATEMENT MATCH (a:A {id: 4})
+           RETURN a.id AS aid,
+                  COUNT { MATCH (a)-[:E1]->(b) WHERE (b.flag = 1 OR a.val = b.val) } AS cnt;
+---- 1
+4|1
+
+-LOG OptionalMatchPlainEqualityStillRejectsNull
+-STATEMENT MATCH (a:A {id: 4})
+           OPTIONAL MATCH (a)-[:E1]->(b) WHERE a.val = b.val
+           RETURN a.id AS aid, b.id AS bid;
+---- 1
+4|
