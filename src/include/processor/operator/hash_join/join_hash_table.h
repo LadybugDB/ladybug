@@ -12,7 +12,7 @@ namespace processor {
 class JoinHashTable : public BaseHashTable {
 public:
     JoinHashTable(storage::MemoryManager& memoryManager, common::logical_type_vec_t keyTypes,
-        FactorizedTableSchema tableSchema);
+        FactorizedTableSchema tableSchema, bool matchNullKeys = false);
 
     uint64_t appendVectors(const std::vector<common::ValueVector*>& keyVectors,
         const std::vector<common::ValueVector*>& payloadVectors, common::DataChunkState* keyState);
@@ -43,6 +43,7 @@ public:
         factorizedTable->lookup(vectors, colIdxesToScan, tuplesToRead, startPos, numTuplesToRead);
     }
     void merge(JoinHashTable& other) { factorizedTable->merge(*other.factorizedTable); }
+    bool isMatchNullKeys() const { return matchNullKeys; }
     // Drop all entries and hash slots so the table can be re-built on the next execution of a
     // cached physical plan. Nothing outside the owning HashJoinSharedState references the
     // factorized table, so clearing in place is safe.
@@ -87,6 +88,7 @@ private:
     static constexpr uint64_t PREV_PTR_COL_IDX = 1;
     static constexpr uint64_t HASH_COL_IDX = 2;
     uint64_t prevPtrColOffset;
+    bool matchNullKeys = false;
     // The copy of the unflat key state's selection vector that appendVectors compacts.
     std::shared_ptr<common::SelectionVector> nullFreeSelVector;
 };

@@ -230,6 +230,13 @@ static void computeStructVecHash(const ValueVector& operand, const SelectionView
             VectorHashFunction::combineHash(*tmpHashVector, tmpSel, result, resultSelVec, result,
                 resultSelVec);
         }
+        if (!operand.hasNoNullsGuarantee()) {
+            for (auto i = 0u; i < operandSelVec.getSelSize(); i++) {
+                if (operand.isNull(operandSelVec[i])) {
+                    result.setValue(resultSelVec[i], NULL_HASH);
+                }
+            }
+        }
     } break;
     default:
         UNREACHABLE_CODE;
