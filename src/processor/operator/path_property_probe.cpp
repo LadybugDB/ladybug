@@ -56,9 +56,25 @@ static void copyListEntry(const ValueVector& srcVector, ValueVector* dstVector) 
     auto& selVector = srcVector.state->getSelVector();
     for (auto i = 0u; i < selVector.getSelSize(); ++i) {
         auto pos = selVector[i];
+        if (srcVector.isNull(pos)) {
+            dstVector->setNull(pos, true);
+            continue;
+        }
+        dstVector->setNull(pos, false);
         auto entry = srcVector.getValue<list_entry_t>(pos);
         ListVector::addList(dstVector, entry.size);
+        // Preserve the source offset: downstream SRC/DST wiring and the probe below
+        // all address path data with the input list offsets. Storing the addList
+        // result (compacted offset) here would desynchronize those uses. See #1754.
         dstVector->setValue(pos, entry);
+    }
+    // The loop above reserves only the selected payload (sum of sizes), but the stored
+    // offsets still span the full source data range. Grow the destination to cover it so
+    // copyInternalID's full-range copy and the subsequent probe stay in bounds even when
+    // the input selection is filtered or sparse. See #1754.
+    const auto srcSize = ListVector::getDataVectorSize(&srcVector);
+    if (ListVector::getDataVectorSize(dstVector) < srcSize) {
+        ListVector::resizeDataVector(dstVector, srcSize);
     }
 }
 
