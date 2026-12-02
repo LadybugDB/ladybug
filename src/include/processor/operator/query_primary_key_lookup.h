@@ -36,6 +36,9 @@ class QueryPrimaryKeyLookup final : public PhysicalOperator, SelVectorOverWriter
     static constexpr PhysicalOperatorType type_ = PhysicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP;
 
 public:
+    // Keys probed under one resolved index target and one ShadowFile::PairedReadScope.
+    static constexpr common::sel_t PK_LOOKUP_CHUNK_SIZE = 256;
+
     QueryPrimaryKeyLookup(storage::NodeTable* table, ScanOpInfo opInfo, ScanNodeTableInfo tableInfo,
         std::unique_ptr<evaluator::ExpressionEvaluator> keyEvaluator,
         std::unique_ptr<PhysicalOperator> child, physical_op_id id,
@@ -58,6 +61,7 @@ private:
     ScanNodeTableInfo tableInfo;
     std::unique_ptr<evaluator::ExpressionEvaluator> keyEvaluator;
     common::ValueVector* nodeIDVector = nullptr;
+    bool keyIsInternalID = false;
     std::vector<common::ValueVector*> outVectors;
     std::unique_ptr<storage::TableScanState> scanState;
 };

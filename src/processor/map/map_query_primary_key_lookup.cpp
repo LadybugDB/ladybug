@@ -1,3 +1,5 @@
+#include <typeinfo>
+
 #include "binder/binder.h"
 #include "binder/expression/property_expression.h"
 #include "binder/expression_binder.h"
@@ -7,6 +9,7 @@
 #include "processor/operator/query_primary_key_lookup.h"
 #include "processor/plan_mapper.h"
 #include "storage/storage_manager.h"
+#include "storage/table/node_table.h"
 
 using namespace lbug::binder;
 using namespace lbug::common;
@@ -25,6 +28,10 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapQueryPrimaryKeyLookup(
     // An internal-ID key resolves to the offset without the primary-key index.
     DASSERT(lookup.getKey()->dataType.getLogicalTypeID() == LogicalTypeID::INTERNAL_ID ||
             table->tryGetPrimaryKeyIndex() != nullptr);
+
+    // The operator calls the non-virtual NodeTable::lookupPKWithTarget, which is only correct for
+    // native tables. Every planner site is gated on tryGetNativeNodeTable.
+    DASSERT(typeid(*table) == typeid(storage::NodeTable));
 
     auto nodeIDPos = getDataPos(*lookup.getNodeID(), *outSchema);
     std::vector<DataPos> outVectorsPos;

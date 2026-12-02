@@ -12,9 +12,10 @@ public:
     LogicalQueryPrimaryKeyLookup(common::table_id_t tableID,
         std::shared_ptr<binder::Expression> nodeID, binder::expression_vector properties,
         std::shared_ptr<binder::Expression> key, f_group_pos outputGroupPos,
-        std::shared_ptr<LogicalOperator> child)
+        std::shared_ptr<LogicalOperator> child, bool batchKeys = false)
         : LogicalOperator{type_, std::move(child)}, tableID{tableID}, nodeID{std::move(nodeID)},
-          properties{std::move(properties)}, key{std::move(key)}, outputGroupPos{outputGroupPos} {}
+          properties{std::move(properties)}, key{std::move(key)}, outputGroupPos{outputGroupPos},
+          batchKeys{batchKeys} {}
 
     void computeFactorizedSchema() override;
     void computeFlatSchema() override;
@@ -25,10 +26,20 @@ public:
     const binder::expression_vector& getProperties() const { return properties; }
     const std::shared_ptr<binder::Expression>& getKey() const { return key; }
     f_group_pos getOutputGroupPos() const { return outputGroupPos; }
+    bool getBatchKeys() const { return batchKeys; }
+
+    // The child groups that must be flat before the lookup runs. With batchKeys the key's own
+    // group stays unflat so one call probes a whole vector of keys; otherwise (and for keys the
+    // batched path cannot take) every group the key reads is flattened.
+    f_group_pos_set getGroupsPosToFlatten() const {
+        return getGroupsPosToFlatten(key, batchKeys, *children[0]->getSchema());
+    }
+    static f_group_pos_set getGroupsPosToFlatten(const std::shared_ptr<binder::Expression>& key,
+        bool batchKeys, const Schema& childSchema);
 
     std::unique_ptr<LogicalOperator> copy() override {
         return make_unique<LogicalQueryPrimaryKeyLookup>(tableID, nodeID, properties, key,
-            outputGroupPos, children[0]->copy());
+            outputGroupPos, children[0]->copy(), batchKeys);
     }
 
 private:
@@ -41,6 +52,10 @@ private:
     binder::expression_vector properties;
     std::shared_ptr<binder::Expression> key;
     f_group_pos outputGroupPos;
+    // Set only where the planner builds a lookup whose key group may stay unflat (a MATCH by
+    // primary key, including its correlated OPTIONAL MATCH form). Other lookups (lookup joins,
+    // late property fetch, seeded chains) keep today's flatten-all runtime shape.
+    bool batchKeys;
 };
 
 } // namespace planner

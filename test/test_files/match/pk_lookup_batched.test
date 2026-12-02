@@ -1,0 +1,495 @@
+-DATASET CSV empty
+
+--
+
+# Primary-key point lookups driven by a key from the input rows (UNWIND key -> MATCH by primary
+# key) are evaluated over whole input vectors. Every case below uses more keys than a vector
+# holds, so the lookups span several input vectors, and every expected result is derived by hand
+# from the data below (or equals the same query on the unindexed id2 column, which is a plain
+# hash join):
+#   U(id, id2, name, v): id = id2 = i, name = 'n' + i, v = i % 10 for i in [0, 9999].
+
+-DEFINE_STATEMENT_BLOCK SETUP_U [
+-STATEMENT CREATE NODE TABLE U(id INT64, id2 INT64, name STRING, v INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT COPY U FROM (UNWIND range(0, 9999) AS i RETURN i, i, 'n' + string(i), i % 10);
+---- ok
+]
+
+# The indexed lookup and the hash join on the unindexed column agree.
+-CASE BatchedLookupMatchesHashJoin
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 19999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id), sum(u.v);
+---- 1
+10000|49995000|45000
+-STATEMENT UNWIND range(0, 19999) AS k MATCH (u:U) WHERE u.id2 = k RETURN count(*), sum(u.id), sum(u.v);
+---- 1
+10000|49995000|45000
+-STATEMENT UNWIND range(0, 19999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(CASE WHEN u.name = 'n' + string(k) THEN 1 ELSE 0 END);
+---- 1
+10000|10000
+
+# Misses and NULL keys interleaved over several vectors. i % 3 = 0 is NULL, 1 is a hit while
+# i < 10000, 2 is a miss. Hits: i = 1, 4, ..., 9997 (3333 keys).
+-CASE BatchWithInterleavedMissesAndNulls
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 19999) AS i WITH CASE WHEN i % 3 = 0 THEN NULL WHEN i % 3 = 1 THEN i ELSE i + 100000 END AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+3333|16661667
+-STATEMENT UNWIND range(0, 19999) AS i WITH CASE WHEN i % 3 = 0 THEN NULL WHEN i % 3 = 1 THEN i ELSE i + 100000 END AS k MATCH (u:U) WHERE u.id2 = k RETURN count(*), sum(u.id);
+---- 1
+3333|16661667
+-STATEMENT UNWIND range(0, 19999) AS i WITH CASE WHEN i % 3 = 0 THEN NULL WHEN i % 3 = 1 THEN i ELSE i + 100000 END AS k MATCH (u:U) WHERE u.id = k RETURN k, u.name ORDER BY k LIMIT 3;
+-CHECK_ORDER
+---- 3
+1|n1
+4|n4
+7|n7
+
+# The first 5000 keys miss, so whole leading input vectors produce no output rows.
+-CASE LeadingMissesSpanVectors
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(-5000, 9999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id), sum(CASE WHEN u.name = 'n' + string(k) THEN 1 ELSE 0 END);
+---- 1
+10000|49995000|10000
+-STATEMENT UNWIND range(-5000, -1) AS k MATCH (u:U) WHERE u.id = k RETURN count(*);
+---- 1
+0
+-STATEMENT UNWIND range(-5000, 9999) AS k MATCH (u:U) WHERE u.id = k RETURN k, u.name ORDER BY k LIMIT 2;
+-CHECK_ORDER
+---- 2
+0|n0
+1|n1
+
+-CASE DuplicateKeysKeepInputOrder
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND [1, 1, 2, 2, 1] AS k MATCH (u:U) WHERE u.id = k RETURN k, u.name;
+-CHECK_ORDER
+---- 5
+1|n1
+1|n1
+2|n2
+2|n2
+1|n1
+-STATEMENT UNWIND [0, 1, 1, 77777, 2, 2, NULL, 1] AS k MATCH (u:U) WHERE u.id = k RETURN k, u.name;
+-CHECK_ORDER
+---- 6
+0|n0
+1|n1
+1|n1
+2|n2
+2|n2
+1|n1
+# 10000 keys over [0, 6]: sum of i % 7 for i in [0, 9999].
+-STATEMENT UNWIND range(0, 9999) AS i WITH i % 7 AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+10000|29994
+
+-CASE LookupReturnsPropertiesInInputOrder
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND [9999, 5, 12, 77777, NULL, 0] AS k MATCH (u:U) WHERE u.id = k RETURN k, u.name, u.v, u.id2;
+-CHECK_ORDER
+---- 4
+9999|n9999|9|9999
+5|n5|5|5
+12|n12|2|12
+0|n0|0|0
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (u:U) WHERE u.id = k RETURN sum(u.id2 - k), sum(u.v - k % 10), sum(CASE WHEN u.name = 'n' + string(k) THEN 0 ELSE 1 END);
+---- 1
+0|0|0
+
+# Two lookups from the same row, plus a residual predicate over both.
+-CASE TwoLookupsWithResidual
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (a:U) WHERE a.id = k MATCH (b:U) WHERE b.id = 9999 - k AND a.v < b.v RETURN count(*);
+---- 1
+3000
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (a:U) WHERE a.id2 = k MATCH (b:U) WHERE b.id2 = 9999 - k AND a.v < b.v RETURN count(*);
+---- 1
+3000
+# The second key misses for k >= 5000.
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (a:U) WHERE a.id = k MATCH (b:U) WHERE b.id = 5000 + k RETURN count(*), sum(b.id - a.id);
+---- 1
+5000|25000000
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (a:U), (b:U) WHERE a.id = k AND b.id = 9999 - k RETURN count(*), sum(a.id + b.id);
+---- 1
+6000|59994000
+
+# The key group is flat or unflat, with another group around it.
+-CASE KeyGroupWithOtherGroups
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5999) AS k UNWIND [1, 2] AS j MATCH (u:U) WHERE u.id = k RETURN count(*), sum(j), sum(u.id);
+---- 1
+12000|18000|35994000
+-STATEMENT UNWIND [1, 2] AS j UNWIND range(0, 5999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(j), sum(u.id);
+---- 1
+12000|18000|35994000
+-STATEMENT UNWIND range(0, 5999) AS k WITH k, [10, 20, 30] AS l UNWIND l AS j MATCH (u:U) WHERE u.id = k RETURN count(*), sum(j), sum(k - u.id);
+---- 1
+18000|360000|0
+# A key that reads two groups.
+-STATEMENT UNWIND range(0, 5) AS a UNWIND range(0, 999) AS b MATCH (u:U) WHERE u.id = a * 1000 + b RETURN count(*), sum(u.id);
+---- 1
+6000|17997000
+-STATEMENT UNWIND range(0, 5999) AS k UNWIND [1, 2] AS j MATCH (u:U) WHERE u.id = k + j - 1 RETURN count(*), sum(u.id);
+---- 1
+12000|36000000
+
+# The lookup key needs an implicit cast: SERIAL primary key against an INT64 key.
+-CASE CastKeySerialAgainstInt64
+-STATEMENT CREATE NODE TABLE S(id SERIAL, s STRING, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND range(0, 5999) AS i CREATE (:S {s: 'x' + string(i)});
+---- ok
+-STATEMENT UNWIND range(0, 7999) AS k MATCH (s:S) WHERE s.id = k RETURN count(*), sum(s.id), sum(k - s.id);
+---- 1
+6000|17997000|0
+-STATEMENT UNWIND range(0, 7999) AS k MATCH (s:S) WHERE s.id = k RETURN k, s.s ORDER BY k DESC LIMIT 2;
+-CHECK_ORDER
+---- 2
+5999|x5999
+5998|x5998
+-STATEMENT UNWIND [7999, 5999, 2, -1] AS k MATCH (s:S) WHERE s.id = k RETURN k, s.s;
+-CHECK_ORDER
+---- 2
+5999|x5999
+2|x2
+
+# INT32 primary key against an INT64 key (also a key above the INT32 range).
+-CASE CastKeyInt32AgainstInt64
+-STATEMENT CREATE NODE TABLE T32(id INT32, v INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT COPY T32 FROM (UNWIND range(0, 5999) AS i RETURN CAST(i AS INT32), i);
+---- ok
+-STATEMENT UNWIND range(-100, 7999) AS k MATCH (t:T32) WHERE t.id = k RETURN count(*), sum(t.v - k), sum(t.id);
+---- 1
+6000|0|17997000
+-STATEMENT UNWIND [5999, 6000, 4000000000, 3] AS k MATCH (t:T32) WHERE t.id = k RETURN k, t.v;
+-CHECK_ORDER
+---- 2
+5999|5999
+3|3
+
+# STRING primary key with keys longer than the inline string size (12 bytes).
+-CASE CastKeyLongStrings
+-STATEMENT CREATE NODE TABLE L(name STRING, v INT64, PRIMARY KEY(name));
+---- ok
+-STATEMENT COPY L FROM (UNWIND range(0, 5999) AS i RETURN 'long_string_key_prefix_' + string(i), i);
+---- ok
+-STATEMENT UNWIND range(0, 7999) AS i MATCH (l:L) WHERE l.name = 'long_string_key_prefix_' + string(i) RETURN count(*), sum(l.v - i);
+---- 1
+6000|0
+-STATEMENT UNWIND [CAST(NULL AS STRING), 'long_string_key_prefix_5', 'short', 'long_string_key_prefix_5999'] AS n MATCH (l:L) WHERE l.name = n RETURN n, l.v;
+-CHECK_ORDER
+---- 2
+long_string_key_prefix_5|5
+long_string_key_prefix_5999|5999
+
+# Computed keys: CASE, constant-valued and cast expressions. They share the state of their input
+# group, or are a single flat row, like a plain reference.
+-CASE ComputedKeys
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 9999) AS k MATCH (u:U) WHERE u.id = CASE WHEN k % 2 = 0 THEN k ELSE 20000 + k END RETURN count(*), sum(u.id);
+---- 1
+5000|24995000
+-STATEMENT UNWIND range(0, 9999) AS k MATCH (u:U) WHERE u.id = CASE WHEN k % 2 = 0 THEN k ELSE NULL END RETURN count(*), sum(u.id);
+---- 1
+5000|24995000
+-STATEMENT UNWIND range(0, 9999) AS k MATCH (u:U) WHERE u.id = 5 + 0 * k RETURN count(*), sum(u.v);
+---- 1
+10000|50000
+-STATEMENT UNWIND range(0, 9999) AS k MATCH (u:U) WHERE u.id = CAST(k AS INT32) RETURN count(*), sum(u.id);
+---- 1
+10000|49995000
+-STATEMENT UNWIND range(0, 9999) AS k MATCH (u:U) WHERE u.id = CASE WHEN k >= 0 THEN 7 ELSE 8 END RETURN count(*), sum(u.id);
+---- 1
+10000|70000
+
+# A key containing a lambda, and one containing two lambdas. A lambda key is never planned as a
+# primary-key lookup (the predicate stays a filter over a hash join), so this only checks results.
+-CASE LambdaKeys
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (u:U) WHERE u.id = list_extract(list_transform([k], x -> x), 1) RETURN count(*), sum(u.id), sum(k - u.id);
+---- 1
+6000|17997000|0
+# 2 * k for k in [0, 4999] is always a hit.
+-STATEMENT UNWIND range(0, 4999) AS k MATCH (u:U) WHERE u.id = list_extract(list_transform([k], x -> x + 1), 1) + list_extract(list_transform([k], y -> y - 1), 1) RETURN count(*), sum(u.id);
+---- 1
+5000|24995000
+-STATEMENT UNWIND range(0, 4999) AS k MATCH (u:U) WHERE u.id = list_extract(list_transform([k], x -> x + 1), 1) + list_extract(list_transform([k], y -> y - 1), 1) RETURN k, u.id ORDER BY k DESC LIMIT 2;
+-CHECK_ORDER
+---- 2
+4999|9998
+4998|9996
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (a:U) WHERE a.id = list_extract(list_transform([k], x -> x), 1) MATCH (b:U) WHERE b.id = list_extract(list_transform([a.id], y -> y + 1), 1) RETURN count(*), sum(b.id - a.id);
+---- 1
+6000|6000
+
+# A key with a non-deterministic function: floor(random()) is always 0, so every key is valid.
+# Like the lambda keys it is not planned as a lookup; see ChunkBoundaries and VolatileKey for the
+# lookups that matter.
+-CASE RandomKey
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (u:U) WHERE u.id = k + CAST(floor(random()) AS INT64) RETURN count(*), sum(u.id - k);
+---- 1
+6000|0
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (u:U) WHERE u.id = CAST(floor(random() * 0.5) AS INT64) + k RETURN count(*), sum(u.id - k);
+---- 1
+6000|0
+
+# Keys are probed in chunks. Every key count below puts the first miss at a different place around
+# the chunk size: keys 9745..9745+n-1 hit for ids up to 9999 (255 keys), so the miss sits at index
+# 255 (last of the first chunk when n = 256, first of the second when n = 257).
+-CASE ChunkBoundaries
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(9745, 9745 + 254) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id), sum(CASE WHEN u.name = 'n' + string(k) THEN 1 ELSE 0 END);
+---- 1
+255|2517360|255
+-STATEMENT UNWIND range(9745, 9745 + 255) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id), sum(CASE WHEN u.name = 'n' + string(k) THEN 1 ELSE 0 END);
+---- 1
+255|2517360|255
+-STATEMENT UNWIND range(9745, 9745 + 256) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id), sum(CASE WHEN u.name = 'n' + string(k) THEN 1 ELSE 0 END);
+---- 1
+255|2517360|255
+-STATEMENT UNWIND range(9745, 9745 + 511) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id), sum(CASE WHEN u.name = 'n' + string(k) THEN 1 ELSE 0 END);
+---- 1
+255|2517360|255
+-STATEMENT UNWIND range(9745, 9745 + 512) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id), sum(CASE WHEN u.name = 'n' + string(k) THEN 1 ELSE 0 END);
+---- 1
+255|2517360|255
+# All hits, so a chunk end drops nothing: keys 0..n-1.
+-STATEMENT UNWIND range(0, 254) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+255|32385
+-STATEMENT UNWIND range(0, 255) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+256|32640
+-STATEMENT UNWIND range(0, 256) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+257|32896
+-STATEMENT UNWIND range(0, 511) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+512|130816
+-STATEMENT UNWIND range(0, 512) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+513|131328
+# Output order follows the input across the chunk edge.
+-STATEMENT UNWIND range(250, 260) AS k MATCH (u:U) WHERE u.id = k RETURN u.id;
+-CHECK_ORDER
+---- 11
+250
+251
+252
+253
+254
+255
+256
+257
+258
+259
+260
+
+# A volatile key (nextval) is evaluated once per row: the sequence yields 1, 2, ..., 6000 for the
+# 6000 rows, every one a hit.
+-CASE VolatileKey
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT CREATE SEQUENCE s;
+---- ok
+-STATEMENT UNWIND range(0, 5999) AS k MATCH (u:U) WHERE u.id = k * 0 + nextval('s') RETURN count(*), sum(u.id);
+---- 1
+6000|18003000
+
+-CASE CorrelatedOptionalMatch
+-INSERT_STATEMENT_BLOCK SETUP_U
+# Hits for k <= 2999.
+-STATEMENT UNWIND range(0, 5999) AS k OPTIONAL MATCH (u:U) WHERE u.id = k + 7000 RETURN count(*), count(u), sum(u.id);
+---- 1
+6000|3000|25498500
+-STATEMENT UNWIND range(0, 5999) AS k OPTIONAL MATCH (u:U) WHERE u.id2 = k + 7000 RETURN count(*), count(u), sum(u.id);
+---- 1
+6000|3000|25498500
+-STATEMENT MATCH (a:U) WHERE a.id < 6000 OPTIONAL MATCH (b:U) WHERE b.id = a.id + 7000 RETURN count(*), count(b), sum(b.id);
+---- 1
+6000|3000|25498500
+
+-CASE ExistsAndCountSubquery
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5999) AS k WITH k WHERE EXISTS { MATCH (u:U) WHERE u.id = k + 7000 } RETURN count(*), sum(k);
+---- 1
+3000|4498500
+-STATEMENT UNWIND range(0, 5999) AS k WITH k WHERE COUNT { MATCH (u:U) WHERE u.id = k + 7000 } > 0 RETURN count(*), sum(k);
+---- 1
+3000|4498500
+-STATEMENT UNWIND range(0, 5999) AS k RETURN k, COUNT { MATCH (u:U) WHERE u.id = k + 7000 } AS c ORDER BY c DESC, k DESC LIMIT 2;
+-CHECK_ORDER
+---- 2
+2999|1
+2998|1
+
+# Rows created by the same query are only visible to the lookups after the writes finished, and a
+# batch can mix such uncommitted rows with committed ones.
+-CASE LookupAfterWriteInSameQuery
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5999) AS i CREATE (:U {id: 100000 + i, id2: 100000 + i, name: 'w' + string(i), v: 1}) WITH i MATCH (u:U {id: 100000 + i}) RETURN count(*), sum(u.v);
+---- 1
+6000|6000
+# Even i hit a committed row, odd i hit a row created by this query.
+-STATEMENT UNWIND range(0, 5999) AS i CREATE (:U {id: 200000 + i, id2: 200000 + i, name: 'w' + string(i), v: 1}) WITH i MATCH (u:U) WHERE u.id = CASE WHEN i % 2 = 0 THEN i ELSE 200000 + i END RETURN count(*), sum(u.id);
+---- 1
+6000|617997000
+-STATEMENT MATCH (u:U) RETURN count(*);
+---- 1
+22000
+
+# Uncommitted rows, deleted committed rows and committed rows in one transaction.
+-CASE LookupMixesLocalAndCommittedRowsInTransaction
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT UNWIND range(20000, 20999) AS i CREATE (:U {id: i, id2: i, name: 'n' + string(i), v: i % 10});
+---- ok
+-STATEMENT UNWIND range(9000, 20999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+2000|29999000
+-STATEMENT MATCH (u:U) WHERE u.id >= 9500 AND u.id < 9600 DELETE u;
+---- ok
+-STATEMENT UNWIND range(9000, 20999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+1900|29044050
+-STATEMENT UNWIND range(9000, 20999) AS k MATCH (u:U) WHERE u.id = k RETURN k, u.name ORDER BY k DESC LIMIT 2;
+-CHECK_ORDER
+---- 2
+20999|n20999
+20998|n20998
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT UNWIND range(9000, 20999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+1900|29044050
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT UNWIND range(9000, 20999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+1900|29044050
+
+-CASE RolledBackRowsAreNotFound
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT UNWIND range(20000, 20999) AS i CREATE (:U {id: i, id2: i, name: 'n' + string(i), v: i % 10});
+---- ok
+-STATEMENT MATCH (u:U) WHERE u.id < 500 DELETE u;
+---- ok
+-STATEMENT UNWIND range(0, 20999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*);
+---- 1
+10500
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT UNWIND range(0, 20999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*);
+---- 1
+10000
+
+# The MERGE shape of the UNWIND point-lookup API test, over more than a vector of rows. The keys
+# above 6000 miss and are skipped.
+-CASE MergeAfterBatchedLookups
+-STATEMENT CREATE NODE TABLE LookupEvent(id INT64, name STRING, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE NODE TABLE LookupAuth(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE LookupRel(FROM LookupEvent TO LookupAuth);
+---- ok
+-STATEMENT UNWIND RANGE(1, 6000) AS id CREATE (:LookupEvent {id: id, name: 'e'});
+---- ok
+-STATEMENT UNWIND RANGE(1, 6000) AS id CREATE (:LookupAuth {id: id});
+---- ok
+-STATEMENT UNWIND RANGE(1, 7000) AS id MATCH (e:LookupEvent {id: id}) MATCH (a:LookupAuth {id: id}) MERGE (e)-[:LookupRel]->(a);
+---- ok
+-STATEMENT MATCH (:LookupEvent)-[:LookupRel]->(:LookupAuth) RETURN COUNT(*);
+---- 1
+6000
+-STATEMENT UNWIND RANGE(1, 7000) AS id MATCH (e:LookupEvent {id: id}) MATCH (a:LookupAuth {id: id}) MERGE (e)-[:LookupRel]->(a);
+---- ok
+-STATEMENT MATCH (:LookupEvent)-[:LookupRel]->(:LookupAuth) RETURN COUNT(*);
+---- 1
+6000
+-STATEMENT MATCH (e:LookupEvent)-[:LookupRel]->(a:LookupAuth) WHERE e.id <> a.id RETURN COUNT(*);
+---- 1
+0
+
+# Single-threaded and parallel pipelines, including a lookup fed by a parallel table scan.
+-CASE LookupsWithOneAndManyThreads
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT CALL THREADS=8;
+---- ok
+-STATEMENT UNWIND range(0, 19999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+10000|49995000
+-STATEMENT MATCH (a:U) WHERE a.id2 < 6000 MATCH (b:U) WHERE b.id = a.id2 + 1 RETURN count(*), sum(b.id);
+---- 1
+6000|18003000
+-STATEMENT MATCH (a:U) WHERE a.id2 < 6000 MATCH (b:U) WHERE b.id2 = a.id2 + 1 RETURN count(*), sum(b.id);
+---- 1
+6000|18003000
+-STATEMENT CALL THREADS=1;
+---- ok
+-STATEMENT UNWIND range(0, 19999) AS k MATCH (u:U) WHERE u.id = k RETURN count(*), sum(u.id);
+---- 1
+10000|49995000
+-STATEMENT MATCH (a:U) WHERE a.id2 < 6000 MATCH (b:U) WHERE b.id = a.id2 + 1 RETURN count(*), sum(b.id);
+---- 1
+6000|18003000
+
+# Properties fetched late, after a top-k, by internal id.
+-CASE LateFetchAfterTopK
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT MATCH (u:U) WITH u ORDER BY u.id DESC LIMIT 3 RETURN u.name, u.v;
+-CHECK_ORDER
+---- 3
+n9999|9
+n9998|8
+n9997|7
+-STATEMENT MATCH (u:U) WHERE u.id2 >= 5000 WITH u ORDER BY u.id2 LIMIT 3000 RETURN count(*), sum(u.v), sum(CASE WHEN u.name = 'n' + string(u.id) THEN 0 ELSE 1 END);
+---- 1
+3000|13500|0
+
+# A node deleted, and another one created, earlier in the same transaction.
+-CASE LateFetchWithWritesInTransaction
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT UNWIND range(20000, 20999) AS i CREATE (:U {id: i, id2: i, name: 'n' + string(i), v: i % 10});
+---- ok
+-STATEMENT MATCH (u:U) WHERE u.id = 20999 OR u.id = 9999 DELETE u;
+---- ok
+-STATEMENT MATCH (u:U) WITH u ORDER BY u.id DESC LIMIT 3 RETURN u.name, u.v;
+-CHECK_ORDER
+---- 3
+n20998|8
+n20997|7
+n20996|6
+-STATEMENT MATCH (u:U) WHERE u.id < 20000 WITH u ORDER BY u.id DESC LIMIT 3 RETURN u.name, u.v;
+-CHECK_ORDER
+---- 3
+n9998|8
+n9997|7
+n9996|6
+-STATEMENT COMMIT;
+---- ok
+
+# Dropping the default primary key index falls back to scans; the same lookup query then returns
+# the same result, also after a checkpoint.
+-CASE LookupsAfterDroppingPrimaryKeyIndex
+-STATEMENT CREATE NODE TABLE D(id INT64, v INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT COPY D FROM (UNWIND range(0, 5999) AS i RETURN i, i);
+---- ok
+-STATEMENT UNWIND range(0, 7999) AS k MATCH (d:D) WHERE d.id = k RETURN count(*), sum(d.v);
+---- 1
+6000|17997000
+-STATEMENT DROP INDEX D._PK;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT UNWIND range(0, 7999) AS k MATCH (d:D) WHERE d.id = k RETURN count(*), sum(d.v);
+---- 1
+6000|17997000

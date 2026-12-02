@@ -133,8 +133,8 @@ public:
     bool isPrimary() const { return indexInfo.isPrimary; }
     bool isExtension() const { return indexInfo.isBuiltin; }
     bool isLoaded() const { return loaded; }
-    std::string getName() const { return indexInfo.name; }
-    IndexInfo getIndexInfo() const { return indexInfo; }
+    const std::string& getName() const { return indexInfo.name; }
+    const IndexInfo& getIndexInfo() const { return indexInfo; }
 
     virtual std::unique_ptr<InsertState> initInsertState(main::ClientContext* context,
         visible_func isVisible) = 0;
@@ -233,7 +233,7 @@ public:
     IndexHolder(IndexInfo indexInfo, std::unique_ptr<uint8_t[]> storageInfoBuffer,
         uint64_t storageInfoBufferSize);
 
-    std::string getName() const { return indexInfo.name; }
+    const std::string& getName() const { return indexInfo.name; }
     bool isLoaded() const { return loaded; }
     const IndexInfo& getIndexInfo() const { return indexInfo; }
 

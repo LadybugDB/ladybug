@@ -1,5 +1,6 @@
 #include "planner/operator/scan/logical_query_primary_key_lookup.h"
 
+#include "binder/expression_visitor.h"
 #include "planner/operator/factorization/flatten_resolver.h"
 
 namespace lbug {
@@ -21,6 +22,24 @@ f_group_pos LogicalQueryPrimaryKeyLookup::resolveOutputGroupPos() const {
         return *dependentGroups.begin();
     }
     return outputGroupPos;
+}
+
+f_group_pos_set LogicalQueryPrimaryKeyLookup::getGroupsPosToFlatten(
+    const std::shared_ptr<binder::Expression>& key, bool batchKeys, const Schema& childSchema) {
+    if (!batchKeys) {
+        return FlattenAll::getGroupsPosToFlatten(key, childSchema);
+    }
+    auto analyzer = GroupDependencyAnalyzer(false /* collectDependentExpr */, childSchema);
+    analyzer.visit(key);
+    // The lookup writes into the key's group, so it needs exactly one. A volatile key (e.g.
+    // random(), nextval()) must be evaluated once per row, which an unflat vector cannot
+    // guarantee.
+    if (analyzer.getDependentGroups().size() != 1 || binder::ExpressionVisitor::isVolatile(*key)) {
+        return FlattenAll::getGroupsPosToFlatten(analyzer.getDependentGroups(), childSchema);
+    }
+    // Only the groups the key's own evaluation requires flat; the key's group stays unflat
+    // unless it is one of them.
+    return analyzer.getRequiredFlatGroups();
 }
 
 void LogicalQueryPrimaryKeyLookup::computeFactorizedSchema() {

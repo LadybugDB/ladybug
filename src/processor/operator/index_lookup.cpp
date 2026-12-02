@@ -1,6 +1,7 @@
 #include "processor/operator/index_lookup.h"
 
 #include <mutex>
+#include <typeinfo>
 #include <unordered_map>
 
 #include "binder/expression/expression_util.h"
@@ -195,9 +196,14 @@ void fillOffsetArraysFromVectorInternal(transaction::Transaction* transaction,
         keyVector->dataType.getPhysicalType(),
         [&]<IndexHashable T>(T) {
             OffsetVectorManager resultManager{resultVector, errorHandler};
-            // One paired-read lock for the whole batch instead of one per key.
-            storage::ShadowFile::PairedReadScope pkReads{
-                info.nodeTable->getPairedReadShadowFile(transaction)};
+            // Resolve the primary-key index once and take one paired-read lock for the whole batch
+            // instead of one per key. Index lookups only run in write transactions, which a
+            // checkpoint apply waits out, so the scope cannot delay one.
+            const auto target = info.nodeTable->getPKLookupTarget(transaction);
+            storage::ShadowFile::PairedReadScope pkReads{target.pairedReadShadowFile};
+            // Non-native tables (Arrow, IceDisk, extensions) may override the virtual lookupPK;
+            // only a plain NodeTable can take the resolved target.
+            const auto isNativeTable = typeid(*info.nodeTable) == typeid(storage::NodeTable);
             for (sel_t i = 0u; i < numKeys; i++) {
                 auto pos = selVector ? selVector[i] : i;
                 if constexpr (!hasNoNullsGuarantee) {
@@ -210,7 +216,10 @@ void fillOffsetArraysFromVectorInternal(transaction::Transaction* transaction,
                                  info.noIndexLookupCache->lookup(keyVector, pos, lookupOffset) :
                                  false;
                 if (!found) {
-                    found = info.nodeTable->lookupPK(transaction, keyVector, pos, lookupOffset);
+                    found = isNativeTable ?
+                                info.nodeTable->lookupPKWithTarget(transaction, target, keyVector,
+                                    pos, lookupOffset) :
+                                info.nodeTable->lookupPK(transaction, keyVector, pos, lookupOffset);
                 }
                 if (!found) {
                     errorHandler->handleError(ExceptionMessage::nonExistentPKException(

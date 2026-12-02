@@ -300,7 +300,12 @@ bool Planner::tryPlanQueryPrimaryKeyLookup(const QueryGraphCollection& queryGrap
 
 void Planner::appendQueryPrimaryKeyLookup(const NodeExpression& node, table_id_t tableID,
     std::shared_ptr<Expression> key, LogicalPlan& plan) {
-    appendFlattens(plan.getSchema()->getGroupsPosInScope(), plan);
+    // Same rule as FactorizationRewriter (which strips and re-derives these flattens): the key's
+    // group stays unflat so the lookup probes a vector of keys per call, and planning sees the
+    // schema it will run with.
+    appendFlattens(LogicalQueryPrimaryKeyLookup::getGroupsPosToFlatten(key, true /* batchKeys */,
+                       *plan.getSchema()),
+        plan);
     auto properties = getProperties(node);
     properties.erase(std::remove_if(properties.begin(), properties.end(),
                          [](const std::shared_ptr<Expression>& expression) {
@@ -314,7 +319,7 @@ void Planner::appendQueryPrimaryKeyLookup(const NodeExpression& node, table_id_t
         DASSERT(plan.getSchema()->getGroupPos(*dependentExpr) == outputGroupPos);
     }
     auto lookup = std::make_shared<LogicalQueryPrimaryKeyLookup>(tableID, node.getInternalID(),
-        properties, std::move(key), outputGroupPos, plan.getLastOperator());
+        properties, std::move(key), outputGroupPos, plan.getLastOperator(), true /* batchKeys */);
     lookup->computeFactorizedSchema();
     lookup->setCardinality(plan.getCardinality());
     plan.setLastOperator(std::move(lookup));
