@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -140,9 +141,7 @@ private:
     // Registry maintenance, all under mtxForSerializingPublicFunctionCalls. The registry
     // pins retention only for the lifetime of each transaction; it imposes no timeout,
     // deadline, or eviction — a long-open reader pins the horizon until it closes.
-    void registerTransactionNoLock(common::transaction_t transactionID,
-        common::transaction_t startTS);
-    void recomputeHorizonNoLock();
+    Transaction* registerTransactionNoLock(std::unique_ptr<Transaction> transaction);
 
 private:
     storage::WAL& wal;
@@ -152,13 +151,14 @@ private:
     std::map<std::pair<std::string, common::table_id_t>,
         std::unordered_set<const storage::LocalStorage*>>
         localWriters;
-    std::vector<std::unique_ptr<Transaction>> activeTransactions;
-    // Start timestamp of every open transaction, keyed by transaction ID. Checkpoint
-    // retention keeps version data committed at or after the minimum (the horizon).
-    std::unordered_map<common::transaction_t, common::transaction_t> openTxnStartTS;
-    // Cached minimum over openTxnStartTS; INVALID_TRANSACTION when no transaction is open.
-    // Open-transaction counts are small, so a full rescan on erase is trivial.
-    common::transaction_t cachedHorizon = common::INVALID_TRANSACTION;
+    // BEGINs are serialized and start timestamps never decrease, so the first open
+    // transaction pins the snapshot horizon. Removing a transaction leaves the others
+    // ordered, advancing the horizon without rescanning transactions that are still open.
+    using transaction_list_t = std::list<std::unique_ptr<Transaction>>;
+    transaction_list_t activeTransactions;
+    // Stable list iterators allow arbitrary commit/rollback order with average O(1) lookup
+    // and O(1) removal, including when many readers share the same start timestamp.
+    std::unordered_map<common::transaction_t, transaction_list_t::iterator> activeTransactionIndex;
     common::transaction_t lastTransactionID;
     // Atomic so checkpointNoLock() can read and bump it before taking
     // mtxForSerializingPublicFunctionCalls.

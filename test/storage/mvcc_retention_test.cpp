@@ -1,4 +1,7 @@
+#include <algorithm>
 #include <atomic>
+#include <numeric>
+#include <random>
 #include <thread>
 
 #include "catalog/catalog.h"
@@ -94,6 +97,103 @@ TEST_F(MVCCRetentionTest, AutoTransactionDoesNotPinHorizon) {
     // Auto-commit queries register only for their own duration.
     EXPECT_EQ(getTM()->snapshotHorizon(), INVALID_TRANSACTION);
 }
+
+class TransactionRegistryTest : public MVCCRetentionTest,
+                                public ::testing::WithParamInterface<unsigned> {};
+
+TEST_P(TransactionRegistryTest, HorizonTracksReadersEndingInAnyOrder) {
+    ASSERT_TRUE(conn->query("CALL auto_checkpoint=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE H(id INT64 PRIMARY KEY);")->isSuccess());
+    std::vector<std::unique_ptr<main::Connection>> readers;
+    std::vector<transaction_t> timestamps;
+    std::vector<transaction_t> ids;
+    constexpr auto NUM_READERS = 128u;
+    constexpr auto READERS_PER_SNAPSHOT = 32u;
+    for (auto i = 0u; i < NUM_READERS; ++i) {
+        if (i % READERS_PER_SNAPSHOT == 0) {
+            ASSERT_TRUE(conn->query(std::format("CREATE (:H {{id: {}}});", i))->isSuccess());
+        }
+        auto reader = std::make_unique<main::Connection>(database.get());
+        ASSERT_TRUE(reader->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+        timestamps.push_back(getActiveTransaction(*reader)->getStartTS());
+        ids.push_back(getActiveTransactionID(*reader));
+        readers.push_back(std::move(reader));
+    }
+    ASSERT_EQ(timestamps.front(), timestamps[READERS_PER_SNAPSHOT - 1]);
+    ASSERT_LT(timestamps.front(), timestamps[READERS_PER_SNAPSHOT]);
+
+    const auto checkRegistry = [&]() {
+        std::vector<transaction_t> expected;
+        for (auto i = 0u; i < NUM_READERS; ++i) {
+            if (readers[i]) {
+                expected.push_back(timestamps[i]);
+            }
+        }
+        std::sort(expected.begin(), expected.end());
+        const auto horizon = expected.empty() ? INVALID_TRANSACTION : expected.front();
+        EXPECT_EQ(getTM()->snapshotHorizon(), horizon);
+        const auto pin = getTM()->snapshotHorizonInfo();
+        EXPECT_EQ(pin.horizon, horizon);
+        EXPECT_EQ(pin.openTxnCount, expected.size());
+        bool validPin = expected.empty() && pin.pinningTxnID == INVALID_TRANSACTION;
+        for (auto i = 0u; i < NUM_READERS; ++i) {
+            validPin |= readers[i] && timestamps[i] == horizon && ids[i] == pin.pinningTxnID;
+        }
+        EXPECT_TRUE(validPin);
+        auto actual = getTM()->snapshotOpenStartTSs();
+        std::sort(actual.begin(), actual.end());
+        EXPECT_EQ(actual, expected);
+    };
+    checkRegistry();
+    // Distinct snapshots must remain readable while unrelated transactions leave.
+    const auto checkSnapshots = [&]() {
+        for (auto i = 0u; i < NUM_READERS; ++i) {
+            if (!readers[i]) {
+                continue;
+            }
+            auto result = readers[i]->query("MATCH (h:H) RETURN count(*);");
+            ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+            EXPECT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(),
+                i / READERS_PER_SNAPSHOT + 1);
+        }
+    };
+    checkSnapshots();
+    std::vector<unsigned> order(NUM_READERS);
+    std::iota(order.begin(), order.end(), 0u);
+    if (GetParam() == 1) {
+        std::reverse(order.begin(), order.end());
+    } else if (GetParam() == 2) {
+        std::mt19937 rng{1756};
+        std::shuffle(order.begin(), order.end(), rng);
+    }
+    for (auto step = 0u; step < NUM_READERS; ++step) {
+        const auto i = order[step];
+        if (step % 3 != 2) {
+            ASSERT_TRUE(readers[i]->query(step % 3 == 0 ? "COMMIT;" : "ROLLBACK;")->isSuccess());
+        }
+        // Also exercise connection destruction with an open transaction.
+        readers[i].reset();
+        checkRegistry();
+        if ((step + 1) % READERS_PER_SNAPSHOT == 0) {
+            ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+            checkSnapshots();
+            const auto before = getTM()->snapshotHorizonInfo();
+            ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+            const auto writerTS = getActiveTransaction(*conn)->getStartTS();
+            EXPECT_EQ(getTM()->snapshotHorizon(), std::min(before.horizon, writerTS));
+            EXPECT_EQ(getTM()->snapshotHorizonInfo().openTxnCount, before.openTxnCount + 1);
+            ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+            checkRegistry();
+        }
+    }
+    // Reuse the registry after the final reader leaves.
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    EXPECT_EQ(getTM()->snapshotHorizonInfo().pinningTxnID, getActiveTransactionID(*conn));
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+    EXPECT_EQ(getTM()->snapshotHorizon(), INVALID_TRANSACTION);
+}
+
+INSTANTIATE_TEST_SUITE_P(CloseOrder, TransactionRegistryTest, ::testing::Values(0u, 1u, 2u));
 
 TEST(VersionRetentionTest, InsertCommitTimestampsRoundTrip) {
     VersionInfo info;
