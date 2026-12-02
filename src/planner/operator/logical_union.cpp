@@ -1,5 +1,7 @@
 #include "planner/operator/logical_union.h"
 
+#include <stdexcept>
+
 #include "planner/operator/factorization/flatten_resolver.h"
 #include "planner/operator/factorization/sink_util.h"
 
@@ -8,7 +10,13 @@ namespace planner {
 
 f_group_pos_set LogicalUnion::getGroupsPosToFlatten(uint32_t childIdx) {
     f_group_pos_set groupsPos;
+    if (childIdx >= children.size()) {
+        return groupsPos;
+    }
     auto childSchema = children[childIdx]->getSchema();
+    if (childSchema == nullptr) {
+        return groupsPos;
+    }
     for (auto i = 0u; i < expressionsToUnion.size(); ++i) {
         if (requireFlatExpression(i)) {
             // Use the non-deduplicated projection list rather than the child schema's
@@ -19,7 +27,19 @@ f_group_pos_set LogicalUnion::getGroupsPosToFlatten(uint32_t childIdx) {
                 continue;
             }
             auto expression = childProjections[childIdx][i];
-            groupsPos.insert(childSchema->getGroupPos(*expression));
+            if (expression == nullptr || !childSchema->isExpressionInScope(*expression)) {
+                // Stale snapshot or alias (e.g. WITH a, a AS b) / recursive-extend
+                // mismatch: no group to flatten in this child. See #1753.
+                continue;
+            }
+            try {
+                const auto pos = childSchema->getGroupPos(*expression);
+                if (pos < childSchema->getNumGroups()) {
+                    groupsPos.insert(pos);
+                }
+            } catch (const std::out_of_range&) {
+                continue;
+            }
         }
     }
     return FlattenAll::getGroupsPosToFlatten(groupsPos, *childSchema);
@@ -62,13 +82,30 @@ bool LogicalUnion::requireFlatExpression(uint32_t expressionIdx) {
             return true;
         }
         auto childSchema = children[childIdx]->getSchema();
+        if (childSchema == nullptr) {
+            return true;
+        }
         // Use the non-deduplicated projection list; indexing by unique name would not
         // work because different arms may have different expressions at the same
         // position (only types are validated to match).
         DASSERT(childIdx < childProjections.size());
         DASSERT(expressionIdx < childProjections[childIdx].size());
         auto expression = childProjections[childIdx][expressionIdx];
-        if (childSchema->getGroup(expression)->isFlat()) {
+        if (expression == nullptr || !childSchema->isExpressionInScope(*expression)) {
+            // Alias of another projected expression (WITH a, a AS b) or a
+            // recursive-extend output missing from this arm's schema: requiring flat
+            // is the safe fallback. See #1753.
+            return true;
+        }
+        try {
+            const auto pos = childSchema->getGroupPos(*expression);
+            if (pos >= childSchema->getNumGroups()) {
+                return true;
+            }
+            if (childSchema->getGroup(pos)->isFlat()) {
+                return true;
+            }
+        } catch (const std::out_of_range&) {
             return true;
         }
     }
