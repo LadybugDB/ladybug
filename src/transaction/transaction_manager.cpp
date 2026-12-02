@@ -107,10 +107,7 @@ Transaction* TransactionManager::beginTransaction(main::ClientContext& clientCon
     case TransactionType::READ_ONLY: {
         auto transaction = std::make_unique<Transaction>(clientContext, type, ++lastTransactionID,
             lastTimestamp.load(std::memory_order_acquire));
-        activeTransactions.push_back(std::move(transaction));
-        auto* result = activeTransactions.back().get();
-        registerTransactionNoLock(result->getID(), result->getStartTS());
-        return result;
+        return registerTransactionNoLock(std::move(transaction));
     }
     case TransactionType::RECOVERY:
     case TransactionType::WRITE: {
@@ -122,10 +119,8 @@ Transaction* TransactionManager::beginTransaction(main::ClientContext& clientCon
         }
         auto transaction = std::make_unique<Transaction>(clientContext, type, ++lastTransactionID,
             lastTimestamp.load(std::memory_order_acquire));
+        auto* result = registerTransactionNoLock(std::move(transaction));
         activeWriteTransactionCount.fetch_add(1, std::memory_order_release);
-        activeTransactions.push_back(std::move(transaction));
-        auto* result = activeTransactions.back().get();
-        registerTransactionNoLock(result->getID(), result->getStartTS());
         return result;
     }
         // LCOV_EXCL_START
@@ -338,14 +333,11 @@ void TransactionManager::commitAndCheckpoint(main::ClientContext& clientContext,
 void TransactionManager::rollback(main::ClientContext& clientContext, transaction_t transactionID) {
     std::unique_lock lck{mtxForSerializingPublicFunctionCalls};
     clientContext.cleanUp();
-    const auto transactionIt =
-        std::ranges::find_if(activeTransactions, [transactionID](const auto& activeTransaction) {
-            return activeTransaction->getID() == transactionID;
-        });
-    if (transactionIt == activeTransactions.end()) {
+    const auto transactionIt = activeTransactionIndex.find(transactionID);
+    if (transactionIt == activeTransactionIndex.end()) {
         return;
     }
-    auto* transaction = transactionIt->get();
+    auto* transaction = transactionIt->second->get();
     switch (transaction->getType()) {
     case TransactionType::READ_ONLY: {
         clearTransactionNoLock(transaction->getID());
@@ -494,49 +486,39 @@ bool TransactionManager::hasNoActiveTransactions() const {
 }
 
 void TransactionManager::clearTransactionNoLock(transaction_t transactionID) {
-    DASSERT(std::ranges::any_of(activeTransactions.begin(), activeTransactions.end(),
-        [transactionID](const auto& activeTransaction) {
-            return activeTransaction->getID() == transactionID;
-        }));
-    std::erase_if(activeTransactions, [transactionID](const auto& activeTransaction) {
-        return activeTransaction->getID() == transactionID;
-    });
-    openTxnStartTS.erase(transactionID);
-    recomputeHorizonNoLock();
+    const auto it = activeTransactionIndex.find(transactionID);
+    DASSERT(it != activeTransactionIndex.end());
+    activeTransactions.erase(it->second);
+    activeTransactionIndex.erase(it);
 }
 
-void TransactionManager::registerTransactionNoLock(transaction_t transactionID,
-    transaction_t startTS) {
-    openTxnStartTS[transactionID] = startTS;
-    if (cachedHorizon == INVALID_TRANSACTION || startTS < cachedHorizon) {
-        cachedHorizon = startTS;
+Transaction* TransactionManager::registerTransactionNoLock(
+    std::unique_ptr<Transaction> transaction) {
+    DASSERT(activeTransactions.empty() ||
+            activeTransactions.back()->getStartTS() <= transaction->getStartTS());
+    const auto it = activeTransactions.insert(activeTransactions.end(), std::move(transaction));
+    try {
+        activeTransactionIndex.emplace((*it)->getID(), it);
+    } catch (...) {
+        activeTransactions.erase(it);
+        throw;
     }
-}
-
-void TransactionManager::recomputeHorizonNoLock() {
-    cachedHorizon = INVALID_TRANSACTION;
-    for (const auto& entry : openTxnStartTS) {
-        const auto startTS = entry.second;
-        if (cachedHorizon == INVALID_TRANSACTION || startTS < cachedHorizon) {
-            cachedHorizon = startTS;
-        }
-    }
+    return it->get();
 }
 
 transaction_t TransactionManager::snapshotHorizon() {
     std::unique_lock lck{mtxForSerializingPublicFunctionCalls};
-    return cachedHorizon;
+    return activeTransactions.empty() ? INVALID_TRANSACTION :
+                                        activeTransactions.front()->getStartTS();
 }
 
 TransactionManager::HorizonPinInfo TransactionManager::snapshotHorizonInfo() {
     std::unique_lock lck{mtxForSerializingPublicFunctionCalls};
     HorizonPinInfo pin;
-    pin.openTxnCount = openTxnStartTS.size();
-    for (const auto& entry : openTxnStartTS) {
-        if (pin.horizon == INVALID_TRANSACTION || entry.second < pin.horizon) {
-            pin.horizon = entry.second;
-            pin.pinningTxnID = entry.first;
-        }
+    pin.openTxnCount = activeTransactions.size();
+    if (!activeTransactions.empty()) {
+        pin.horizon = activeTransactions.front()->getStartTS();
+        pin.pinningTxnID = activeTransactions.front()->getID();
     }
     return pin;
 }
@@ -544,9 +526,9 @@ TransactionManager::HorizonPinInfo TransactionManager::snapshotHorizonInfo() {
 std::vector<transaction_t> TransactionManager::snapshotOpenStartTSs() {
     std::unique_lock lck{mtxForSerializingPublicFunctionCalls};
     std::vector<transaction_t> startTSs;
-    startTSs.reserve(openTxnStartTS.size());
-    for (const auto& entry : openTxnStartTS) {
-        startTSs.push_back(entry.second);
+    startTSs.reserve(activeTransactions.size());
+    for (const auto& transaction : activeTransactions) {
+        startTSs.push_back(transaction->getStartTS());
     }
     return startTSs;
 }
@@ -646,15 +628,16 @@ void TransactionManager::checkpointNoLock(main::ClientContext& clientContext,
         std::vector<transaction_t> openStartTSs;
         {
             std::unique_lock lck{mtxForSerializingPublicFunctionCalls};
-            openStartTSs.reserve(openTxnStartTS.size());
-            for (const auto& entry : openTxnStartTS) {
-                if (entry.second > snapshotTimestamp) {
+            openStartTSs.reserve(activeTransactions.size());
+            for (const auto& transaction : activeTransactions) {
+                const auto startTS = transaction->getStartTS();
+                if (startTS > snapshotTimestamp) {
                     continue;
                 }
-                openStartTSs.push_back(entry.second);
-                if (retentionHorizon == INVALID_TRANSACTION || entry.second < retentionHorizon) {
-                    retentionHorizon = entry.second;
-                    pinningTxnID = entry.first;
+                openStartTSs.push_back(startTS);
+                if (retentionHorizon == INVALID_TRANSACTION || startTS < retentionHorizon) {
+                    retentionHorizon = startTS;
+                    pinningTxnID = transaction->getID();
                 }
             }
         }
