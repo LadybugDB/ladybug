@@ -130,6 +130,50 @@ void Binder::rewriteMatchPattern(BoundGraphPattern& boundGraphPattern) {
     for (auto& predicate : selfLoopEdgePredicates) {
         where = expressionBinder.combineBooleanExpressions(ExpressionType::AND, predicate, where);
     }
+    // Enforce relationship uniqueness (trail semantics) within a single MATCH:
+    // distinct rel variables that can bind the same physical edge must differ.
+    // See #1752: undirected 2-hop (a)-[r1]-(b)-[r2]-(c) returned 9 rows (3*3)
+    // instead of 6 (3*2) because r1 == r2 was allowed.
+    for (auto i = 0u; i < graphCollection.getNumQueryGraphs(); ++i) {
+        auto queryGraph = graphCollection.getQueryGraphUnsafe(i);
+        const auto& queryRels = queryGraph->getQueryRels();
+        for (auto a = 0u; a < queryRels.size(); ++a) {
+            if (queryRels[a]->isRecursive()) {
+                continue;
+            }
+            for (auto b = a + 1; b < queryRels.size(); ++b) {
+                if (queryRels[b]->isRecursive()) {
+                    continue;
+                }
+                if (queryRels[a]->getUniqueName() == queryRels[b]->getUniqueName()) {
+                    continue;
+                }
+                // Only constrain pairs that can match the same table.
+                bool overlap = false;
+                const auto idsA = queryRels[a]->getInnerRelTableIDs();
+                const auto idsB = queryRels[b]->getInnerRelTableIDs();
+                for (auto idA : idsA) {
+                    for (auto idB : idsB) {
+                        if (idA == idB) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                    if (overlap) {
+                        break;
+                    }
+                }
+                if (!overlap) {
+                    continue;
+                }
+                auto predicate = expressionBinder.bindComparisonExpression(
+                    ExpressionType::NOT_EQUALS,
+                    {queryRels[a]->getInternalID(), queryRels[b]->getInternalID()});
+                where = expressionBinder.combineBooleanExpressions(ExpressionType::AND, predicate,
+                    where);
+            }
+        }
+    }
     // Rewrite key value pairs in MATCH clause as predicate
     for (auto i = 0u; i < graphCollection.getNumQueryGraphs(); ++i) {
         auto queryGraph = graphCollection.getQueryGraphUnsafe(i);
