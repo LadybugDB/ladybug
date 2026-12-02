@@ -160,6 +160,30 @@ row_idx_t NodeGroupCollection::getNumTotalRows() const {
     return numTotalRows;
 }
 
+NodeGroupCollection::RowVisibility NodeGroupCollection::getRowVisibility(
+    const Transaction* transaction, node_group_idx_t groupIdx, row_idx_t rowIdxInGroup) const {
+    // Collection lock, then (inside NodeGroup::isVisible) the group's lock; see the header.
+    const auto lock = nodeGroups.lock();
+    if (groupIdx >= nodeGroups.getNumGroups(lock)) {
+        return {};
+    }
+    const auto* nodeGroup = nodeGroups.getGroup(lock, groupIdx);
+    if (rowIdxInGroup >= nodeGroup->getNumRows()) {
+        return {};
+    }
+    return {true /* rowExists */,
+        nodeGroup->isVisible(transaction, rowIdxInGroup) ? nodeGroup : nullptr};
+}
+
+row_idx_t NodeGroupCollection::getNumLeadingVisibleRows(const Transaction* transaction,
+    node_group_idx_t groupIdx) const {
+    const auto lock = nodeGroups.lock();
+    if (groupIdx >= nodeGroups.getNumGroups(lock)) {
+        return 0;
+    }
+    return nodeGroups.getGroup(lock, groupIdx)->getNumLeadingVisibleRows(transaction);
+}
+
 NodeGroup* NodeGroupCollection::getOrCreateNodeGroup(const Transaction* transaction,
     node_group_idx_t groupIdx, NodeGroupDataFormat format) {
     const auto lock = nodeGroups.lock();

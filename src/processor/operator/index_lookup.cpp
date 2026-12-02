@@ -80,7 +80,8 @@ struct NoIndexLookupCacheImpl final : NoIndexLookupCache {
         scanState->setToTable(transaction, nodeTable, {nodeTable->getPKColumnID()}, {});
         const auto numNodeGroups = nodeTable->getNumNodeGroups();
         for (node_group_idx_t nodeGroupIdx = 0; nodeGroupIdx < numNodeGroups; ++nodeGroupIdx) {
-            auto* nodeGroup = nodeTable->getNodeGroupNoLock(nodeGroupIdx);
+            // Locked: a concurrent writer's commit may grow the collection.
+            auto* nodeGroup = nodeTable->getNodeGroup(nodeGroupIdx);
             if (nodeGroup->getNumChunkedGroups() == 0) {
                 continue;
             }

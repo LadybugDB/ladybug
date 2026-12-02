@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -6232,43 +6233,254 @@ protected:
             << "batched lookups after checkpoint completion";
     }
 
+    static constexpr auto threadDeadline = std::chrono::seconds(120);
+
+    // Waits until done() holds. A regression that deadlocks fails the test with `what` instead of
+    // hanging until the ctest timeout; the threads still running reference the caller's frame,
+    // so the process aborts once the failure is reported.
+    template<typename Done>
+    static void waitWithinDeadline(const Done& done, const char* what) {
+        const auto deadline = std::chrono::steady_clock::now() + threadDeadline;
+        while (!done()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                ADD_FAILURE() << "timed out after " << threadDeadline.count() << " s waiting for "
+                              << what;
+                std::fflush(nullptr);
+                std::abort();
+            }
+            std::this_thread::yield();
+        }
+    }
+
+    // A reader thread runs the i-th query (queryIsCorrect(readConn, i)) in a loop while the
+    // checkpoint runs. Every query must be correct and at least one must overlap the checkpoint.
+    // A query that overlaps it may start before it or end after it: probes wait for the node
+    // group the checkpoint rewrites, so a batch rarely fits inside the checkpoint.
+    void checkQueriesLoopingAcrossCheckpoint(
+        const std::function<bool(main::Connection&, size_t)>& queryIsCorrect) {
+        enum class Phase : uint8_t { BEFORE, RUNNING, AFTER };
+        std::atomic<bool> stop{false};
+        std::atomic<Phase> checkpointPhase{Phase::BEFORE};
+        std::atomic<size_t> numLookups{0};
+        std::atomic<size_t> numLookupsOverlappingCheckpoint{0};
+        std::atomic<size_t> numWrong{0};
+        std::atomic<bool> readerDone{false};
+        std::thread reader([&]() {
+            main::Connection readConn{database.get()};
+            for (size_t i = 0; !stop.load(); ++i) {
+                const auto phaseAtStart = checkpointPhase.load();
+                if (!queryIsCorrect(readConn, i)) {
+                    ++numWrong;
+                }
+                ++numLookups;
+                if (phaseAtStart != Phase::AFTER && checkpointPhase.load() != Phase::BEFORE) {
+                    ++numLookupsOverlappingCheckpoint;
+                }
+            }
+            readerDone = true;
+        });
+        waitWithinDeadline([&]() { return numLookups.load() > 0; }, "the first query");
+        checkpointPhase = Phase::RUNNING;
+        auto result = conn->query("CHECKPOINT;");
+        checkpointPhase = Phase::AFTER;
+        const auto lookupsAtCheckpointEnd = numLookups.load();
+        waitWithinDeadline([&]() { return numLookups.load() >= lookupsAtCheckpointEnd + 8; },
+            "queries after the checkpoint");
+        stop = true;
+        waitWithinDeadline([&]() { return readerDone.load(); }, "the reader to finish");
+        reader.join();
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(numWrong.load(), 0u) << "of " << numLookups.load() << " queries";
+        EXPECT_GT(numLookupsOverlappingCheckpoint.load(), 0u)
+            << "no query overlapped the checkpoint";
+    }
+
     // Like checkLookupsLoopingAcrossCheckpoint, with whole batches of keys per query.
     void checkBatchedLookupsLoopingAcrossCheckpoint() {
+        const auto ranges = batchedRanges();
+        checkQueriesLoopingAcrossCheckpoint([&](main::Connection& readConn, size_t i) {
+            const auto [firstKey, lastKey] = ranges[i % ranges.size()];
+            return batchedLookupIsCorrect(readConn, firstKey, lastKey);
+        });
+    }
+
+    // Read-only transactions also run concurrently with writers. A reader loops over batched
+    // lookups while another connection commits deletes of checkpointed rows (which create the
+    // version info of the chunked group the reader probes) and inserts of new rows (which
+    // append to the node group's chunked groups). The reader's key ranges hold none of the
+    // written keys, so their results are exact.
+    void checkBatchedLookupsLoopingAcrossConcurrentWrites() {
+        constexpr int64_t numWrites = 200;
+        // Checkpointed keys outside every range of batchedRanges().
+        constexpr int64_t firstDeletedKey = numBatchedKeys;
+        static_assert(firstDeletedKey + numWrites <= numInitialRows);
+        // New keys past every range of batchedRanges().
+        constexpr int64_t firstInsertedKey = numRows + numBatchedKeys;
         std::atomic<bool> stop{false};
-        std::atomic<bool> checkpointRunning{false};
+        std::atomic<bool> writing{false};
         std::atomic<size_t> numLookups{0};
-        std::atomic<size_t> numLookupsDuringCheckpoint{0};
+        std::atomic<size_t> numLookupsDuringWrites{0};
         std::atomic<size_t> numWrong{0};
+        std::atomic<bool> readerDone{false};
         std::thread reader([&]() {
             main::Connection readConn{database.get()};
             const auto ranges = batchedRanges();
             for (size_t i = 0; !stop.load(); ++i) {
                 const auto [firstKey, lastKey] = ranges[i % ranges.size()];
-                const bool duringCheckpoint = checkpointRunning.load();
+                const bool duringWrites = writing.load();
                 if (!batchedLookupIsCorrect(readConn, firstKey, lastKey)) {
                     ++numWrong;
                 }
                 ++numLookups;
-                if (duringCheckpoint && checkpointRunning.load()) {
-                    ++numLookupsDuringCheckpoint;
+                if (duringWrites && writing.load()) {
+                    ++numLookupsDuringWrites;
                 }
             }
+            readerDone = true;
         });
-        while (numLookups.load() == 0) {
-            std::this_thread::yield();
+        waitWithinDeadline([&]() { return numLookups.load() > 0; }, "the first batched lookup");
+        writing = true;
+        std::string writeError;
+        for (int64_t i = 0; i < numWrites && writeError.empty(); ++i) {
+            const auto newKey = firstInsertedKey + i;
+            for (const auto& query : {std::format("MATCH (t:test) WHERE t.id = {} DELETE t;",
+                                          keyLiteral(firstDeletedKey + i)),
+                     std::format("CREATE (:test {{id: {}, name: 'name_{}'}});", keyLiteral(newKey),
+                         newKey)}) {
+                auto result = conn->query(query);
+                if (!result->isSuccess()) {
+                    writeError = query + ": " + result->getErrorMessage();
+                    break;
+                }
+            }
         }
-        checkpointRunning = true;
-        auto result = conn->query("CHECKPOINT;");
-        checkpointRunning = false;
-        const auto lookupsAtCheckpointEnd = numLookups.load();
-        while (numLookups.load() < lookupsAtCheckpointEnd + 8) {
-            std::this_thread::yield();
-        }
+        writing = false;
+        const auto lookupsAtWritesEnd = numLookups.load();
+        waitWithinDeadline([&]() { return numLookups.load() >= lookupsAtWritesEnd + 4; },
+            "batched lookups after the writes");
         stop = true;
+        waitWithinDeadline([&]() { return readerDone.load(); }, "the reader to finish");
         reader.join();
-        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_TRUE(writeError.empty()) << writeError;
         EXPECT_EQ(numWrong.load(), 0u) << "of " << numLookups.load() << " batched lookups";
-        EXPECT_GT(numLookupsDuringCheckpoint.load(), 0u) << "no lookup overlapped the checkpoint";
+        EXPECT_GT(numLookupsDuringWrites.load(), 0u) << "no lookup overlapped the writes";
+        // The deleted keys are gone and the inserted ones are found.
+        main::Connection readConn{database.get()};
+        auto deleted = readConn.query(
+            std::format("UNWIND range({}, {}) AS k MATCH (t:test) WHERE t.id = {} RETURN count(*);",
+                firstDeletedKey, firstDeletedKey + numWrites - 1, keyExpr()));
+        ASSERT_TRUE(deleted->isSuccess()) << deleted->getErrorMessage();
+        EXPECT_EQ(deleted->getNext()->getValue(0)->getValue<int64_t>(), 0);
+        auto inserted =
+            readConn.query(batchedLookupQuery(firstInsertedKey, firstInsertedKey + numWrites - 1));
+        ASSERT_TRUE(inserted->isSuccess()) << inserted->getErrorMessage();
+        const auto tuple = inserted->getNext();
+        EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), numWrites);
+        EXPECT_EQ(tuple->getValue(1)->getValue<int64_t>(), numWrites);
+    }
+
+    static constexpr int64_t numSources = 10;
+    static constexpr int64_t numEdges = 500;
+    static constexpr int64_t edgeKeyStride = numRows / numEdges;
+
+    // Edges from a few source nodes to keys spread over both batches of `test`, so a query
+    // over them fetches the targets with a lookup join on their internal IDs.
+    void setUpInternalIDLookupJoin() {
+        for (const auto& query : {std::string{"CREATE NODE TABLE src(id INT64 PRIMARY KEY);"},
+                 std::string{"CREATE REL TABLE src_to(FROM src TO test);"},
+                 std::format("UNWIND range(0, {}) AS i CREATE (:src {{id: i}});", numSources - 1),
+                 std::format("UNWIND range(0, {}) AS k MATCH (s:src), (t:test) WHERE s.id = k % "
+                             "{} AND t.id = k * {} CREATE (s)-[:src_to]->(t);",
+                     numEdges - 1, numSources, edgeKeyStride)}) {
+            auto result = conn->query(query);
+            ASSERT_TRUE(result->isSuccess()) << query << ": " << result->getErrorMessage();
+        }
+    }
+
+    static constexpr auto internalIDLookupJoinQuery =
+        "MATCH (s:src)-[:src_to]->(t:test) RETURN count(*), count(CASE WHEN t.name = 'name_' + "
+        "string(t.id) THEN 1 ELSE NULL END);";
+
+    static bool internalIDLookupJoinIsCorrect(main::Connection& readConn) {
+        auto result = readConn.query(internalIDLookupJoinQuery);
+        if (!result->isSuccess() || !result->hasNext()) {
+            return false;
+        }
+        const auto tuple = result->getNext();
+        return tuple->getValue(0)->getValue<int64_t>() == numEdges &&
+               tuple->getValue(1)->getValue<int64_t>() == numEdges && !result->hasNext();
+    }
+
+    // Grants a test the lock a node group holds over its chunked groups.
+    struct NodeGroupLockAccess : NodeGroup {
+        static UniqLock lockChunkedGroups(const NodeGroup& nodeGroup) {
+            return (nodeGroup.*(&NodeGroupLockAccess::chunkedGroups)).lock();
+        }
+    };
+
+    // While the test holds node group 0's chunked-groups lock, a primary-key lookup on another
+    // thread must wait in its visibility check: the checkpoint frees the chunked groups that
+    // check reads. A CHECKPOINT started meanwhile waits for the same lock; once it is released,
+    // both finish (no lock-order cycle between the reader's index locks and the checkpointer's
+    // node-group locks) and the lookup finds the row.
+    void checkVisibilityCheckWaitsForNodeGroupLock(const ValueVector& keyVector,
+        offset_t expectedOffset, bool checkpointMeanwhile) {
+        if (checkpointMeanwhile) {
+            // Commit a row, so the checkpoint has work and checkpoints node group 0.
+            auto result = conn->query(std::format("CREATE (:test {{id: {}, name: 'extra'}});",
+                keyLiteral(numRows + numBatchedKeys + numExtraRows++)));
+            ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        }
+        auto readConn = std::make_unique<main::Connection>(database.get());
+        ASSERT_TRUE(readConn->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+        auto* context = getClientContext(*readConn);
+        auto* transaction = Transaction::Get(*context);
+        const auto* tableEntry =
+            catalog::Catalog::Get(*context)->getTableCatalogEntry(transaction, "test");
+        auto& nodeTable =
+            StorageManager::Get(*context)->getTable(tableEntry->getTableID())->cast<NodeTable>();
+        std::atomic<bool> lookupDone{false};
+        std::atomic<bool> checkpointDone{false};
+        bool found = false;
+        offset_t offset = INVALID_OFFSET;
+        std::unique_ptr<main::QueryResult> checkpointResult;
+        std::thread reader;
+        std::thread checkpointer;
+        {
+            auto lock = NodeGroupLockAccess::lockChunkedGroups(*nodeTable.getNodeGroup(0));
+            reader = std::thread([&]() {
+                found = nodeTable.lookupPK(transaction, const_cast<ValueVector*>(&keyVector), 0,
+                    offset);
+                lookupDone = true;
+            });
+            if (checkpointMeanwhile) {
+                checkpointer = std::thread([&]() {
+                    checkpointResult = conn->query("CHECKPOINT;");
+                    checkpointDone = true;
+                });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            EXPECT_FALSE(lookupDone.load())
+                << "the lookup checked visibility without the node group's lock";
+            EXPECT_FALSE(checkpointDone.load());
+        }
+        waitWithinDeadline([&]() { return lookupDone.load(); }, "the lookup");
+        reader.join();
+        if (checkpointMeanwhile) {
+            waitWithinDeadline([&]() { return checkpointDone.load(); }, "the checkpoint");
+            checkpointer.join();
+            ASSERT_TRUE(checkpointResult->isSuccess()) << checkpointResult->getErrorMessage();
+        }
+        EXPECT_TRUE(found);
+        EXPECT_EQ(offset, expectedOffset);
+        ASSERT_TRUE(readConn->query("COMMIT;")->isSuccess());
+    }
+
+    offset_t getOffsetOfKey(int64_t key) const {
+        auto result = conn->query(
+            std::format("MATCH (t:test) WHERE t.id = {} RETURN offset(id(t));", keyLiteral(key)));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return result->getNext()->getValue(0)->getValue<int64_t>();
     }
 
     // One batch of millions of keys is running while the checkpoint applies its shadow pages.
@@ -6315,6 +6527,7 @@ protected:
 
 private:
     bool stringKeys = false;
+    int64_t numExtraRows = 0;
 };
 
 TEST_F(CheckpointShadowWindowTest, Int64PrimaryKeyLookupRightAfterShadowApply) {
@@ -6458,6 +6671,67 @@ TEST_F(CheckpointShadowWindowTest, StringBatchedLookupDuringLongCheckpointComple
     }
     setUpGrowth("STRING");
     checkLargeBatchedLookupDuringCheckpoint();
+}
+
+TEST_F(CheckpointShadowWindowTest, Int64BatchedLookupsLoopingAcrossConcurrentWrites) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("INT64");
+    checkBatchedLookupsLoopingAcrossConcurrentWrites();
+}
+
+TEST_F(CheckpointShadowWindowTest, StringBatchedLookupsLoopingAcrossConcurrentWrites) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("STRING");
+    checkBatchedLookupsLoopingAcrossConcurrentWrites();
+}
+
+// A lookup join on internal IDs checks visibility without an index probe; it races the
+// checkpoint the same way.
+TEST_F(CheckpointShadowWindowTest, InternalIDLookupJoinsLoopingAcrossCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("INT64");
+    setUpInternalIDLookupJoin();
+    auto explain = conn->query(std::string{"EXPLAIN "} + internalIDLookupJoinQuery);
+    ASSERT_TRUE(explain->isSuccess()) << explain->getErrorMessage();
+    ASSERT_NE(explain->toString().find("QUERY_PRIMARY_KEY_LOOKUP"), std::string::npos)
+        << explain->toString();
+    checkQueriesLoopingAcrossCheckpoint(
+        [](main::Connection& readConn, size_t) { return internalIDLookupJoinIsCorrect(readConn); });
+    main::Connection readConn{database.get()};
+    EXPECT_TRUE(internalIDLookupJoinIsCorrect(readConn));
+}
+
+// Deterministic: a key in the checkpointed batch (on-disk index), one committed after it
+// (in-memory index part) and an internal ID, each with and without a concurrent CHECKPOINT.
+TEST_F(CheckpointShadowWindowTest, PrimaryKeyVisibilityCheckWaitsForNodeGroupLock) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("INT64");
+    auto* memoryManager = MemoryManager::Get(*getClientContext(*conn));
+    const auto tableID = catalog::Catalog::Get(*getClientContext(*conn))
+                             ->getTableCatalogEntry(&DUMMY_CHECKPOINT_TRANSACTION, "test")
+                             ->getTableID();
+    for (const bool checkpointMeanwhile : {false, true}) {
+        for (const auto key : {int64_t{7}, numInitialRows + 7}) {
+            ValueVector keyVector(LogicalType::INT64(), memoryManager);
+            keyVector.state = DataChunkState::getSingleValueDataChunkState();
+            keyVector.setValue<int64_t>(0, key);
+            checkVisibilityCheckWaitsForNodeGroupLock(keyVector, getOffsetOfKey(key),
+                checkpointMeanwhile);
+        }
+        const auto offset = getOffsetOfKey(numInitialRows + 11);
+        ValueVector idVector(LogicalType::INTERNAL_ID(), memoryManager);
+        idVector.state = DataChunkState::getSingleValueDataChunkState();
+        idVector.setValue<nodeID_t>(0, nodeID_t{offset, tableID});
+        checkVisibilityCheckWaitsForNodeGroupLock(idVector, offset, checkpointMeanwhile);
+    }
 }
 #endif // __SINGLE_THREADED__
 

@@ -407,11 +407,7 @@ bool NodeTable::lookup(const Transaction* transaction, const TableScanState& sca
         transaction->tryGetLocalRowIdx(*this, nodeOffset).value_or(nodeOffset) -
         StorageUtils::getStartOffsetOfNodeGroup(scanState.nodeGroupIdx);
     scanState.rowIdxVector->setValue<row_idx_t>(nodeIDPos, rowIdxInGroup);
-    if constexpr (lock) {
-        return scanState.nodeGroup->lookup(transaction, scanState);
-    } else {
-        return scanState.nodeGroup->lookupNoLock(transaction, scanState);
-    }
+    return scanState.nodeGroup->lookup(transaction, scanState);
 }
 
 template bool NodeTable::lookup<true>(const Transaction* transaction,
@@ -444,11 +440,7 @@ bool NodeTable::lookupMultiple(Transaction* transaction, TableScanState& scanSta
             initScanState(transaction, scanState);
         }
         scanState.rowIdxVector->setValue<row_idx_t>(nodeIDPos, rowIdxInGroup);
-        if constexpr (lock) {
-            numRowsRead += scanState.nodeGroup->lookup(transaction, scanState, i);
-        } else {
-            numRowsRead += scanState.nodeGroup->lookupNoLock(transaction, scanState, i);
-        }
+        numRowsRead += scanState.nodeGroup->lookup(transaction, scanState, i);
     }
     return numRowsRead == numRowsToRead;
 }
@@ -1051,17 +1043,8 @@ TableStats NodeTable::getStats(const Transaction* transaction) const {
 }
 
 bool NodeTable::isVisible(const Transaction* transaction, offset_t offset) const {
-    if (transaction && transaction->isUnCommitted(*this, offset)) {
-        const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
-        DASSERT(localTable);
-        return localTable->cast<LocalNodeTable>().isVisible(transaction, offset);
-    }
-    auto [nodeGroupIdx, offsetInGroup] = StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
-    if (nodeGroupIdx >= nodeGroups->getNumNodeGroups()) {
-        return false;
-    }
-    const auto* nodeGroup = getNodeGroup(nodeGroupIdx);
-    return nodeGroup->isVisible(transaction, offsetInGroup);
+    return isRowVisible(transaction, offset, nullptr /* target */,
+        false /* missingRowIsCorruptIndex */);
 }
 
 NodeVisibilityCache::NodeVisibilityCache(const NodeTable& table, const Transaction* transaction)
@@ -1101,14 +1084,19 @@ bool NodeVisibilityCache::isVisible(offset_t offset) {
     auto& numVisible = getCount(nodeGroupIdx);
     if (numVisible == INVALID_ROW_IDX) {
         // A group that another transaction's COPY appended is gone once that COPY rolls back.
-        const auto* nodeGroup = table.getNodeGroup(nodeGroupIdx, true /* mayOutOfBound */);
-        numVisible = nodeGroup ? nodeGroup->getNumLeadingVisibleRows(transaction) : 0;
+        numVisible = table.getNumLeadingVisibleRows(transaction, nodeGroupIdx);
     }
     return rowIdxInGroup < numVisible || table.isVisible(transaction, offset);
 }
 
 bool NodeTable::isVisibleNoLock(const Transaction* transaction, offset_t offset) const {
-    if (offset == INVALID_OFFSET) {
+    return isRowVisible(transaction, offset, nullptr /* target */,
+        true /* missingRowIsCorruptIndex */);
+}
+
+bool NodeTable::isRowVisible(const Transaction* transaction, offset_t offset,
+    const PKLookupTarget* target, bool missingRowIsCorruptIndex) const {
+    if (missingRowIsCorruptIndex && offset == INVALID_OFFSET) {
         throw RuntimeException(
             "Index contains an invalid node offset. Please drop and rebuild the index.");
     }
@@ -1118,16 +1106,36 @@ bool NodeTable::isVisibleNoLock(const Transaction* transaction, offset_t offset)
         return localTable->cast<LocalNodeTable>().isVisible(transaction, offset);
     }
     auto [nodeGroupIdx, offsetInGroup] = StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
-    if (nodeGroupIdx >= nodeGroups->getNumNodeGroupsNoLock()) {
-        throw RuntimeException(
-            "Index contains an invalid node offset. Please drop and rebuild the index.");
+    // Unless the batch already holds the group, the collection is read under its lock (a
+    // concurrent commit may grow it, a rollback may remove a trailing group) and the group is
+    // checked before that lock is released. The group checks visibility under its own lock (a
+    // concurrent CHECKPOINT frees the chunked groups it replaces).
+    NodeGroupCollection::RowVisibility visibility;
+    if (target != nullptr && target->visibleNodeGroupIdx == nodeGroupIdx) {
+        // A group that holds a visible row is never removed.
+        const auto* nodeGroup = target->visibleNodeGroup;
+        visibility.rowExists = offsetInGroup < nodeGroup->getNumRows();
+        if (visibility.rowExists && nodeGroup->isVisible(transaction, offsetInGroup)) {
+            visibility.visibleNodeGroup = nodeGroup;
+        }
+    } else {
+        visibility = nodeGroups->getRowVisibility(transaction, nodeGroupIdx, offsetInGroup);
     }
-    const auto* nodeGroup = getNodeGroupNoLock(nodeGroupIdx);
-    if (nodeGroup == nullptr || offsetInGroup >= nodeGroup->getNumRows()) {
-        throw RuntimeException(
-            "Index contains an invalid node offset. Please drop and rebuild the index.");
+    if (!visibility.rowExists) {
+        if (missingRowIsCorruptIndex) {
+            throw RuntimeException(
+                "Index contains an invalid node offset. Please drop and rebuild the index.");
+        }
+        return false;
     }
-    return nodeGroup->isVisibleNoLock(transaction, offsetInGroup);
+    if (visibility.visibleNodeGroup == nullptr) {
+        return false;
+    }
+    if (target != nullptr) {
+        target->visibleNodeGroupIdx = nodeGroupIdx;
+        target->visibleNodeGroup = visibility.visibleNodeGroup;
+    }
+    return true;
 }
 
 PrimaryKeyIndex* NodeTable::tryGetPKIndex() const {
@@ -1241,11 +1249,10 @@ bool NodeTable::lookupPKImpl(const Transaction* transaction, const PKLookupTarge
                 }
             }
         }
-        if (nodeID.offset >= nodeGroups->getNumTotalRows()) {
-            return false;
-        }
-        // Handles locally-deleted committed rows via the local-visibility branch.
-        if (!isVisibleNoLock(transaction, nodeID.offset)) {
+        // Offsets past the committed rows are not visible. Rows this transaction deleted are
+        // marked in their committed node group.
+        if (!isRowVisible(transaction, nodeID.offset, target,
+                false /* missingRowIsCorruptIndex */)) {
             return false;
         }
         result = nodeID.offset;
@@ -1259,13 +1266,27 @@ bool NodeTable::lookupPKImpl(const Transaction* transaction, const PKLookupTarge
         }
     }
     PKLookupTarget resolvedTarget;
+    // A caller-resolved target means a native table (see lookupPKWithTarget), whose visibility
+    // checks can share the target's node group. Otherwise a subclass may override
+    // isVisibleNoLock.
+    const bool nativeBatch = target != nullptr;
     if (target == nullptr) {
         resolvedTarget = getPKLookupTarget(transaction);
         target = &resolvedTarget;
     }
     if (target->pkIndex != nullptr) {
+        if (!nativeBatch) {
+            return target->pkIndex->lookupPrimaryKey(transaction, keyVector, vectorPos, result,
+                [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
+        }
+        // The callback is copied into a std::function at every index layer. Capturing two
+        // pointers keeps it in the function's inline buffer, with no heap allocation per probe.
+        const std::pair probeState{transaction, target};
         return target->pkIndex->lookupPrimaryKey(transaction, keyVector, vectorPos, result,
-            [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
+            [this, &probeState](offset_t offset) {
+                return isRowVisible(probeState.first, offset, probeState.second,
+                    true /* missingRowIsCorruptIndex */);
+            });
     }
     auto keyToLookup = keyVector->getAsValue(vectorPos);
     ColumnPredicateSet predicateSet;
@@ -1321,9 +1342,10 @@ bool NodeTable::scanPKColumn(const Transaction* transaction, const Value& keyToL
     scanState->source = TableScanSource::COMMITTED;
     scanState->setToTable(transaction, const_cast<NodeTable*>(this), {pkColumnID},
         std::move(columnPredicateSets));
-    const auto numNodeGroups = nodeGroups->getNumNodeGroupsNoLock();
+    // Read-only transactions get here concurrently with writers that grow the collection.
+    const auto numNodeGroups = nodeGroups->getNumNodeGroups();
     for (node_group_idx_t nodeGroupIdx = 0; nodeGroupIdx < numNodeGroups; ++nodeGroupIdx) {
-        auto* nodeGroup = nodeGroups->getNodeGroupNoLock(nodeGroupIdx);
+        auto* nodeGroup = nodeGroups->getNodeGroup(nodeGroupIdx);
         if (nodeGroup->getNumChunkedGroups() == 0) {
             continue;
         }

@@ -137,6 +137,9 @@ public:
         [[maybe_unused]] const transaction::Transaction* transaction) {}
 
     bool scanInternal(transaction::Transaction* transaction, TableScanState& scanState) override;
+    // `lock` is kept for source compatibility with extensions. Both variants take the node
+    // group's lock: callers do not hold it, and a concurrent CHECKPOINT frees the chunked groups
+    // a lookup reads.
     template<bool lock = true>
     bool lookup(const transaction::Transaction* transaction, const TableScanState& scanState) const;
     // TODO(Guodong): This should be merged together with `lookup`.
@@ -155,8 +158,16 @@ public:
 
     void addColumn(transaction::Transaction* transaction, TableAddColumnState& addColumnState,
         PageAllocator& pageAllocator) override;
+    // False for offsets the table does not hold.
     virtual bool isVisible(const transaction::Transaction* transaction,
         common::offset_t offset) const;
+    // Visibility check for an offset an index returned: like isVisible, but an offset the table
+    // does not hold means a corrupt index and throws. Despite its historical name, it no longer
+    // requires (or assumes) any lock: read-only transactions call it while a CHECKPOINT or a
+    // writer runs, so it takes the node-group collection lock and the node group's
+    // chunked-groups lock internally (never both at once). The name is kept because extensions
+    // override and call it. Callers must not hold either lock for this table; they may hold
+    // index locks (applyMtx, hash-index local storage, ART), which always come first.
     virtual bool isVisibleNoLock(const transaction::Transaction* transaction,
         common::offset_t offset) const;
 
@@ -170,6 +181,12 @@ public:
         // probing a batch holds one ShadowFile::PairedReadScope on it around the probes (see
         // QueryPrimaryKeyLookup); the hash index re-enters it per key.
         const ShadowFile* pairedReadShadowFile = nullptr;
+        // The node group of the last row a probe of this batch found visible, so later probes
+        // into it skip the node-group collection lock. A group holding a row some snapshot sees
+        // is never removed (a rollback drops only trailing groups it empties), so the pointer
+        // stays valid for the batch. Private to the thread that owns the target.
+        mutable common::node_group_idx_t visibleNodeGroupIdx = common::INVALID_NODE_GROUP_IDX;
+        mutable const NodeGroup* visibleNodeGroup = nullptr;
     };
     PKLookupTarget getPKLookupTarget(const transaction::Transaction* transaction) const;
     // Non-native tables (Arrow, IceDisk, and out-of-tree ones such as Lance) override this
@@ -264,6 +281,13 @@ public:
         bool mayOutOfBound = false) const {
         return nodeGroups->getNodeGroup(nodeGroupIdx, mayOutOfBound);
     }
+    // Under the collection lock, so a concurrent rollback cannot free the group meanwhile.
+    common::row_idx_t getNumLeadingVisibleRows(const transaction::Transaction* transaction,
+        common::node_group_idx_t nodeGroupIdx) const {
+        return nodeGroups->getNumLeadingVisibleRows(transaction, nodeGroupIdx);
+    }
+    // Reads the collection without its lock. Only for the writer that is appending or rolling
+    // back (commit, rollback, index build); readers use getNodeGroup.
     NodeGroup* getNodeGroupNoLock(common::node_group_idx_t nodeGroupIdx) const {
         return nodeGroups->getNodeGroupNoLock(nodeGroupIdx);
     }
@@ -291,6 +315,10 @@ public:
 private:
     bool isNoOpUpdate(transaction::Transaction* transaction, common::offset_t nodeOffset,
         common::column_id_t columnID, const common::ValueVector& propertyVector) const;
+    // isVisible (missingRowIsCorruptIndex false) or isVisibleNoLock (true). A non-null
+    // target lends its node group to the check and keeps the group of a visible row.
+    bool isRowVisible(const transaction::Transaction* transaction, common::offset_t offset,
+        const PKLookupTarget* target, bool missingRowIsCorruptIndex) const;
     // A null target is resolved lazily, only when the lookup reaches the index.
     bool lookupPKImpl(const transaction::Transaction* transaction, const PKLookupTarget* target,
         common::ValueVector* keyVector, uint64_t vectorPos, common::offset_t& result) const;
