@@ -2631,6 +2631,97 @@ TEST_F(OptimizerTest, PrimaryKeyLookupKeyFromOneGroup) {
     EXPECT_EQ(getCount(*conn->query(twoGroups)), 4);
 }
 
+// The lookup operators of the plan, with the type of each one's only child.
+static std::vector<planner::LogicalOperatorType> lookupChildTypes(planner::LogicalOperator* root) {
+    std::vector<planner::LogicalOperator*> lookups;
+    collectOperators(root, planner::LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP, lookups);
+    std::vector<planner::LogicalOperatorType> childTypes;
+    for (auto* lookup : lookups) {
+        childTypes.push_back(lookup->getChild(0)->getOperatorType());
+    }
+    return childTypes;
+}
+
+// A MATCH by a key read from one group of the input rows looks the keys of whole vectors up, so
+// the group is not flattened below the lookup (issue #1749).
+TEST_F(OptimizerTest, PrimaryKeyLookupKeyGroupStaysUnflat) {
+    for (auto query : {"UNWIND range(1, 100000) AS target MATCH (u:person) WHERE u.ID = target "
+                       "RETURN count(*)",
+             "UNWIND range(1, 100000) AS target MATCH (u:person {ID: target}) RETURN u.fName",
+             "UNWIND [1, 2, 3] AS target MATCH (u:person) WHERE u.ID = target + 1 RETURN u.ID",
+             "UNWIND [{id: 1}, {id: 2}] AS row MATCH (u:person {ID: row.id}) RETURN u.fName",
+             "UNWIND [0, 3] AS x UNWIND [2, 5] AS y MATCH (b:person {ID: y}) RETURN b.ID",
+             "UNWIND [0, 3] AS x WITH x AS target MATCH (b:person) WHERE b.ID = target "
+             "RETURN b.fName"}) {
+        auto plan = getRoot(query);
+        auto childTypes = lookupChildTypes(plan->getLastOperator().get());
+        ASSERT_EQ(childTypes.size(), 1u) << query;
+        EXPECT_NE(childTypes[0], planner::LogicalOperatorType::FLATTEN) << query;
+    }
+    // Nothing between the unwound keys and the aggregate needs a flat group.
+    auto plan = getRoot("UNWIND range(1, 100000) AS target MATCH (u:person) WHERE u.ID = target "
+                        "RETURN count(*)");
+    EXPECT_FALSE(
+        hasOperatorType(plan->getLastOperator().get(), planner::LogicalOperatorType::FLATTEN));
+}
+
+// A key that is volatile (nextval must run once per row) or reads two groups keeps the flattened
+// input: the lookup reads one flat key at a time. Lambda and random() keys are not planned as
+// lookups at all (their predicate is a plain filter), which is asserted so the test notices if
+// that changes.
+TEST_F(OptimizerTest, PrimaryKeyLookupKeepsFlatInputForUnbatchableKeys) {
+    ASSERT_TRUE(conn->query("CREATE SEQUENCE pk_lookup_seq")->isSuccess());
+    auto plan = getRoot("UNWIND range(0, 5) AS k MATCH (u:person) WHERE u.ID = "
+                        "k + nextval('pk_lookup_seq') RETURN u.fName");
+    auto childTypes = lookupChildTypes(plan->getLastOperator().get());
+    ASSERT_EQ(childTypes.size(), 1u);
+    EXPECT_EQ(childTypes[0], planner::LogicalOperatorType::FLATTEN);
+
+    for (auto query : {"UNWIND range(0, 5) AS k MATCH (u:person) WHERE u.ID = "
+                       "list_extract(list_transform([k], x -> x + 1), 1) RETURN u.fName",
+             "UNWIND range(0, 5) AS k MATCH (u:person) WHERE u.ID = "
+             "list_extract(list_transform([k], x -> x + 1), 1) + "
+             "list_extract(list_transform([k], y -> y - 1), 1) RETURN u.fName",
+             "UNWIND range(0, 5) AS k MATCH (u:person) WHERE u.ID = "
+             "k + CAST(floor(random()) AS INT64) RETURN u.fName",
+             "UNWIND [0, 3] AS x UNWIND [2, 5] AS y MATCH (b:person {ID: x + y}) RETURN b.ID"}) {
+        EXPECT_EQ(countLookups(getRoot(query)->getLastOperator().get()), 0u) << query;
+    }
+}
+
+// Only the lookups of a MATCH by key batch their keys. A late property fetch and a lookup join
+// keep probing flat rows.
+TEST_F(OptimizerTest, PrimaryKeyLookupLateFetchKeepsFlatInput) {
+    for (auto query : {"MATCH (a:person) WITH a ORDER BY a.ID DESC LIMIT 3 RETURN a.fName",
+             "MATCH (a:person) WITH a ORDER BY a.ID DESC LIMIT 1024 RETURN a.fName"}) {
+        auto plan = getRoot(query);
+        auto childTypes = lookupChildTypes(plan->getLastOperator().get());
+        ASSERT_EQ(childTypes.size(), 1u) << query;
+        EXPECT_EQ(childTypes[0], planner::LogicalOperatorType::FLATTEN) << query;
+    }
+}
+
+TEST_F(OptimizerTest, PrimaryKeyLookupJoinKeepsFlatInput) {
+    if (common::DEFAULT_EXTEND_DIRECTION != common::ExtendDirection::BOTH) {
+        GTEST_SKIP();
+    }
+    // The tables of LookupJoinCountsFlatOuterRows' lkp_small query.
+    for (auto query : {"CREATE NODE TABLE lkp_small(id INT64, PRIMARY KEY(id));",
+             "CREATE NODE TABLE lkp_target(id INT64, name STRING, PRIMARY KEY(id));",
+             "CREATE REL TABLE lkp_small_to(FROM lkp_small TO lkp_target);",
+             "UNWIND range(0, 9) AS i CREATE (:lkp_small {id: i});",
+             "UNWIND range(0, 4999) AS i CREATE (:lkp_target {id: i, name: CAST(i AS STRING)});",
+             "MATCH (a:lkp_small), (t:lkp_target) WHERE t.id % 250 = a.id "
+             "CREATE (a)-[:lkp_small_to]->(t);"}) {
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    auto plan = getRoot("MATCH (a:lkp_small)-[:lkp_small_to]->(t:lkp_target) RETURN t.name;");
+    auto childTypes = lookupChildTypes(plan->getLastOperator().get());
+    ASSERT_EQ(childTypes.size(), 1u);
+    EXPECT_EQ(childTypes[0], planner::LogicalOperatorType::FLATTEN);
+}
+
 TEST_F(OptimizerTest, PrimaryKeyLookupPerDisconnectedNode) {
     for (auto query :
         {"UNWIND [{s: 0, d: 2}] AS r MATCH (a:person {ID: r.s}), (b:person {ID: r.d}) "

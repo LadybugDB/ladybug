@@ -1131,24 +1131,35 @@ bool NodeTable::isVisibleNoLock(const Transaction* transaction, offset_t offset)
 }
 
 PrimaryKeyIndex* NodeTable::tryGetPKIndex() const {
-    const auto index = getIndex(PrimaryKeyIndex::DEFAULT_NAME);
-    if (!index.has_value()) {
-        for (auto& indexHolder : indexes) {
-            if (!indexHolder.isLoaded()) {
-                continue;
-            }
-            auto* loadedIndex = indexHolder.getIndex();
-            if (loadedIndex->isPrimary() &&
-                loadedIndex->getIndexInfo().indexType == PrimaryKeyIndex::getIndexType().typeName) {
-                return &loadedIndex->cast<PrimaryKeyIndex>();
-            }
+    // Called once per lookup batch (and per probe outside QueryPrimaryKeyLookup), so it must not
+    // copy index metadata or build temporary strings.
+    for (auto& indexHolder : indexes) {
+        if (!StringUtils::caseInsensitiveEquals(indexHolder.getName(),
+                PrimaryKeyIndex::DEFAULT_NAME)) {
+            continue;
         }
-        return nullptr;
+        if (!indexHolder.isLoaded()) {
+            throw RuntimeException(std::format(
+                "Index {} is not loaded yet. Please load the index before accessing it.",
+                PrimaryKeyIndex::DEFAULT_NAME));
+        }
+        auto* index = indexHolder.getIndex();
+        if (index->getIndexInfo().indexType != PrimaryKeyIndex::TYPE_NAME) {
+            return nullptr;
+        }
+        return &index->cast<PrimaryKeyIndex>();
     }
-    if (index.value()->getIndexInfo().indexType != PrimaryKeyIndex::getIndexType().typeName) {
-        return nullptr;
+    for (auto& indexHolder : indexes) {
+        if (!indexHolder.isLoaded()) {
+            continue;
+        }
+        auto* loadedIndex = indexHolder.getIndex();
+        if (loadedIndex->isPrimary() &&
+            loadedIndex->getIndexInfo().indexType == PrimaryKeyIndex::TYPE_NAME) {
+            return &loadedIndex->cast<PrimaryKeyIndex>();
+        }
     }
-    return &index.value()->cast<PrimaryKeyIndex>();
+    return nullptr;
 }
 
 Index* NodeTable::tryGetPrimaryKeyIndex() const {
@@ -1167,17 +1178,40 @@ Index* NodeTable::tryGetPrimaryKeyIndex() const {
     return nullptr;
 }
 
-const ShadowFile* NodeTable::getPairedReadShadowFile(
+NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(
     const transaction::Transaction* transaction) const {
-    if (transaction->getType() == transaction::TransactionType::CHECKPOINT) {
-        return nullptr;
+    PKLookupTarget target;
+    if (auto* hashIndex = tryGetPKIndex()) {
+        target.pkIndex = hashIndex;
+        if (transaction->getType() != transaction::TransactionType::CHECKPOINT) {
+            target.pairedReadShadowFile = &hashIndex->getShadowFile();
+        }
+        return target;
     }
-    const auto* pkIndex = tryGetPKIndex();
-    return pkIndex == nullptr ? nullptr : &pkIndex->getShadowFile();
+    // No HASH primary-key index: fall back to any other loaded primary index (e.g. ART).
+    for (auto& indexHolder : indexes) {
+        if (indexHolder.isLoaded() && indexHolder.getIndex()->isPrimary()) {
+            target.pkIndex = indexHolder.getIndex();
+            break;
+        }
+    }
+    return target;
 }
 
 bool NodeTable::lookupPK(const Transaction* transaction, ValueVector* keyVector, uint64_t vectorPos,
     offset_t& result) const {
+    // No target: it is resolved only if the lookup reaches the index, so local-storage hits and
+    // internal-ID keys never scan the index list (or throw on an unloaded index).
+    return lookupPKImpl(transaction, nullptr /* target */, keyVector, vectorPos, result);
+}
+
+bool NodeTable::lookupPKWithTarget(const Transaction* transaction, const PKLookupTarget& target,
+    ValueVector* keyVector, uint64_t vectorPos, offset_t& result) const {
+    return lookupPKImpl(transaction, &target, keyVector, vectorPos, result);
+}
+
+bool NodeTable::lookupPKImpl(const Transaction* transaction, const PKLookupTarget* target,
+    ValueVector* keyVector, uint64_t vectorPos, offset_t& result) const {
     // Lookup joins on node internal IDs (e.g. fetching Person payloads for already-bound
     // `p._ID`s) resolve directly to offsets: the offset is embedded in the ID, so no
     // primary-key index probe (HASH or ART) is needed -- only table-ID, bounds and
@@ -1224,8 +1258,13 @@ bool NodeTable::lookupPK(const Transaction* transaction, ValueVector* keyVector,
             return true;
         }
     }
-    if (auto* pkIndex = tryGetPrimaryKeyIndex()) {
-        return pkIndex->lookupPrimaryKey(transaction, keyVector, vectorPos, result,
+    PKLookupTarget resolvedTarget;
+    if (target == nullptr) {
+        resolvedTarget = getPKLookupTarget(transaction);
+        target = &resolvedTarget;
+    }
+    if (target->pkIndex != nullptr) {
+        return target->pkIndex->lookupPrimaryKey(transaction, keyVector, vectorPos, result,
             [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
     }
     auto keyToLookup = keyVector->getAsValue(vectorPos);

@@ -316,6 +316,105 @@ TEST_F(ApiTest, UnwindQueryPrimaryKeyLookupKeepsUnwindValuesAligned) {
     ASSERT_EQ(TestHelper::convertResultToString(*capped), (std::vector<std::string>{"3"}));
 }
 
+// Issue #1749: a MATCH by primary key over UNWIND-ed keys looks the keys up for whole vectors, so
+// its plan has no FLATTEN below the lookup. A lambda key is not planned as a lookup at all.
+TEST_F(ApiTest, UnwindQueryPrimaryKeyLookupDoesNotFlattenKeys) {
+    auto explain = conn->query("EXPLAIN UNWIND RANGE(1, 100000) AS target "
+                               "MATCH (u:person) WHERE u.ID = target RETURN count(*)");
+    ASSERT_TRUE(explain->isSuccess()) << explain->getErrorMessage();
+    auto plan = explain->toString();
+    EXPECT_NE(plan.find("QUERY_PRIMARY_KEY_LOOKUP"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("FLATTEN"), std::string::npos) << plan;
+
+    explain = conn->query("EXPLAIN UNWIND RANGE(1, 100000) AS target MATCH (u:person) "
+                          "WHERE u.ID = list_extract(list_transform([target], x -> x), 1) "
+                          "RETURN count(*)");
+    ASSERT_TRUE(explain->isSuccess()) << explain->getErrorMessage();
+    plan = explain->toString();
+    EXPECT_EQ(plan.find("QUERY_PRIMARY_KEY_LOOKUP"), std::string::npos) << plan;
+
+    // The result does not depend on the plan: it is the persons with an ID in range.
+    auto expected = conn->query("MATCH (u:person) WHERE u.ID >= 1 AND u.ID <= 100000 "
+                                "RETURN count(*), sum(u.ID)");
+    ASSERT_TRUE(expected->isSuccess()) << expected->getErrorMessage();
+    auto result = conn->query("UNWIND RANGE(1, 100000) AS target "
+                              "MATCH (u:person) WHERE u.ID = target RETURN count(*), sum(u.ID)");
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ(TestHelper::convertResultToString(*result),
+        TestHelper::convertResultToString(*expected));
+}
+
+// The batched lookup of one prepared (cached) plan runs over batches of changing sizes: the
+// selection state left by a large batch must not leak into a later small or empty one.
+TEST_F(ApiTest, PreparedUnwindPrimaryKeyLookupAcrossBatchSizes) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE PkBatch(id INT64 PRIMARY KEY, v INT64)")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(0, 9999) AS i CREATE (:PkBatch {id: i, v: i % 7})")->isSuccess());
+    auto prepared = conn->prepare("UNWIND range(0, $n) AS k MATCH (u:PkBatch) WHERE u.id = k "
+                                  "RETURN count(*), sum(u.id), sum(u.v)");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    // n -> keys 0..n: count n + 1 (n < 10000), sum n(n+1)/2, sum of i % 7 over 0..n.
+    auto expected = [&](int64_t n) {
+        int64_t count = n + 1, idSum = n * (n + 1) / 2, vSum = 0;
+        for (int64_t i = 0; i <= n; ++i) {
+            vSum += i % 7;
+        }
+        return std::to_string(count) + "|" + std::to_string(idSum) + "|" + std::to_string(vSum);
+    };
+    for (int64_t n : {9999, 2, 9999, 600, 255, 256, 9999}) {
+        auto result = conn->execute(prepared.get(), std::make_pair(std::string{"n"}, n));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(TestHelper::convertResultToString(*result),
+            (std::vector<std::string>{expected(n)}))
+            << n;
+    }
+    // An empty batch (range(0, -1) has no rows) returns a zero count.
+    auto result = conn->execute(prepared.get(), std::make_pair(std::string{"n"}, int64_t{-1}));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ(TestHelper::convertResultToString(*result), (std::vector<std::string>{"0||"}));
+    result = conn->execute(prepared.get(), std::make_pair(std::string{"n"}, int64_t{9999}));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ(TestHelper::convertResultToString(*result),
+        (std::vector<std::string>{expected(9999)}));
+}
+
+// A prepared lookup keeps returning the same rows after its primary-key index is dropped and a
+// checkpoint reclaims it (the lookup falls back to scanning the key column, or is re-planned).
+TEST_F(ApiTest, PreparedUnwindPrimaryKeyLookupAfterDropIndexAndCheckpoint) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE PkDrop(id INT64 PRIMARY KEY, v INT64)")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(0, 4999) AS i CREATE (:PkDrop {id: i, v: i % 7})")->isSuccess());
+    auto prepared = conn->prepare("UNWIND range(0, $n) AS k MATCH (u:PkDrop) WHERE u.id = k "
+                                  "RETURN count(*), sum(u.id)");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    auto check = [&](int64_t n) {
+        auto result = conn->execute(prepared.get(), std::make_pair(std::string{"n"}, n));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(TestHelper::convertResultToString(*result),
+            (std::vector<std::string>{
+                std::to_string(n + 1) + "|" + std::to_string(n * (n + 1) / 2)}));
+    };
+    check(4999);
+    check(3);
+    ASSERT_TRUE(conn->query("CHECKPOINT")->isSuccess());
+    auto dropped = conn->query("DROP INDEX PkDrop._PK");
+    ASSERT_TRUE(dropped->isSuccess()) << dropped->getErrorMessage();
+    ASSERT_TRUE(conn->query("CHECKPOINT")->isSuccess());
+    // The cached plan may be re-planned or fail as outdated; a fresh prepare must succeed.
+    auto result = conn->execute(prepared.get(), std::make_pair(std::string{"n"}, int64_t{4999}));
+    if (result->isSuccess()) {
+        ASSERT_EQ(TestHelper::convertResultToString(*result),
+            (std::vector<std::string>{"5000|12497500"}));
+    }
+    prepared = conn->prepare("UNWIND range(0, $n) AS k MATCH (u:PkDrop) WHERE u.id = k "
+                             "RETURN count(*), sum(u.id)");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    check(4999);
+    check(3);
+}
+
 TEST_F(ApiTest, Profile) {
     auto result =
         conn->query("EXPLAIN MATCH (a:person) WHERE EXISTS { MATCH (a)-[:knows]->(b:person) WHERE "

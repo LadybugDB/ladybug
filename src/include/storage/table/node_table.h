@@ -160,8 +160,27 @@ public:
     virtual bool isVisibleNoLock(const transaction::Transaction* transaction,
         common::offset_t offset) const;
 
+    // The primary-key lookup state a batch of probes shares, so the index is resolved once per
+    // batch instead of once per key. Valid only within one operator getNextTuplesInternal call:
+    // a concurrent DROP INDEX + CHECKPOINT can free the index, so never cache it longer.
+    struct PKLookupTarget {
+        // nullptr falls back to scanning the primary-key column.
+        Index* pkIndex = nullptr;
+        // Set only for a HASH primary-key index and a non-CHECKPOINT transaction. A caller
+        // probing a batch holds one ShadowFile::PairedReadScope on it around the probes (see
+        // QueryPrimaryKeyLookup); the hash index re-enters it per key.
+        const ShadowFile* pairedReadShadowFile = nullptr;
+    };
+    PKLookupTarget getPKLookupTarget(const transaction::Transaction* transaction) const;
+    // Non-native tables (Arrow, IceDisk, and out-of-tree ones such as Lance) override this
+    // four-argument form; it resolves the target per call. Batch callers on native tables use
+    // lookupPKWithTarget instead.
     virtual bool lookupPK(const transaction::Transaction* transaction,
         common::ValueVector* keyVector, uint64_t vectorPos, common::offset_t& result) const;
+    // Non-virtual: always the native NodeTable lookup, with a caller-resolved target.
+    bool lookupPKWithTarget(const transaction::Transaction* transaction,
+        const PKLookupTarget& target, common::ValueVector* keyVector, uint64_t vectorPos,
+        common::offset_t& result) const;
     bool lookupPKRange(const transaction::Transaction* transaction,
         common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos, bool lowerInclusive,
         common::ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive,
@@ -185,10 +204,6 @@ public:
     common::column_id_t getPKColumnID() const { return pkColumnID; }
     Index* tryGetPrimaryKeyIndex() const;
     PrimaryKeyIndex* tryGetPKIndex() const;
-    // The shadow file a batch of lookupPK calls can hold one ShadowFile::PairedReadScope on, so
-    // the hash primary-key index takes its paired-read lock once per batch instead of per key.
-    // nullptr when there is no hash primary-key index or for a CHECKPOINT transaction.
-    const ShadowFile* getPairedReadShadowFile(const transaction::Transaction* transaction) const;
     PrimaryKeyIndex* getPKIndex() const {
         auto* index = tryGetPKIndex();
         DASSERT(index);
@@ -276,6 +291,9 @@ public:
 private:
     bool isNoOpUpdate(transaction::Transaction* transaction, common::offset_t nodeOffset,
         common::column_id_t columnID, const common::ValueVector& propertyVector) const;
+    // A null target is resolved lazily, only when the lookup reaches the index.
+    bool lookupPKImpl(const transaction::Transaction* transaction, const PKLookupTarget* target,
+        common::ValueVector* keyVector, uint64_t vectorPos, common::offset_t& result) const;
     void validatePkNotExists(const transaction::Transaction* transaction,
         common::ValueVector* pkVector) const;
 

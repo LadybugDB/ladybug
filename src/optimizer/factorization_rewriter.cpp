@@ -131,8 +131,7 @@ void FactorizationRewriter::visitExtend(planner::LogicalOperator* op) {
 
 void FactorizationRewriter::visitQueryPrimaryKeyLookup(planner::LogicalOperator* op) {
     auto& lookup = op->cast<LogicalQueryPrimaryKeyLookup>();
-    auto groupsPosToFlatten =
-        FlattenAll::getGroupsPosToFlatten(lookup.getKey(), *op->getChild(0)->getSchema());
+    auto groupsPosToFlatten = lookup.getGroupsPosToFlatten();
     lookup.setChild(0, appendFlattens(lookup.getChild(0), groupsPosToFlatten));
 }
 

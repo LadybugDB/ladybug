@@ -761,6 +761,47 @@ TEST_F(CheckpointRetryAfterFailureTest, PartialShadowApplyRejectsPKReadsUntilReo
     }
 }
 
+// The batched variant: a lookup of more keys than a vector holds reads the unavailable index
+// through the same guarded path and fails the same way, and works after the reopen.
+TEST_F(CheckpointRetryAfterFailureTest, PartialShadowApplyRejectsBatchedPKReadsUntilReopen) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    insertNodes(0, 100);
+    checkpoint();
+    insertNodes(100, 200);
+
+    auto* context = getClientContext(*conn);
+    FlakyCheckpointer failingCheckpoint([](main::ClientContext& clientContext) {
+        return std::make_unique<CheckpointerFailsDuringShadowApply>(clientContext);
+    });
+    failingCheckpoint.setCheckpointer(*context);
+    auto result = conn->query("CHECKPOINT;");
+    FlakyCheckpointer::resetCheckpointer(*context);
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_NE(result->getErrorMessage().find("Injected failure reading the second checkpoint"),
+        std::string::npos);
+
+    // Keys 0 to 199 exist; the range has leading and trailing misses and spans several vectors.
+    const auto batchedQuery = "UNWIND range(-3000, 5999) AS k MATCH (t:test) WHERE t.id = k "
+                              "RETURN count(*), count(CASE WHEN t.name = 'name_' + string(k) "
+                              "THEN 1 ELSE NULL END);";
+    auto rejectedRead = conn->query(batchedQuery);
+    ASSERT_FALSE(rejectedRead->isSuccess());
+    EXPECT_NE(rejectedRead->getErrorMessage().find("Primary key index is unavailable"),
+        std::string::npos);
+
+    createDBAndConn();
+    checkNodes(200);
+    auto lookup = conn->query(batchedQuery);
+    ASSERT_TRUE(lookup->isSuccess()) << lookup->getErrorMessage();
+    ASSERT_TRUE(lookup->hasNext());
+    auto tuple = lookup->getNext();
+    EXPECT_EQ(tuple->getValue(0)->getValue<int64_t>(), 200);
+    EXPECT_EQ(tuple->getValue(1)->getValue<int64_t>(), 200);
+    EXPECT_FALSE(lookup->hasNext());
+}
+
 TEST_F(CheckpointRetryAfterFailureTest, FailedRetryKeepsDurableCheckpointRecord) {
     if (inMemMode || systemConfig->checkpointThreshold == 0) {
         GTEST_SKIP();
@@ -6103,6 +6144,175 @@ protected:
         EXPECT_EQ(numWrong.load(), 0u) << "of " << numLookups.load() << " lookups";
     }
 
+    // The lookup keys come from an UNWIND, so the lookup operator sees them as whole input
+    // vectors (issue #1749). The ranges hold more keys than a vector does.
+    std::string keyExpr() const { return stringKeys ? "'k' + string(k)" : "k"; }
+
+    std::string batchedLookupQuery(int64_t firstKey, int64_t lastKey) const {
+        return std::format("UNWIND range({}, {}) AS k MATCH (t:test) WHERE t.id = {} "
+                           "RETURN count(*), count(CASE WHEN t.name = 'name_' + string(k) "
+                           "THEN 1 ELSE NULL END);",
+            firstKey, lastKey, keyExpr());
+    }
+
+    // Looks up every key in [firstKey, lastKey] in one query. A key exists when it is in
+    // [0, numRows). Both the number of matches and the number of rows whose name matches the
+    // key must be the number of existing keys.
+    bool batchedLookupIsCorrect(main::Connection& readConn, int64_t firstKey,
+        int64_t lastKey) const {
+        const auto numExisting = std::max<int64_t>(0,
+            std::min(lastKey, numRows - 1) - std::max<int64_t>(firstKey, 0) + 1);
+        auto result = readConn.query(batchedLookupQuery(firstKey, lastKey));
+        if (!result->isSuccess() || !result->hasNext()) {
+            return false;
+        }
+        const auto tuple = result->getNext();
+        return tuple->getValue(0)->getValue<int64_t>() == numExisting &&
+               tuple->getValue(1)->getValue<int64_t>() == numExisting && !result->hasNext();
+    }
+
+    static constexpr int64_t numBatchedKeys = 5000;
+    // Key ranges: checkpointed keys, keys committed after the first checkpoint, keys that run
+    // past the last key (trailing misses) and keys that start below the first one (leading
+    // misses spanning more than one vector).
+    static std::array<std::pair<int64_t, int64_t>, 4> batchedRanges() {
+        return {{{0, numBatchedKeys - 1}, {numInitialRows, numInitialRows + numBatchedKeys - 1},
+            {numRows - numBatchedKeys / 2, numRows + numBatchedKeys / 2 - 1},
+            {-numBatchedKeys / 2, numBatchedKeys / 2 - 1}}};
+    }
+
+    // The number of wrong batched lookups per range of batchedRanges().
+    std::array<size_t, 4> wrongBatchedLookups() const {
+        main::Connection readConn{database.get()};
+        std::array<size_t, 4> wrongRanges{};
+        const auto ranges = batchedRanges();
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            if (!batchedLookupIsCorrect(readConn, ranges[i].first, ranges[i].second)) {
+                ++wrongRanges[i];
+            }
+        }
+        return wrongRanges;
+    }
+
+    bool planUsesQueryPrimaryKeyLookup() const {
+        auto explain = conn->query("EXPLAIN " + batchedLookupQuery(0, numBatchedKeys - 1));
+        return explain->isSuccess() &&
+               explain->toString().find("QUERY_PRIMARY_KEY_LOOKUP") != std::string::npos;
+    }
+
+    // The keys of a MATCH by key are looked up for whole vectors, which needs the unwound key
+    // group not to be flattened below the lookup.
+    void checkBatchedPlan() const {
+        auto explain = conn->query(std::format("EXPLAIN UNWIND range(0, {}) AS k "
+                                               "MATCH (t:test) WHERE t.id = {} RETURN count(*);",
+            numBatchedKeys - 1, keyExpr()));
+        ASSERT_TRUE(explain->isSuccess()) << explain->getErrorMessage();
+        const auto plan = explain->toString();
+        ASSERT_NE(plan.find("QUERY_PRIMARY_KEY_LOOKUP"), std::string::npos) << plan;
+        // Nothing in this plan needs a flat group, so the keys reach the lookup unflattened.
+        EXPECT_EQ(plan.find("FLATTEN"), std::string::npos) << plan;
+    }
+
+    // Like checkLookupsRightAfterShadowApply, with whole batches of keys per query.
+    void checkBatchedLookupsRightAfterShadowApply() {
+        std::optional<std::array<size_t, 4>> wrongDuringCheckpoint;
+        auto* context = getClientContext(*conn);
+        FlakyCheckpointer checkpointer([&](main::ClientContext& clientContext) {
+            return std::make_unique<CheckpointerWithReadAfterApplyingShadowPages>(clientContext,
+                [&]() { wrongDuringCheckpoint = wrongBatchedLookups(); });
+        });
+        checkpointer.setCheckpointer(*context);
+        auto result = conn->query("CHECKPOINT;");
+        FlakyCheckpointer::resetCheckpointer(*context);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_TRUE(wrongDuringCheckpoint.has_value());
+        EXPECT_EQ(*wrongDuringCheckpoint, (std::array<size_t, 4>{}))
+            << "batched lookups after shadow apply";
+        EXPECT_EQ(wrongBatchedLookups(), (std::array<size_t, 4>{}))
+            << "batched lookups after checkpoint completion";
+    }
+
+    // Like checkLookupsLoopingAcrossCheckpoint, with whole batches of keys per query.
+    void checkBatchedLookupsLoopingAcrossCheckpoint() {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> checkpointRunning{false};
+        std::atomic<size_t> numLookups{0};
+        std::atomic<size_t> numLookupsDuringCheckpoint{0};
+        std::atomic<size_t> numWrong{0};
+        std::thread reader([&]() {
+            main::Connection readConn{database.get()};
+            const auto ranges = batchedRanges();
+            for (size_t i = 0; !stop.load(); ++i) {
+                const auto [firstKey, lastKey] = ranges[i % ranges.size()];
+                const bool duringCheckpoint = checkpointRunning.load();
+                if (!batchedLookupIsCorrect(readConn, firstKey, lastKey)) {
+                    ++numWrong;
+                }
+                ++numLookups;
+                if (duringCheckpoint && checkpointRunning.load()) {
+                    ++numLookupsDuringCheckpoint;
+                }
+            }
+        });
+        while (numLookups.load() == 0) {
+            std::this_thread::yield();
+        }
+        checkpointRunning = true;
+        auto result = conn->query("CHECKPOINT;");
+        checkpointRunning = false;
+        const auto lookupsAtCheckpointEnd = numLookups.load();
+        while (numLookups.load() < lookupsAtCheckpointEnd + 8) {
+            std::this_thread::yield();
+        }
+        stop = true;
+        reader.join();
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(numWrong.load(), 0u) << "of " << numLookups.load() << " batched lookups";
+        EXPECT_GT(numLookupsDuringCheckpoint.load(), 0u) << "no lookup overlapped the checkpoint";
+    }
+
+    // One batch of millions of keys is running while the checkpoint applies its shadow pages.
+    // It must finish with the exact result, and neither side may fail.
+    void checkLargeBatchedLookupDuringCheckpoint() {
+        constexpr int64_t numKeys = 2000000;
+        std::atomic<bool> readerStarted{false};
+        std::thread reader;
+        std::string readError;
+        int64_t numMatches = -1;
+        int64_t numNameMatches = -1;
+        auto* context = getClientContext(*conn);
+        FlakyCheckpointer checkpointer([&](main::ClientContext& clientContext) {
+            return std::make_unique<CheckpointerWithReadBeforeApplyingShadowPages>(clientContext,
+                [&]() {
+                    reader = std::thread([&]() {
+                        main::Connection readConn{database.get()};
+                        readerStarted = true;
+                        auto res = readConn.query(batchedLookupQuery(0, numKeys - 1));
+                        if (!res->isSuccess() || !res->hasNext()) {
+                            readError = res->isSuccess() ? "no result" : res->getErrorMessage();
+                            return;
+                        }
+                        const auto tuple = res->getNext();
+                        numMatches = tuple->getValue(0)->getValue<int64_t>();
+                        numNameMatches = tuple->getValue(1)->getValue<int64_t>();
+                    });
+                    while (!readerStarted.load()) {
+                        std::this_thread::yield();
+                    }
+                });
+        });
+        checkpointer.setCheckpointer(*context);
+        auto result = conn->query("CHECKPOINT;");
+        FlakyCheckpointer::resetCheckpointer(*context);
+        ASSERT_TRUE(reader.joinable());
+        reader.join();
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_TRUE(readError.empty()) << readError;
+        EXPECT_EQ(numMatches, numRows);
+        EXPECT_EQ(numNameMatches, numRows);
+        EXPECT_EQ(wrongBatchedLookups(), (std::array<size_t, 4>{}));
+    }
+
 private:
     bool stringKeys = false;
 };
@@ -6164,6 +6374,90 @@ TEST_F(CheckpointShadowWindowTest, PartitionChildLookupsAfterCheckpointFollowing
     EXPECT_EQ(wrongLookups(), (std::array<size_t, 2>{})) << "after checkpoint";
     createDBAndConn();
     EXPECT_EQ(wrongLookups(), (std::array<size_t, 2>{})) << "after reopen";
+}
+
+TEST_F(CheckpointShadowWindowTest, Int64BatchedLookupRightAfterShadowApply) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("INT64");
+    checkBatchedPlan();
+    checkBatchedLookupsRightAfterShadowApply();
+}
+
+TEST_F(CheckpointShadowWindowTest, StringBatchedLookupRightAfterShadowApply) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("STRING");
+    checkBatchedPlan();
+    checkBatchedLookupsRightAfterShadowApply();
+}
+
+TEST_F(CheckpointShadowWindowTest, Int64BatchedLookupsLoopingAcrossCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("INT64");
+    checkBatchedLookupsLoopingAcrossCheckpoint();
+}
+
+TEST_F(CheckpointShadowWindowTest, StringBatchedLookupsLoopingAcrossCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("STRING");
+    checkBatchedLookupsLoopingAcrossCheckpoint();
+}
+
+// A partitioned table's lookup is not (necessarily) a QUERY_PRIMARY_KEY_LOOKUP plan. The result
+// of the UNWIND-driven lookup must be right whatever plan it gets; the plan is recorded.
+TEST_F(CheckpointShadowWindowTest, PartitionChildBatchedLookupRightAfterShadowApply) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("INT64", " PARTITION BY HASH(id) PARTITIONS 2");
+    RecordProperty("partitioned_lookup_uses_query_primary_key_lookup",
+        planUsesQueryPrimaryKeyLookup() ? "true" : "false");
+    checkBatchedLookupsRightAfterShadowApply();
+}
+
+TEST_F(CheckpointShadowWindowTest, PartitionChildBatchedLookupsLoopingAcrossCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("INT64", " PARTITION BY HASH(id) PARTITIONS 2");
+    checkBatchedLookupsLoopingAcrossCheckpoint();
+}
+
+TEST_F(CheckpointShadowWindowTest, PartitionChildBatchedLookupsAfterCheckpointFollowingReopen) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("INT64", " PARTITION BY HASH(id) PARTITIONS 2", true /* reopenBeforeGrowth */);
+    {
+        auto result = conn->query("CHECKPOINT;");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    EXPECT_EQ(wrongBatchedLookups(), (std::array<size_t, 4>{})) << "after checkpoint";
+    createDBAndConn();
+    EXPECT_EQ(wrongBatchedLookups(), (std::array<size_t, 4>{})) << "after reopen";
+}
+
+TEST_F(CheckpointShadowWindowTest, Int64BatchedLookupDuringLongCheckpointCompletes) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("INT64");
+    checkLargeBatchedLookupDuringCheckpoint();
+}
+
+TEST_F(CheckpointShadowWindowTest, StringBatchedLookupDuringLongCheckpointCompletes) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    setUpGrowth("STRING");
+    checkLargeBatchedLookupDuringCheckpoint();
 }
 #endif // __SINGLE_THREADED__
 
