@@ -177,8 +177,6 @@ public:
 
     bool lookup(const transaction::Transaction* transaction, const TableScanState& state,
         common::sel_t posInSel = 0) const;
-    bool lookupNoLock(const transaction::Transaction* transaction, const TableScanState& state,
-        common::sel_t posInSel = 0) const;
     // TODO(Guodong): These should be merged together with `lookup`.
     bool lookupMultiple(const common::UniqLock& lock, const transaction::Transaction* transaction,
         const TableScanState& state) const;
@@ -234,9 +232,9 @@ public:
         return common::dynamic_cast_checked<const TARGET&>(*this);
     }
 
+    // Holds the chunked-groups lock while it reads the chunked group and its version info: a
+    // checkpoint replaces and frees them, and a concurrent delete may create the version info.
     bool isVisible(const transaction::Transaction* transaction,
-        common::row_idx_t rowIdxInGroup) const;
-    bool isVisibleNoLock(const transaction::Transaction* transaction,
         common::row_idx_t rowIdxInGroup) const;
     // Rows from the start of the group that isVisible accepts, counted in whole vectors. A vector
     // without version info costs one check; one with deletions is read row by row.
@@ -256,11 +254,13 @@ protected:
     void checkpointDataTypesNoLock(const NodeGroupCheckpointState& state);
 
 private:
+    // The caller holds the chunked-groups lock (the "NoLock" means it takes none itself).
     std::pair<common::idx_t, common::row_idx_t> findChunkedGroupIdxFromRowIdxNoLock(
         common::row_idx_t rowIdx) const;
     ChunkedNodeGroup* findChunkedGroupFromRowIdx(const common::UniqLock& lock,
         common::row_idx_t rowIdx) const;
-    ChunkedNodeGroup* findChunkedGroupFromRowIdxNoLock(common::row_idx_t rowIdx) const;
+    bool lookup(const common::UniqLock& lock, const transaction::Transaction* transaction,
+        const TableScanState& state, common::sel_t posInSel) const;
 
     std::unique_ptr<ChunkedNodeGroup> checkpointInMemOnly(MemoryManager& memoryManager,
         const common::UniqLock& lock, const NodeGroupCheckpointState& state) const;

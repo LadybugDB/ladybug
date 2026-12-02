@@ -358,13 +358,13 @@ NodeGroupScanResult NodeGroup::scanInternal(const UniqLock& lock, Transaction* t
     return NodeGroupScanResult{startOffsetInGroup, numRowsScanned};
 }
 
-bool NodeGroup::lookupNoLock(const Transaction* transaction, const TableScanState& state,
-    sel_t posInSel) const {
+bool NodeGroup::lookup(const UniqLock& lock, const Transaction* transaction,
+    const TableScanState& state, sel_t posInSel) const {
     auto& nodeGroupScanState = *state.nodeGroupScanState;
     const auto pos = state.rowIdxVector->state->getSelVector().getSelectedPositions()[posInSel];
     DASSERT(!state.rowIdxVector->isNull(pos));
     const auto rowIdx = state.rowIdxVector->getValue<row_idx_t>(pos);
-    const ChunkedNodeGroup* chunkedGroupToScan = findChunkedGroupFromRowIdxNoLock(rowIdx);
+    const ChunkedNodeGroup* chunkedGroupToScan = findChunkedGroupFromRowIdx(lock, rowIdx);
     DASSERT(chunkedGroupToScan);
     const auto rowIdxInChunkedGroup = rowIdx - chunkedGroupToScan->getStartRowIdx();
     return chunkedGroupToScan->lookup(transaction, state, nodeGroupScanState, rowIdxInChunkedGroup,
@@ -393,7 +393,7 @@ bool NodeGroup::lookup(const Transaction* transaction, const TableScanState& sta
     sel_t posInSel) const {
     const auto lock = chunkedGroups.lock();
     refreshScanStateIfCheckpointed(lock, state);
-    return lookupNoLock(transaction, state, posInSel);
+    return lookup(lock, transaction, state, posInSel);
 }
 
 bool NodeGroup::lookupMultiple(const Transaction* transaction, const TableScanState& state) const {
@@ -1117,14 +1117,6 @@ ChunkedNodeGroup* NodeGroup::findChunkedGroupFromRowIdx(const UniqLock& lock,
     return chunkedGroups.getGroup(lock, chunkedGroupIdx);
 }
 
-ChunkedNodeGroup* NodeGroup::findChunkedGroupFromRowIdxNoLock(row_idx_t rowIdx) const {
-    const auto chunkedGroupIdx = findChunkedGroupIdxFromRowIdxNoLock(rowIdx).first;
-    if (chunkedGroupIdx == INVALID_CHUNKED_GROUP_IDX) {
-        return nullptr;
-    }
-    return chunkedGroups.getGroupNoLock(chunkedGroupIdx);
-}
-
 template<ResidencyState RESIDENCY_STATE>
 row_idx_t NodeGroup::getNumResidentRows(const UniqLock& lock) const {
     row_idx_t numResidentRows = 0u;
@@ -1172,15 +1164,20 @@ NodeGroup::scanAllInsertedAndVersions<ResidencyState::IN_MEMORY>(MemoryManager& 
     const std::vector<const Column*>& columns, const Transaction* transaction) const;
 
 bool NodeGroup::isVisible(const Transaction* transaction, row_idx_t rowIdxInGroup) const {
-    ChunkedNodeGroup* chunkedGroup = nullptr;
-    {
-        const auto lock = chunkedGroups.lock();
-        chunkedGroup = findChunkedGroupFromRowIdx(lock, rowIdxInGroup);
-    }
+    // Read-only transactions run concurrently with CHECKPOINT, which frees the chunked groups
+    // (and their version info) it replaces, and with writers, which may create version info. Keep
+    // the lock until the last dereference.
+    const auto lock = chunkedGroups.lock();
+    const auto* chunkedGroup = findChunkedGroupFromRowIdx(lock, rowIdxInGroup);
     if (!chunkedGroup) {
         return false;
     }
     const auto rowIdxInChunkedGroup = rowIdxInGroup - chunkedGroup->getStartRowIdx();
+    // Version info treats rows it has no vector for as inserted, so bound the row explicitly
+    // (lookup joins pass node IDs without an index probe).
+    if (rowIdxInChunkedGroup >= chunkedGroup->getNumRows()) {
+        return false;
+    }
     return !chunkedGroup->isDeleted(transaction, rowIdxInChunkedGroup) &&
            chunkedGroup->isInserted(transaction, rowIdxInChunkedGroup);
 }
@@ -1199,16 +1196,6 @@ row_idx_t NodeGroup::getNumLeadingVisibleRows(const Transaction* transaction) co
         }
     }
     return numVisible;
-}
-
-bool NodeGroup::isVisibleNoLock(const Transaction* transaction, row_idx_t rowIdxInGroup) const {
-    const auto* chunkedGroup = findChunkedGroupFromRowIdxNoLock(rowIdxInGroup);
-    if (!chunkedGroup) {
-        return false;
-    }
-    const auto rowIdxInChunkedGroup = rowIdxInGroup - chunkedGroup->getStartRowIdx();
-    return !chunkedGroup->isDeleted(transaction, rowIdxInChunkedGroup) &&
-           chunkedGroup->isInserted(transaction, rowIdxInChunkedGroup);
 }
 
 bool NodeGroup::isDeleted(const Transaction* transaction, offset_t offsetInGroup) const {

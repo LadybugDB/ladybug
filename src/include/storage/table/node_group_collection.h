@@ -56,6 +56,22 @@ public:
         DASSERT(nodeGroups.getGroupNoLock(groupIdx)->getNodeGroupIdx() == groupIdx);
         return nodeGroups.getGroup(lock, groupIdx);
     }
+    // Lock order: the collection lock (nodeGroups) before a group's chunkedGroups lock, as in
+    // append, checkpoint, rollbackInsert and addColumn. A NodeGroup never calls back into its
+    // collection, so no path takes them in the other order. Holding the collection lock across
+    // the group's check keeps alive a trailing group that a concurrent rollbackInsert would
+    // otherwise remove (and free) between the lookup and the check.
+    struct RowVisibility {
+        bool rowExists = false;
+        // The row's group when the row is visible, else null. A group that holds a visible row
+        // is never removed, so the caller may keep the pointer.
+        const NodeGroup* visibleNodeGroup = nullptr;
+    };
+    RowVisibility getRowVisibility(const transaction::Transaction* transaction,
+        common::node_group_idx_t groupIdx, common::row_idx_t rowIdxInGroup) const;
+    // NodeGroup::getNumLeadingVisibleRows under the collection lock; 0 for a missing group.
+    common::row_idx_t getNumLeadingVisibleRows(const transaction::Transaction* transaction,
+        common::node_group_idx_t groupIdx) const;
     NodeGroup* getOrCreateNodeGroup(const transaction::Transaction* transaction,
         common::node_group_idx_t groupIdx, NodeGroupDataFormat format);
 
