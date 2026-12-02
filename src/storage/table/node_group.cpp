@@ -415,6 +415,17 @@ void NodeGroup::update(const Transaction* transaction, row_idx_t rowIdxInGroup,
     chunkedGroupToUpdate->update(transaction, rowIdxInChunkedGroup, columnID, propertyVector);
 }
 
+bool NodeGroup::hasUpdateConflict(const Transaction* transaction, row_idx_t rowIdxInGroup,
+    column_id_t columnID) const {
+    const auto lock = chunkedGroups.lock();
+    const auto* chunkedGroup = findChunkedGroupFromRowIdx(lock, rowIdxInGroup);
+    if (!chunkedGroup) {
+        return false;
+    }
+    const auto rowIdxInChunkedGroup = rowIdxInGroup - chunkedGroup->getStartRowIdx();
+    return chunkedGroup->hasUpdateConflict(transaction, rowIdxInChunkedGroup, columnID);
+}
+
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
 bool NodeGroup::delete_(const Transaction* transaction, row_idx_t rowIdxInGroup) {
     // Hold the chunked-groups lock for the whole delete, as scans, commit and rollback do. The

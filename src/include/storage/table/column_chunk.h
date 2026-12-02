@@ -182,6 +182,11 @@ public:
         common::sel_t posInOutputVector) const;
     void update(const transaction::Transaction* transaction, common::offset_t offsetInChunk,
         const common::ValueVector& values);
+    bool hasUpdateConflict(const transaction::Transaction* transaction,
+        common::offset_t offsetInChunk) const {
+        return updateInfo->hasConflict(transaction, offsetInChunk / common::DEFAULT_VECTOR_CAPACITY,
+            offsetInChunk % common::DEFAULT_VECTOR_CAPACITY);
+    }
 
     uint64_t getEstimatedMemoryUsage() const {
         if (getResidencyState() == ResidencyState::ON_DISK) {

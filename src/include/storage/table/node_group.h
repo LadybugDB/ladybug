@@ -187,6 +187,8 @@ public:
 
     void update(const transaction::Transaction* transaction, common::row_idx_t rowIdxInGroup,
         common::column_id_t columnID, const common::ValueVector& propertyVector);
+    bool hasUpdateConflict(const transaction::Transaction* transaction,
+        common::row_idx_t rowIdxInGroup, common::column_id_t columnID) const;
     bool delete_(const transaction::Transaction* transaction, common::row_idx_t rowIdxInGroup);
 
     bool hasDeletions(const transaction::Transaction* transaction) const;

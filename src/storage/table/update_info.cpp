@@ -79,6 +79,33 @@ VectorUpdateInfo& UpdateInfo::update(MemoryManager& memoryManager, const Transac
     return *vecUpdateInfo;
 }
 
+bool UpdateInfo::hasConflict(const Transaction* transaction, const idx_t vectorIdx,
+    const sel_t rowIdxInVector) const {
+    if (!isSet()) {
+        return false;
+    }
+    std::shared_lock lock{mtx};
+    if (vectorIdx >= updates.size() || !updates[vectorIdx]) {
+        return false;
+    }
+    const auto& header = *updates[vectorIdx];
+    std::shared_lock chainLock{header.mtx};
+    lock.unlock();
+    auto current = header.info.get();
+    while (current) {
+        if (current->version != transaction->getID() &&
+            current->version > transaction->getStartTS()) {
+            for (auto i = 0u; i < current->numRowsUpdated; i++) {
+                if (current->rowsInVector[i] == rowIdxInVector) {
+                    return true;
+                }
+            }
+        }
+        current = current->prev.get();
+    }
+    return false;
+}
+
 void UpdateInfo::scan(const Transaction* transaction, ValueVector& output, offset_t offsetInChunk,
     length_t length) const {
     iterateScan(transaction, offsetInChunk, length, 0 /* startPosInOutput */,

@@ -274,6 +274,8 @@ public:
         common::row_idx_t startOffset, common::SelectionVector& selVector);
 
 private:
+    bool isNoOpUpdate(transaction::Transaction* transaction, common::offset_t nodeOffset,
+        common::column_id_t columnID, const common::ValueVector& propertyVector) const;
     void validatePkNotExists(const transaction::Transaction* transaction,
         common::ValueVector* pkVector) const;
 
