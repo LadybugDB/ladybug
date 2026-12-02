@@ -239,6 +239,12 @@ public:
 
     void update(const transaction::Transaction* transaction, common::row_idx_t rowIdxInChunk,
         common::column_id_t columnID, const common::ValueVector& propertyVector);
+    bool hasUpdateConflict(const transaction::Transaction* transaction,
+        common::row_idx_t rowIdxInChunk, common::column_id_t columnID) const {
+        std::shared_lock lck{chunksMtx};
+        return columnID < chunks.size() &&
+               chunks[columnID]->hasUpdateConflict(transaction, rowIdxInChunk);
+    }
 
     bool delete_(const transaction::Transaction* transaction, common::row_idx_t rowIdxInChunk);
 

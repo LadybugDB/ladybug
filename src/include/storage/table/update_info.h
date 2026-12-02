@@ -94,6 +94,8 @@ public:
     VectorUpdateInfo& update(MemoryManager& memoryManager,
         const transaction::Transaction* transaction, common::idx_t vectorIdx,
         common::sel_t rowIdxInVector, const common::ValueVector& values);
+    bool hasConflict(const transaction::Transaction* transaction, common::idx_t vectorIdx,
+        common::sel_t rowIdxInVector) const;
 
     void clearVectorInfo(common::idx_t vectorIdx) {
         std::unique_lock lock{mtx};

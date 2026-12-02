@@ -570,6 +570,87 @@ void NodeTable::initUpdateState(main::ClientContext* context, TableUpdateState& 
     }
 }
 
+static bool isVectorValueBitEqual(const ValueVector& lhs, sel_t lhsPos, const ValueVector& rhs,
+    sel_t rhsPos) {
+    const bool lhsNull = lhs.isNull(lhsPos);
+    const bool rhsNull = rhs.isNull(rhsPos);
+    if (lhsNull || rhsNull) {
+        return lhsNull == rhsNull;
+    }
+    switch (lhs.dataType.getPhysicalType()) {
+    case PhysicalTypeID::STRING: {
+        const auto& a = lhs.getValue<string_t>(lhsPos);
+        const auto& b = rhs.getValue<string_t>(rhsPos);
+        return a.len == b.len && (a.len == 0 || std::memcmp(a.getData(), b.getData(), a.len) == 0);
+    }
+    case PhysicalTypeID::BOOL:
+    case PhysicalTypeID::INT64:
+    case PhysicalTypeID::INT32:
+    case PhysicalTypeID::INT16:
+    case PhysicalTypeID::INT8:
+    case PhysicalTypeID::UINT64:
+    case PhysicalTypeID::UINT32:
+    case PhysicalTypeID::UINT16:
+    case PhysicalTypeID::UINT8:
+    case PhysicalTypeID::INT128:
+    case PhysicalTypeID::DOUBLE:
+    case PhysicalTypeID::FLOAT:
+    case PhysicalTypeID::INTERVAL:
+    case PhysicalTypeID::INTERNAL_ID: {
+        const auto numBytes = lhs.getNumBytesPerValue();
+        return std::memcmp(lhs.getData() + lhsPos * numBytes, rhs.getData() + rhsPos * numBytes,
+                   numBytes) == 0;
+    }
+    case PhysicalTypeID::LIST:
+    case PhysicalTypeID::ARRAY:
+    case PhysicalTypeID::STRUCT: {
+        return *lhs.getAsValue(lhsPos) == *rhs.getAsValue(rhsPos);
+    }
+    default:
+        return false;
+    }
+}
+
+bool NodeTable::isNoOpUpdate(Transaction* transaction, offset_t nodeOffset, column_id_t columnID,
+    const ValueVector& propertyVector) const {
+    LogicalType columnType;
+    {
+        std::shared_lock schemaLock{schemaMtx};
+        if (columnID >= columns.size()) {
+            return false;
+        }
+        columnType = columns[columnID]->getDataType().copy();
+    }
+    if (propertyVector.dataType.getPhysicalType() != columnType.getPhysicalType()) {
+        return false;
+    }
+    const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(nodeOffset);
+    if (nodeGroupIdx >= nodeGroups->getNumNodeGroups()) {
+        return false;
+    }
+    const auto rowIdxInGroup = nodeOffset - StorageUtils::getStartOffsetOfNodeGroup(nodeGroupIdx);
+    // Preserve write-write conflict detection: if another active/newer transaction updated this
+    // row, fall through to UpdateInfo::update() so the conflict exception is still raised.
+    if (nodeGroups->getNodeGroup(nodeGroupIdx)
+            ->hasUpdateConflict(transaction, rowIdxInGroup, columnID)) {
+        return false;
+    }
+    auto singleState = DataChunkState::getSingleValueDataChunkState();
+    ValueVector nodeIDVec(LogicalType::INTERNAL_ID(), memoryManager, singleState);
+    nodeIDVec.setValue<nodeID_t>(0, nodeID_t{nodeOffset, tableID});
+    ValueVector currentVal(std::move(columnType), memoryManager, singleState);
+    NodeTableScanState scanState(&nodeIDVec, {&currentVal}, singleState);
+    scanState.setToTable(transaction, const_cast<NodeTable*>(this), {columnID}, {});
+    scanState.source = TableScanSource::COMMITTED;
+    scanState.nodeGroupIdx = nodeGroupIdx;
+    initScanState(transaction, scanState);
+    if (!lookup<true>(transaction, scanState)) {
+        return false;
+    }
+    const auto newPos = propertyVector.state->getSelVector()[0];
+    return isVectorValueBitEqual(currentVal, 0, propertyVector, newPos);
+}
+
 void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) {
     // NOTE: We assume all inputs are flattened now. This is to simplify the implementation.
     // We should optimize this to take unflattened input later.
@@ -584,6 +665,15 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
         throw RuntimeException("Cannot update pk.");
     }
     const auto nodeOffset = nodeUpdateState.nodeIDVector.readNodeOffset(pos);
+    // Skip no-op updates on committed rows (direct self-assignment, computed equal values,
+    // literal/parameter equal values, MERGE ON MATCH SET, etc.) so unchanged properties do not
+    // dirty UpdateInfo, log WAL records, or trigger checkpoint segment rewrites (see #1751).
+    if (!transaction->isUnCommitted(*this, nodeOffset) &&
+        transaction->getType() != TransactionType::DUMMY &&
+        isNoOpUpdate(transaction, nodeOffset, nodeUpdateState.columnID,
+            nodeUpdateState.propertyVector)) {
+        return;
+    }
     // Indexes that need to read the OLD value from the node table (e.g. FTS re-tokenizing the
     // document being deleted) must be updated before the row is written.
     for (auto i = 0u; i < indexes.size(); i++) {
