@@ -167,10 +167,13 @@ void GroupDependencyAnalyzer::visitFunction(std::shared_ptr<binder::Expression> 
     }
     // For list lambda we need to flatten all dependent expressions in lambda function
     // E.g. MATCH (a)->(b) RETURN list_filter(a.list, x -> x>b.age)
+    // The groups accumulate (insert, not assign): sibling and nested lambdas, and the groups the
+    // children's visits already required, all stay flat.
     if (funcExpr.getFunction().isListLambda) {
         auto lambdaFunctionAnalyzer = GroupDependencyAnalyzer(collectDependentExpr, schema);
         lambdaFunctionAnalyzer.visit(funcExpr.getChild(1));
-        requiredFlatGroups = lambdaFunctionAnalyzer.getDependentGroups();
+        const auto lambdaDeps = lambdaFunctionAnalyzer.getDependentGroups();
+        requiredFlatGroups.insert(lambdaDeps.begin(), lambdaDeps.end());
     }
 }
 
