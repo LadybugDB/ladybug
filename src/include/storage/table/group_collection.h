@@ -61,6 +61,12 @@ public:
         DASSERT(groupIdx < groups.size());
         return groups[groupIdx].get();
     }
+    std::shared_ptr<T> getGroupShared(const common::UniqLock& lock, common::idx_t groupIdx) const {
+        DASSERT(lock.isLocked());
+        UNUSED(lock);
+        DASSERT(groupIdx < groups.size());
+        return groups[groupIdx];
+    }
     T* getGroupNoLock(common::idx_t groupIdx) const {
         DASSERT(groupIdx < groups.size());
         return groups[groupIdx].get();

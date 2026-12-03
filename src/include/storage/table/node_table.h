@@ -164,16 +164,22 @@ public:
     // Visibility check for an offset an index returned: like isVisible, but an offset the table
     // does not hold means a corrupt index and throws. Despite its historical name, it no longer
     // requires (or assumes) any lock: read-only transactions call it while a CHECKPOINT or a
-    // writer runs, so it takes the node-group collection lock and the node group's
-    // chunked-groups lock internally (never both at once). The name is kept because extensions
-    // override and call it. Callers must not hold either lock for this table; they may hold
-    // index locks (applyMtx, hash-index local storage, ART), which always come first.
+    // writer runs, so it takes the locks internally. The order is the node-group collection lock
+    // first, then (inside NodeGroup::isVisible) the group's chunked-groups lock.
+    // NodeGroupCollection::getRowVisibility deliberately holds the collection lock across the
+    // group check, so a concurrent rollback cannot free a trailing group in between. The name is
+    // kept because extensions override and call it. Callers must hold neither lock for this
+    // table; they may hold index locks (applyMtx, hash-index local storage, ART), which always
+    // come first.
     virtual bool isVisibleNoLock(const transaction::Transaction* transaction,
         common::offset_t offset) const;
 
     // The primary-key lookup state a batch of probes shares, so the index is resolved once per
     // batch instead of once per key. Valid only within one operator getNextTuplesInternal call:
-    // a concurrent DROP INDEX + CHECKPOINT can free the index, so never cache it longer.
+    // a concurrent DROP INDEX + CHECKPOINT can free the index, so never cache it longer. Even
+    // within one call the pointer is not guaranteed safe: indexes has no mutex and
+    // reclaimDroppedIndexes runs outside applyMtx, so callers keep the window short (see the
+    // chunking in QueryPrimaryKeyLookup).
     struct PKLookupTarget {
         // nullptr falls back to scanning the primary-key column.
         Index* pkIndex = nullptr;
@@ -280,6 +286,12 @@ public:
     NodeGroup* getNodeGroup(common::node_group_idx_t nodeGroupIdx,
         bool mayOutOfBound = false) const {
         return nodeGroups->getNodeGroup(nodeGroupIdx, mayOutOfBound);
+    }
+    // Pins the group: a shared_ptr copy taken under the collection lock, so a concurrent
+    // rollback cannot free it while the caller scans it. nullptr when the index is out of range.
+    // Prefer this over getNodeGroup for scans that run concurrently with writers.
+    std::shared_ptr<NodeGroup> getNodeGroupShared(common::node_group_idx_t nodeGroupIdx) const {
+        return nodeGroups->getNodeGroupShared(nodeGroupIdx);
     }
     // Under the collection lock, so a concurrent rollback cannot free the group meanwhile.
     common::row_idx_t getNumLeadingVisibleRows(const transaction::Transaction* transaction,
