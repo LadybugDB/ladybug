@@ -1,5 +1,7 @@
 #include "storage/local_storage/local_node_table.h"
 
+#include <algorithm>
+
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "common/cast.h"
 #include "common/exception/message.h"
@@ -117,6 +119,19 @@ bool LocalNodeTable::delete_(Transaction* transaction, TableDeleteState& deleteS
         StorageUtils::getQuotientRemainder(offset - startOffset, StorageConfig::NODE_GROUP_SIZE);
     const auto nodeGroup = nodeGroups.getNodeGroup(nodeGroupIdx);
     return nodeGroup->delete_(transaction, rowIdxInGroup);
+}
+
+std::vector<column_id_t> LocalNodeTable::getLocalColumnIDs(
+    const std::vector<column_id_t>& storageColumnIDs) const {
+    std::vector<column_id_t> localColumnIDs;
+    localColumnIDs.reserve(storageColumnIDs.size());
+    for (const auto columnID : storageColumnIDs) {
+        const auto it = std::find(columnIDs.begin(), columnIDs.end(), columnID);
+        localColumnIDs.push_back(
+            it == columnIDs.end() ? INVALID_COLUMN_ID :
+                                    static_cast<column_id_t>(std::distance(columnIDs.begin(), it)));
+    }
+    return localColumnIDs;
 }
 
 bool LocalNodeTable::addColumn(TableAddColumnState& addColumnState) {

@@ -732,3 +732,25 @@ x`y
 ---- 1
 2
 
+-CASE ArtIndexAfterAnEarlierColumnIsDropped
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, age INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT CREATE ART INDEX p_age FOR (p:P) ON (p.age);
+---- ok
+-STATEMENT ALTER TABLE P DROP name;
+---- ok
+-STATEMENT CREATE (:P {ID: 1, age: 42});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.age = 42 RETURN p.ID;
+---- 1
+1
+-STATEMENT ALTER TABLE P ADD extra INT64 DEFAULT 7;
+---- ok
+-STATEMENT CREATE (:P {ID: 2, age: 50, extra: 42});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.age = 50 RETURN p.ID;
+---- 1
+2
+-STATEMENT MATCH (p:P) WHERE p.age = 42 RETURN p.ID;
+---- 1
+1
