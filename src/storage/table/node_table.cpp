@@ -168,6 +168,12 @@ std::unique_ptr<NodeTableScanState> UncommittedIndexInserter::initScanState(
     auto scanState = IndexScanHelper::initScanState(transaction, dataChunk);
     nodeIDVector.setState(dataChunk.state);
     scanState->source = TableScanSource::UNCOMMITTED;
+    // Local node groups hold the live columns packed, so map the index's storage columns.
+    // The table being committed keeps its local table until commit clears it.
+    auto* localTable = transaction->getLocalStorage()->getLocalTable(*table);
+    DASSERT(localTable != nullptr);
+    scanState->columnIDs =
+        localTable->cast<LocalNodeTable>().getLocalColumnIDs(scanState->columnIDs);
     return scanState;
 }
 
