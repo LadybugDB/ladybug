@@ -6,10 +6,16 @@ namespace lbug {
 namespace main {
 class ClientContext;
 }
+namespace binder {
+class PropertyExpression;
+} // namespace binder
 namespace planner {
 class CardinalityEstimator;
 class LogicalScanNodeTable;
 } // namespace planner
+namespace storage {
+class Index;
+} // namespace storage
 namespace optimizer {
 
 struct PrimaryKeyRangePredicate {
@@ -116,6 +122,22 @@ private:
 
     std::shared_ptr<planner::LogicalOperator> visitChildren(
         const std::shared_ptr<planner::LogicalOperator>& op);
+
+    // Whether looking up numKeys keys in an ART primary key is estimated to be cheaper than
+    // scanning the table. Without statistics the index is assumed cheaper.
+    bool isPrimaryKeyLookupCheaper(common::table_id_t tableID, uint64_t numKeys) const;
+    // keys is the equality operand, or the key list when isKeyList; literal keys are counted in
+    // the index.
+    bool isSecondaryARTLookupCheaper(common::table_id_t tableID, const std::string& dbName,
+        const binder::PropertyExpression& property, const std::string& indexName,
+        const binder::Expression& keys, bool isKeyList) const;
+    // Counts the range's entries in the ART primary-key index, up to the number at which the scan
+    // becomes cheaper.
+    bool isPrimaryKeyRangeLookupCheaper(common::table_id_t tableID, storage::Index& index,
+        const PrimaryKeyRangePredicate& range) const;
+    // numListKeys is the size of the IN list the scan would filter on, or 0 for a comparison.
+    double estimateScanCost(double numRows, uint64_t numListKeys) const;
+    double getNumUncommittedRows(common::table_id_t tableID) const;
 
 private:
     PredicateSet predicateSet;
