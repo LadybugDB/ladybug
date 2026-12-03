@@ -28,6 +28,7 @@ namespace testing {
 class DBTest;
 class FlakyBufferManager;
 class FlakyCheckpointer;
+class TransactionRegistryGuardTest;
 } // namespace testing
 
 namespace transaction {
@@ -36,6 +37,7 @@ class TransactionManager {
     friend class testing::DBTest;
     friend class testing::FlakyBufferManager;
     friend class testing::FlakyCheckpointer;
+    friend class testing::TransactionRegistryGuardTest;
 
     using init_checkpointer_func_t =
         std::function<std::unique_ptr<storage::Checkpointer>(main::ClientContext&)>;

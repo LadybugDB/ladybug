@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <thread>
 
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
+#include "common/exception/internal.h"
 #include "common/serializer/buffer_reader.h"
 #include "common/serializer/buffer_writer.h"
 #include "common/serializer/deserializer.h"
@@ -96,6 +98,50 @@ TEST_F(MVCCRetentionTest, AutoTransactionDoesNotPinHorizon) {
     ASSERT_TRUE(conn->query("CREATE (:H {id: 1});")->isSuccess());
     // Auto-commit queries register only for their own duration.
     EXPECT_EQ(getTM()->snapshotHorizon(), INVALID_TRANSACTION);
+}
+
+class TransactionRegistryGuardTest : public MVCCRetentionTest {
+protected:
+    void clearTransaction(transaction_t id) {
+        auto* manager = getTM();
+        std::unique_lock lock{manager->mtxForSerializingPublicFunctionCalls};
+        manager->clearTransactionNoLock(id);
+    }
+
+    void checkRegistrySize(size_t expected) {
+        auto* manager = getTM();
+        std::unique_lock lock{manager->mtxForSerializingPublicFunctionCalls};
+        EXPECT_EQ(manager->activeTransactions.size(), expected);
+        EXPECT_EQ(manager->activeTransactionIndex.size(), expected);
+    }
+};
+
+TEST_F(TransactionRegistryGuardTest, MissingIDPreservesRegistry) {
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+    const auto finishedID = getActiveTransactionID(*conn);
+    ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+    for (auto openReader : {false, true}) {
+        if (openReader) {
+            ASSERT_TRUE(conn->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+        }
+        for (const auto id : {finishedID, INVALID_TRANSACTION}) {
+            const auto before = getTM()->snapshotHorizonInfo();
+#if defined(RUNTIME_CHECKS) || !defined(NDEBUG)
+            EXPECT_THROW(clearTransaction(id), InternalException);
+#else
+            EXPECT_NO_THROW(clearTransaction(id));
+#endif
+            const auto after = getTM()->snapshotHorizonInfo();
+            EXPECT_EQ(after.horizon, before.horizon);
+            EXPECT_EQ(after.pinningTxnID, before.pinningTxnID);
+            EXPECT_EQ(after.openTxnCount, before.openTxnCount);
+            checkRegistrySize(openReader ? 1 : 0);
+        }
+        if (openReader) {
+            ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+        }
+    }
+    checkRegistrySize(0);
 }
 
 class TransactionRegistryTest : public MVCCRetentionTest,
