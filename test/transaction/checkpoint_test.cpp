@@ -1689,6 +1689,70 @@ INSTANTIATE_TEST_SUITE_P(NodeAndRel, ConcurrentCopyRollbackTest,
     ::testing::Combine(::testing::Bool(), ::testing::Values(0u, 1u, 2u), ::testing::Bool(),
         ::testing::Bool()));
 
+// A rollback erases the trailing node groups a COPY appended. A pin taken before the rollback
+// keeps the group alive (and the scan of a cleared group reports no rows), while a lookup by
+// index after the rollback finds nothing.
+TEST_F(PostCommitCheckpointFailureTest, PinnedTrailingNodeGroupSurvivesRollback) {
+    if (inMemMode) {
+        GTEST_SKIP();
+    }
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE N(id INT64 PRIMARY KEY)")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY N FROM (UNWIND range(0, 9) AS i RETURN i)")->isSuccess());
+    auto* context = getClientContext(*conn);
+    auto& nodeTable = [&]() -> NodeTable& {
+        main::Connection lookupConn{database.get()};
+        EXPECT_TRUE(lookupConn.query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+        auto* lookupContext = getClientContext(lookupConn);
+        const auto* tableEntry = catalog::Catalog::Get(*lookupContext)
+                                     ->getTableCatalogEntry(Transaction::Get(*lookupContext), "N");
+        auto& table =
+            StorageManager::Get(*context)->getTable(tableEntry->getTableID())->cast<NodeTable>();
+        EXPECT_TRUE(lookupConn.query("COMMIT;")->isSuccess());
+        return table;
+    }();
+    ASSERT_EQ(nodeTable.getNumNodeGroups(), 1u);
+
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION")->isSuccess());
+    auto copyResult = conn->query(std::format("COPY N FROM (UNWIND range(1000, {}) AS i RETURN i)",
+        1000 + StorageConfig::NODE_GROUP_SIZE));
+    ASSERT_TRUE(copyResult->isSuccess()) << copyResult->getErrorMessage();
+    ASSERT_EQ(nodeTable.getNumNodeGroups(), 2u);
+    const auto pinnedGroup = nodeTable.getNodeGroupShared(1);
+    ASSERT_NE(pinnedGroup, nullptr);
+    ASSERT_EQ(nodeTable.getNodeGroupShared(2), nullptr);
+    ASSERT_TRUE(conn->query("ROLLBACK")->isSuccess());
+
+    // The rollback dropped the trailing group from the collection; our pin keeps it alive.
+    ASSERT_EQ(nodeTable.getNumNodeGroups(), 1u);
+    EXPECT_EQ(nodeTable.getNodeGroupShared(1), nullptr);
+    EXPECT_NE(nodeTable.getNodeGroupShared(0), nullptr);
+    EXPECT_EQ(pinnedGroup->getNodeGroupIdx(), 1u);
+    EXPECT_EQ(pinnedGroup->getNumChunkedGroups(), 0u);
+
+    // Scanning the cleared group, as a scan that raced the rollback would, reports no rows.
+    main::Connection readConn{database.get()};
+    ASSERT_TRUE(readConn.query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+    auto* readContext = getClientContext(readConn);
+    auto* transaction = Transaction::Get(*readContext);
+    auto* memoryManager = MemoryManager::Get(*readContext);
+    std::vector<LogicalType> types;
+    types.push_back(LogicalType::INT64());
+    auto dataChunk = Table::constructDataChunk(memoryManager, std::move(types));
+    std::vector<ValueVector*> outVectors{&dataChunk.getValueVectorMutable(0)};
+    NodeTableScanState scanState(nullptr, outVectors, dataChunk.state);
+    scanState.source = TableScanSource::COMMITTED;
+    scanState.setToTable(transaction, &nodeTable, {nodeTable.getPKColumnID()}, {});
+    scanState.nodeGroup = pinnedGroup.get();
+    scanState.nodeGroupIdx = 1;
+    pinnedGroup->initializeScanState(transaction, scanState);
+    EXPECT_EQ(pinnedGroup->scan(transaction, scanState), NODE_GROUP_SCAN_EMPTY_RESULT);
+    ASSERT_TRUE(readConn.query("COMMIT;")->isSuccess());
+
+    auto res = conn->query("MATCH (n:N) RETURN count(*)");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 10);
+}
+
 TEST_F(PostCommitCheckpointFailureTest, AutoCheckpointThatPoisonsWALFailsNextWrite) {
     if (inMemMode) {
         GTEST_SKIP();
@@ -6508,9 +6572,8 @@ protected:
                         numMatches = tuple->getValue(0)->getValue<int64_t>();
                         numNameMatches = tuple->getValue(1)->getValue<int64_t>();
                     });
-                    while (!readerStarted.load()) {
-                        std::this_thread::yield();
-                    }
+                    waitWithinDeadline([&]() { return readerStarted.load(); },
+                        "the reader to start");
                 });
         });
         checkpointer.setCheckpointer(*context);

@@ -1342,10 +1342,17 @@ bool NodeTable::scanPKColumn(const Transaction* transaction, const Value& keyToL
     scanState->source = TableScanSource::COMMITTED;
     scanState->setToTable(transaction, const_cast<NodeTable*>(this), {pkColumnID},
         std::move(columnPredicateSets));
-    // Read-only transactions get here concurrently with writers that grow the collection.
+    // Read-only transactions get here concurrently with writers that grow the collection, so the
+    // snapshot bounds the scan to the groups that existed at the start. A concurrent rollback can
+    // drop trailing groups meanwhile: each group is pinned for its scan, and a missing index ends
+    // the scan (committed rows never sit in a group a rollback removes).
     const auto numNodeGroups = nodeGroups->getNumNodeGroups();
     for (node_group_idx_t nodeGroupIdx = 0; nodeGroupIdx < numNodeGroups; ++nodeGroupIdx) {
-        auto* nodeGroup = nodeGroups->getNodeGroup(nodeGroupIdx);
+        const auto pinnedGroup = nodeGroups->getNodeGroupShared(nodeGroupIdx);
+        if (pinnedGroup == nullptr) {
+            break;
+        }
+        auto* nodeGroup = pinnedGroup.get();
         if (nodeGroup->getNumChunkedGroups() == 0) {
             continue;
         }

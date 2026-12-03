@@ -78,10 +78,16 @@ struct NoIndexLookupCacheImpl final : NoIndexLookupCache {
             std::make_unique<NodeTableScanState>(nullptr, std::move(outVectors), dataChunk.state);
         scanState->source = TableScanSource::COMMITTED;
         scanState->setToTable(transaction, nodeTable, {nodeTable->getPKColumnID()}, {});
+        // The snapshot bounds the scan: a concurrent commit may grow the collection meanwhile.
         const auto numNodeGroups = nodeTable->getNumNodeGroups();
         for (node_group_idx_t nodeGroupIdx = 0; nodeGroupIdx < numNodeGroups; ++nodeGroupIdx) {
-            // Locked: a concurrent writer's commit may grow the collection.
-            auto* nodeGroup = nodeTable->getNodeGroup(nodeGroupIdx);
+            // Pinned under the collection lock; a concurrent rollback may have dropped trailing
+            // groups since the snapshot, which committed scans never need, so null ends the scan.
+            const auto pinnedGroup = nodeTable->getNodeGroupShared(nodeGroupIdx);
+            if (pinnedGroup == nullptr) {
+                break;
+            }
+            auto* nodeGroup = pinnedGroup.get();
             if (nodeGroup->getNumChunkedGroups() == 0) {
                 continue;
             }

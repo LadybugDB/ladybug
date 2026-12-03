@@ -56,6 +56,15 @@ public:
         DASSERT(nodeGroups.getGroupNoLock(groupIdx)->getNodeGroupIdx() == groupIdx);
         return nodeGroups.getGroup(lock, groupIdx);
     }
+    // A shared_ptr copy of the group taken under the collection lock, so the group outlives a
+    // concurrent rollbackInsert that erases it. nullptr when groupIdx is out of range.
+    std::shared_ptr<NodeGroup> getNodeGroupShared(const common::node_group_idx_t groupIdx) const {
+        const auto lock = nodeGroups.lock();
+        if (groupIdx >= nodeGroups.getNumGroups(lock)) {
+            return nullptr;
+        }
+        return nodeGroups.getGroupShared(lock, groupIdx);
+    }
     // Lock order: the collection lock (nodeGroups) before a group's chunkedGroups lock, as in
     // append, checkpoint, rollbackInsert and addColumn. A NodeGroup never calls back into its
     // collection, so no path takes them in the other order. Holding the collection lock across

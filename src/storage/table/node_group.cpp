@@ -185,6 +185,10 @@ void NodeGroup::initializeScanState(const Transaction*, const UniqLock& lock,
     nodeGroupScanState.numCheckpoints = numCheckpoints;
     nodeGroupScanState.resetEarlyFilterBackoff();
     ChunkedNodeGroup* firstChunkedGroup = chunkedGroups.getFirstGroup(lock);
+    // A concurrent rollback can clear a trailing group in place; scan() then reports it empty.
+    if (firstChunkedGroup == nullptr) {
+        return;
+    }
     // A sub-node-group morsel may start after the first row of the group.
     nodeGroupScanState.nextRowToScan =
         std::max(firstChunkedGroup->getStartRowIdx(), state.scanStartRowInGroup);
@@ -214,7 +218,10 @@ NodeGroupScanResult NodeGroup::scan(const Transaction* transaction, TableScanSta
     const auto lock = chunkedGroups.lock();
     refreshScanStateIfCheckpointed(lock, state);
     auto& nodeGroupScanState = *state.nodeGroupScanState;
-    DASSERT(nodeGroupScanState.chunkedGroupIdx < chunkedGroups.getNumGroups(lock));
+    if (nodeGroupScanState.chunkedGroupIdx >= chunkedGroups.getNumGroups(lock)) {
+        // The group was cleared (rolled back) after the scan was initialized.
+        return NODE_GROUP_SCAN_EMPTY_RESULT;
+    }
     // A sub-node-group morsel may start several chunked groups past the beginning of the
     // node group, so keep advancing until the chunk containing nextRowToScan is reached.
     // (A plain sequential scan only ever advances a single chunk per call.)
