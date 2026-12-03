@@ -324,16 +324,26 @@ jobs:
           make shell-test test
 
       # Objects this run did not use are evicted first, so an entry stays at the run's working set.
+      # Runs on Windows too (explicit bash: the default pwsh cannot do $(( ))) so the saved
+      # Windows tarball stays small and does not crowd out other entries under the quota.
       - name: Evict unused ccache objects
-        if: ${{ !cancelled() && matrix.platform != 'windows' && env.CCACHE_JOB_START != '' }}
+        if: ${{ !cancelled() && env.CCACHE_JOB_START != '' }}
+        shell: bash
         run: ccache --evict-older-than "$(( $(date +%s) - CCACHE_JOB_START ))s"
 
+      # NOTE: the key prefix must stay `minimal-test-...` (no `ccache-` infix) to match the
+      # restore keys used by hendrikmuhs/ccache-action and the Windows restore step above.
+      # A mismatched prefix writes entries nothing ever restores; under the repo cache quota
+      # those dead entries evict the live ones (this is what kept Windows at a 0% hit rate).
+      # Saved on main only: every PR push saving a unique ~235 MiB entry keeps the repo
+      # over its cache quota, which evicts the rarely-touched entries (notably Windows)
+      # and holds them at a 0% hit rate. PR jobs still restore (warm from main).
       - name: Save ccache
-        if: ${{ !cancelled() && matrix.platform != 'windows' && env.CCACHE_JOB_START != '' }}
+        if: ${{ !cancelled() && matrix.platform != 'windows' && env.CCACHE_JOB_START != '' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-minimal-test-${{ runner.os }}-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: minimal-test-${{ runner.os }}-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save ccache directory (Windows)
         if: always() && matrix.platform == 'windows'
@@ -567,9 +577,13 @@ jobs:
         if: ${{ !cancelled() && env.CCACHE_JOB_START != '' }}
         run: ccache --evict-older-than "$(( $(date +%s) - CCACHE_JOB_START ))s"
 
+      # NOTE: keep the `minimal-extension-test-...` prefix (no `ccache-` infix) so the
+      # entry matches the restore keys of the Setup ccache step; see the note above.
+      # Main-only saves (see note on the minimal-test save step): per-PR unique entries
+      # blow the repo cache quota and evict live entries.
       - name: Save ccache
-        if: ${{ !cancelled() && env.CCACHE_JOB_START != '' }}
+        if: ${{ !cancelled() && env.CCACHE_JOB_START != '' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-minimal-extension-test-${{ runner.os }}-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: minimal-extension-test-${{ runner.os }}-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
