@@ -488,6 +488,9 @@ bool TransactionManager::hasNoActiveTransactions() const {
 void TransactionManager::clearTransactionNoLock(transaction_t transactionID) {
     const auto it = activeTransactionIndex.find(transactionID);
     DASSERT(it != activeTransactionIndex.end());
+    if (it == activeTransactionIndex.end()) {
+        return;
+    }
     activeTransactions.erase(it->second);
     activeTransactionIndex.erase(it);
 }
