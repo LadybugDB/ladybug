@@ -130,19 +130,24 @@ void Binder::rewriteMatchPattern(BoundGraphPattern& boundGraphPattern) {
     for (auto& predicate : selfLoopEdgePredicates) {
         where = expressionBinder.combineBooleanExpressions(ExpressionType::AND, predicate, where);
     }
-    // Enforce relationship uniqueness (trail semantics) within a single MATCH:
-    // distinct rel variables that can bind the same physical edge must differ.
+    // Enforce relationship uniqueness (trail semantics) within a single MATCH for
+    // named undirected rel pairs that can bind the same physical edge.
     // See #1752: undirected 2-hop (a)-[r1]-(b)-[r2]-(c) returned 9 rows (3*3)
     // instead of 6 (3*2) because r1 == r2 was allowed.
+    // Scoping is deliberately narrow: anonymous patterns keep their existing
+    // behavior (GQL WALK mode and several Cypher tests rely on edge reuse), as do
+    // directed patterns (existing tests pin `ID(r1) = ID(r2)` reuse counts).
     for (auto i = 0u; i < graphCollection.getNumQueryGraphs(); ++i) {
         auto queryGraph = graphCollection.getQueryGraphUnsafe(i);
         const auto& queryRels = queryGraph->getQueryRels();
         for (auto a = 0u; a < queryRels.size(); ++a) {
-            if (queryRels[a]->isRecursive()) {
+            if (queryRels[a]->isRecursive() || queryRels[a]->getVariableName().empty() ||
+                queryRels[a]->getDirectionType() != RelDirectionType::BOTH) {
                 continue;
             }
             for (auto b = a + 1; b < queryRels.size(); ++b) {
-                if (queryRels[b]->isRecursive()) {
+                if (queryRels[b]->isRecursive() || queryRels[b]->getVariableName().empty() ||
+                    queryRels[b]->getDirectionType() != RelDirectionType::BOTH) {
                     continue;
                 }
                 if (queryRels[a]->getUniqueName() == queryRels[b]->getUniqueName()) {
@@ -166,9 +171,9 @@ void Binder::rewriteMatchPattern(BoundGraphPattern& boundGraphPattern) {
                 if (!overlap) {
                     continue;
                 }
-                auto predicate = expressionBinder.bindComparisonExpression(
-                    ExpressionType::NOT_EQUALS,
-                    {queryRels[a]->getInternalID(), queryRels[b]->getInternalID()});
+                auto predicate =
+                    expressionBinder.bindComparisonExpression(ExpressionType::NOT_EQUALS,
+                        {queryRels[a]->getInternalID(), queryRels[b]->getInternalID()});
                 where = expressionBinder.combineBooleanExpressions(ExpressionType::AND, predicate,
                     where);
             }
