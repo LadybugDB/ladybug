@@ -86,9 +86,11 @@ bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
         outputSize = 0;
         // Probe in chunks. Each chunk resolves the primary-key index afresh and holds one
         // ShadowFile::PairedReadScope, so the hash index takes its paired-read lock once per chunk
-        // instead of once per key. Chunking bounds how long a pending checkpoint apply waits for
-        // this reader (it blocks all new paired readers while it waits) and how long a resolved
-        // index pointer is used, since a concurrent DROP INDEX + CHECKPOINT may free the index.
+        // instead of once per key. Chunking shortens how long a pending checkpoint apply waits
+        // for this reader (it blocks all new paired readers while it waits) and how long one
+        // resolved index pointer is used, but it does not make that pointer safe: NodeTable's
+        // indexes have no mutex and reclaimDroppedIndexes runs outside applyMtx, so a concurrent
+        // DROP INDEX + CHECKPOINT can still free the index while a chunk probes it.
         // The target and scope never outlive this loop: neither spans a getNextTuple call or the
         // return, and lookupMultiple below runs outside any scope.
         for (sel_t chunkStart = 0; chunkStart < numRows; chunkStart += PK_LOOKUP_CHUNK_SIZE) {
@@ -113,6 +115,12 @@ bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
         }
         outputSelVector.setToFiltered(outputSize);
     } while (outputSize == 0);
+    // The out vectors are reused across batches; drop the previous batch's string/list data so the
+    // auxiliary buffers do not grow for the whole query (NodeTable::scanInternal does the same).
+    // Not resetOutVectors(): its setToUnfiltered would discard the compacted selection.
+    for (auto* outVector : scanState->outputVectors) {
+        outVector->resetAuxiliaryBuffer();
+    }
     table->lookupMultiple(transaction, *scanState);
     tableInfo.castColumns();
     // The out vectors live in the same group as the node-id vector, whose state is the one the

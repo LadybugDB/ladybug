@@ -170,7 +170,57 @@
 5999|5999
 3|3
 
-# STRING primary key with keys longer than the inline string size (12 bytes).
+# A property read through a cast (INT32 column widened to INT64) with leading and interleaved key
+# misses. The lookup compacts the hits of each input vector into a filtered selection, so the cast
+# has to read the current selection, not the one from before the batch: saveSelVector swaps the
+# state's currentSelVector for a private one each batch, so a selection pointer cached when the
+# cast was initialized goes stale.
+-CASE CastPropertyWithMissesInBatch
+-STATEMENT CREATE NODE TABLE A32(id INT64, v INT32, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE NODE TABLE B64(id INT64, v INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT COPY A32 FROM (UNWIND range(0, 4999) AS i RETURN i, CAST(i AS INT32));
+---- ok
+-STATEMENT COPY B64 FROM (UNWIND range(10000, 14999) AS i RETURN i, i);
+---- ok
+-STATEMENT UNWIND range(-1000, 999) AS k MATCH (n), (n:A32) WHERE n.id = k RETURN count(*), sum(n.v), sum(n.v - k);
+---- 1
+1000|499500|0
+-STATEMENT UNWIND range(-1000, 999) AS k MATCH (n), (n:A32) WHERE n.id = k RETURN k, n.v ORDER BY k LIMIT 3;
+-CHECK_ORDER
+---- 3
+0|0
+1|1
+2|2
+-STATEMENT UNWIND range(-1000, 4999) AS i WITH CASE WHEN i % 3 = 0 THEN i + 1000000 ELSE i END AS k MATCH (n), (n:A32) WHERE n.id = k RETURN count(*), sum(n.v), sum(n.v - k);
+---- 1
+3333|8331667|0
+-STATEMENT UNWIND range(-2500, 7499) AS k MATCH (n), (n:A32) WHERE n.id = k RETURN count(*), sum(n.v), sum(n.v - k);
+---- 1
+5000|12497500|0
+
+# A long (non-inlined, over 12 bytes) STRING property read through batched lookups across many
+# batches, next to a cast column. The string data of each batch must not leak into the next one
+# (the lookup resets the auxiliary buffers per batch), and the values stay correct.
+-CASE LongStringPropertyAcrossBatches
+-STATEMENT CREATE NODE TABLE LS(id INT64, v INT32, s STRING, PRIMARY KEY(id));
+---- ok
+-STATEMENT COPY LS FROM (UNWIND range(0, 9999) AS i RETURN i, CAST(i AS INT32), 'a_long_string_value_' + string(i));
+---- ok
+-STATEMENT UNWIND range(-500, 11999) AS k MATCH (n), (n:LS) WHERE n.id = k RETURN count(*), sum(size(n.s)), sum(n.v - k);
+---- 1
+10000|238890|0
+-STATEMENT UNWIND range(-500, 11999) AS k MATCH (n), (n:LS) WHERE n.id = k AND n.id IN [0, 1, 2047, 2048, 4095, 9999] RETURN n.id, n.s ORDER BY n.id;
+-CHECK_ORDER
+---- 6
+0|a_long_string_value_0
+1|a_long_string_value_1
+2047|a_long_string_value_2047
+2048|a_long_string_value_2048
+4095|a_long_string_value_4095
+9999|a_long_string_value_9999
+
 -CASE CastKeyLongStrings
 -STATEMENT CREATE NODE TABLE L(name STRING, v INT64, PRIMARY KEY(name));
 ---- ok

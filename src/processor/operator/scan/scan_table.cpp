@@ -19,6 +19,7 @@ void ColumnCaster::init(ValueVector* vectorAfterCasting, storage::MemoryManager*
 
 void ColumnCaster::cast() {
     if (jsonExtractPropertyName.has_value()) {
+        vectorAfterCasting->resetAuxiliaryBuffer();
         auto& selVector = vectorAfterCasting->state->getSelVector();
         for (auto i = 0u; i < selVector.getSelSize(); ++i) {
             auto pos = selVector[i];
@@ -43,6 +44,9 @@ void ColumnCaster::cast() {
         }
         return;
     }
+    // The state's selection vector can be replaced between batches (e.g. QueryPrimaryKeyLookup
+    // installs a filtered one), so the cached pointer from init() may be stale. Refresh it.
+    funcInputSelVectors[0] = &vectorBeforeCasting->state->getSelVectorUnsafe();
     auto& funcExpr = castExpr->constCast<binder::ScalarFunctionExpression>();
     funcExpr.getFunction().execFunc(funcInputVectors, funcInputSelVectors, *vectorAfterCasting,
         &vectorAfterCasting->state->getSelVectorUnsafe(), funcExpr.getBindData());
