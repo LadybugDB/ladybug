@@ -1,0 +1,153 @@
+-DATASET CSV empty
+
+--
+
+-CASE IndexScansSeeUncommittedRows
+-STATEMENT CALL enable_default_hash_index=false;
+---- ok
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 20) AS i CREATE (:P {ID: i, name: 'n' + cast(i % 5 AS STRING)});
+---- ok
+-STATEMENT CREATE ART INDEX p_pk FOR (p:P) ON (p.ID);
+---- ok
+-STATEMENT CREATE ART INDEX p_name FOR (p:P) ON (p.name);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:P {ID: 100, name: 'n1'});
+---- ok
+-STATEMENT CREATE (:P {ID: 101, name: 'n1'});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 101 DELETE p;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 6 DELETE p;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'n1' RETURN p.ID ORDER BY p.ID;
+---- 4
+1
+11
+16
+100
+-STATEMENT MATCH (p:P) WHERE p.ID >= 16 RETURN p.ID ORDER BY p.ID;
+---- 6
+16
+17
+18
+19
+20
+100
+-STATEMENT MATCH (p:P) WHERE p.ID > 99 AND p.ID < 101 RETURN p.name;
+---- 1
+n1
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'n1' RETURN p.ID ORDER BY p.ID;
+---- 4
+1
+11
+16
+100
+
+-CASE UpdatedUncommittedRowFoundOnce
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 20) AS i CREATE (:P {ID: i, name: 'n' + cast(i % 5 AS STRING)});
+---- ok
+-STATEMENT CREATE ART INDEX p_name FOR (p:P) ON (p.name);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:P {ID: 100, name: 'n1'});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 100 SET p.name = 'zz';
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'zz' RETURN p.ID;
+---- 1
+100
+-STATEMENT MATCH (p:P) WHERE p.name = 'n1' RETURN count(*);
+---- 1
+4
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'zz' RETURN p.ID;
+---- 1
+100
+
+-CASE UpdatedUncommittedRowLeavesNoProvisionalKey
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT CREATE ART INDEX p_name FOR (p:P) ON (p.name);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:P {ID: 1, name: 'a'});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.ID = 1 SET p.name = 'zz';
+---- ok
+-STATEMENT COPY P FROM (RETURN 2, 'c');
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.name = 'zz' RETURN p.ID;
+---- 1
+1
+-STATEMENT MATCH (p:P) WHERE p.name = 'c' RETURN p.ID;
+---- 1
+2
+
+-CASE UncommittedZerosMatchAsTheIndexDoes
+-STATEMENT CALL enable_default_hash_index=false;
+---- ok
+-STATEMENT CREATE NODE TABLE D (ID DOUBLE, v DOUBLE, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND [1.5, -2.0] AS x CREATE (:D {ID: x, v: x});
+---- ok
+-STATEMENT CREATE ART INDEX d_pk FOR (d:D) ON (d.ID);
+---- ok
+-STATEMENT CREATE ART INDEX d_v FOR (d:D) ON (d.v);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:D {ID: -0.0, v: 0.0});
+---- ok
+-STATEMENT MATCH (d:D) WHERE d.v = -0.0 RETURN d.v;
+---- 1
+0.000000
+-STATEMENT MATCH (d:D) WHERE d.ID >= 0.0 RETURN d.ID ORDER BY d.ID;
+---- 2
+-0.000000
+1.500000
+-STATEMENT MATCH (d:D) WHERE d.ID < 0.0 RETURN d.ID;
+---- 1
+-2.000000
+-STATEMENT MATCH (d:D) WHERE d.v > -0.0 RETURN d.v;
+---- 1
+1.500000
+-STATEMENT MATCH (d:D) WHERE d.v <= -0.0 RETURN d.v ORDER BY d.v;
+---- 2
+-2.000000
+0.000000
+-STATEMENT COMMIT;
+---- ok
+
+-CASE UncommittedRowsAfterAnEarlierColumnIsDropped
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, age INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT CREATE ART INDEX p_age FOR (p:P) ON (p.age);
+---- ok
+-STATEMENT ALTER TABLE P DROP name;
+---- ok
+-STATEMENT ALTER TABLE P ADD extra INT64 DEFAULT 7;
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:P {ID: 2, age: 50, extra: 42});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.age = 50 RETURN p.ID;
+---- 1
+2
+-STATEMENT MATCH (p:P) WHERE p.age = 42 RETURN p.ID;
+---- 0
+-STATEMENT ROLLBACK;
+---- ok

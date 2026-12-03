@@ -1,6 +1,7 @@
 #include "storage/table/node_table.h"
 
 #include <algorithm>
+#include <optional>
 
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
@@ -12,6 +13,7 @@
 #include "common/types/types.h"
 #include "main/client_context.h"
 #include "main/database.h"
+#include "storage/index/art_index.h"
 #include "storage/local_storage/local_node_table.h"
 #include "storage/local_storage/local_storage.h"
 #include "storage/local_storage/local_table.h"
@@ -31,14 +33,21 @@ using namespace lbug::evaluator;
 namespace lbug {
 namespace storage {
 namespace {
+bool isSecondaryArtIndex(const Index& index) {
+    return index.getIndexInfo().indexType == ArtPrimaryKeyIndex::getIndexType().typeName &&
+           !index.getIndexInfo().isPrimary;
+}
+
 // Whether index maintenance for an update must run AFTER the new value has been written to
 // the node table. The HNSW index re-scans the updated node's embedding from the node table
 // during re-insertion (see OnDiskHNSWIndex), so it must observe the NEW value. All other
 // index kinds (e.g. FTS, which re-tokenizes the OLD document from the node table while
 // deleting its entries) must run before the write. We key on the serialized index type
 // name to avoid extending the extension-facing Index API.
+// A secondary ART index also changes after the write, once it has passed the write-write
+// conflict check, because a rollback restores it from its undo log.
 bool updatesAfterTableWrite(const Index& index) {
-    return index.getIndexInfo().indexType == "HNSW";
+    return index.getIndexInfo().indexType == "HNSW" || isSecondaryArtIndex(index);
 }
 } // namespace
 
@@ -584,6 +593,9 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
         throw RuntimeException("Cannot update pk.");
     }
     const auto nodeOffset = nodeUpdateState.nodeIDVector.readNodeOffset(pos);
+    // A secondary ART index takes the transaction's own rows only at commit; lookups read them
+    // from the local table until then.
+    const auto skipArt = transaction->isUnCommitted(*this, nodeOffset);
     // Indexes that need to read the OLD value from the node table (e.g. FTS re-tokenizing the
     // document being deleted) must be updated before the row is written.
     for (auto i = 0u; i < indexes.size(); i++) {
@@ -618,7 +630,8 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
             continue;
         }
         auto index = indexes[i].getIndex();
-        if (!nodeUpdateState.needToUpdateIndex(i) || !updatesAfterTableWrite(*index)) {
+        if (!nodeUpdateState.needToUpdateIndex(i) || !updatesAfterTableWrite(*index) ||
+            (skipArt && isSecondaryArtIndex(*index))) {
             continue;
         }
         index->update(transaction, nodeUpdateState.nodeIDVector, nodeUpdateState.propertyVector,
@@ -650,16 +663,21 @@ bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState)
         pendingConstraintDelete = UniqueConstraintChecker::prepareNodeDelete(
             transaction->getClientContext(), this, nodeOffset, nodeDeleteState.constraintHelper);
     }
-    for (auto& index : indexes) {
-        // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
-        // and delete_() would segfault. See insert().
-        if (!index.isLoaded()) {
-            continue;
+    const auto skipArt = transaction->isUnCommitted(*this, nodeOffset);
+    // Secondary ART indexes change after the table write, as in update().
+    auto deleteFromIndexes = [&](bool secondaryArt) {
+        for (auto& index : indexes) {
+            // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
+            // and delete_() would segfault. See insert().
+            if (!index.isLoaded() || isSecondaryArtIndex(*index.getIndex()) != secondaryArt) {
+                continue;
+            }
+            auto indexDeleteState = index.getIndex()->initDeleteState(transaction, memoryManager,
+                getVisibleFunc(transaction));
+            index.getIndex()->delete_(transaction, nodeDeleteState.nodeIDVector, *indexDeleteState);
         }
-        auto indexDeleteState = index.getIndex()->initDeleteState(transaction, memoryManager,
-            getVisibleFunc(transaction));
-        index.getIndex()->delete_(transaction, nodeDeleteState.nodeIDVector, *indexDeleteState);
-    }
+    };
+    deleteFromIndexes(false);
 
     if (transaction->isUnCommitted(*this, nodeOffset)) {
         const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
@@ -672,6 +690,9 @@ bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState)
         if (transaction->shouldAppendToUndoBuffer()) {
             transaction->pushDeleteInfo(nodeGroupIdx, rowIdxInGroup, 1, &versionRecordHandler);
         }
+    }
+    if (isDeleted && !skipArt) {
+        deleteFromIndexes(true);
     }
     if (isDeleted) {
         UniqueConstraintChecker::commitPreparedDelete(transaction->getClientContext(),
@@ -1147,17 +1168,31 @@ bool NodeTable::lookupPK(const Transaction* transaction, ValueVector* keyVector,
     return scanPKColumn(transaction, *keyToLookup, std::move(predicateSets), result);
 }
 
+static bool isWithinBounds(const ArtKey& key, const std::optional<ArtKey>& lowerBound,
+    bool lowerInclusive, const std::optional<ArtKey>& upperBound, bool upperInclusive) {
+    if (lowerBound.has_value()) {
+        const auto order = key.getBytes() <=> lowerBound->getBytes();
+        if (order < 0 || (order == 0 && !lowerInclusive)) {
+            return false;
+        }
+    }
+    if (upperBound.has_value()) {
+        const auto order = key.getBytes() <=> upperBound->getBytes();
+        if (order > 0 || (order == 0 && !upperInclusive)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool NodeTable::lookupPKRange(const Transaction* transaction, ValueVector* lowerBoundVector,
     uint64_t lowerBoundPos, bool lowerInclusive, ValueVector* upperBoundVector,
     uint64_t upperBoundPos, bool upperInclusive, idx_t maxResults,
     std::vector<offset_t>& results) const {
     auto* pkIndex = tryGetPrimaryKeyIndex();
-    if (pkIndex == nullptr) {
-        return false;
-    }
-    return pkIndex->scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive,
-        upperBoundVector, upperBoundPos, upperInclusive, maxResults, results,
-        [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
+    return pkIndex != nullptr &&
+           lookupRange(transaction, *pkIndex, lowerBoundVector, lowerBoundPos, lowerInclusive,
+               upperBoundVector, upperBoundPos, upperInclusive, maxResults, results);
 }
 
 bool NodeTable::lookupIndexRange(const Transaction* transaction, const std::string& indexName,
@@ -1165,12 +1200,32 @@ bool NodeTable::lookupIndexRange(const Transaction* transaction, const std::stri
     ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive, idx_t maxResults,
     std::vector<offset_t>& results) const {
     auto index = getIndex(indexName);
-    if (!index.has_value()) {
-        return false;
-    }
-    return index.value()->scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive,
-        upperBoundVector, upperBoundPos, upperInclusive, maxResults, results,
+    return index.has_value() &&
+           lookupRange(transaction, *index.value(), lowerBoundVector, lowerBoundPos, lowerInclusive,
+               upperBoundVector, upperBoundPos, upperInclusive, maxResults, results);
+}
+
+bool NodeTable::lookupRange(const Transaction* transaction, Index& index,
+    ValueVector* lowerBoundVector, uint64_t lowerBoundPos, bool lowerInclusive,
+    ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive, idx_t maxResults,
+    std::vector<offset_t>& results) const {
+    index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
+        upperBoundPos, upperInclusive, maxResults, results,
         [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
+    std::optional<ArtKey> lowerBound, upperBound;
+    if (lowerBoundVector != nullptr) {
+        lowerBound = ArtKey::encodeBound(lowerBoundVector, lowerBoundPos, lowerInclusive, true);
+    }
+    if (upperBoundVector != nullptr) {
+        upperBound = ArtKey::encodeBound(upperBoundVector, upperBoundPos, upperInclusive, false);
+    }
+    lookupUncommittedRows(
+        transaction, index,
+        [&](const ArtKey& key) {
+            return isWithinBounds(key, lowerBound, lowerInclusive, upperBound, upperInclusive);
+        },
+        results);
+    return !results.empty();
 }
 
 bool NodeTable::lookupIndex(const Transaction* transaction, const std::string& indexName,
@@ -1179,8 +1234,80 @@ bool NodeTable::lookupIndex(const Transaction* transaction, const std::string& i
     if (!index.has_value()) {
         return false;
     }
-    return index.value()->lookupAll(transaction, keyVector, keyPos, results,
+    index.value()->lookupAll(transaction, keyVector, keyPos, results,
         [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
+    const auto key = ArtKey::encode(keyVector, keyPos);
+    const auto otherZero = ArtKey::encodeOtherZero(keyVector, keyPos);
+    lookupUncommittedRows(
+        transaction, *index.value(),
+        [&](const ArtKey& rowKey) {
+            return rowKey.getBytes() == key.getBytes() || rowKey.getBytes() == otherZero.getBytes();
+        },
+        results);
+    return !results.empty();
+}
+
+template<typename MATCHES>
+void NodeTable::lookupUncommittedRows(const Transaction* transaction, const Index& index,
+    MATCHES&& matches, std::vector<offset_t>& results) const {
+    // ART indexes receive this transaction's inserts only at commit, so scan its local rows
+    // instead, matching on the encoded key exactly as the index would.
+    if (index.getIndexInfo().indexType != ArtPrimaryKeyIndex::getIndexType().typeName ||
+        transaction->getLocalStorage() == nullptr) {
+        return;
+    }
+    auto* localTable = transaction->getLocalStorage()->getLocalTable(*this);
+    if (localTable == nullptr) {
+        return;
+    }
+    // An ART index covers one column; CREATE ART INDEX rejects more.
+    const auto columnID = index.getIndexInfo().columnIDs[0];
+    auto& localNodeTable = localTable->cast<LocalNodeTable>();
+    // Local node groups hold the live columns in order, so a dropped column before the indexed
+    // one shifts it; map the storage column to its local position.
+    const auto& localColumnIDs = localNodeTable.getColumnIDs();
+    const auto localColumn = std::find(localColumnIDs.begin(), localColumnIDs.end(), columnID);
+    if (localColumn == localColumnIDs.end()) {
+        return;
+    }
+    const auto localColumnID =
+        static_cast<column_id_t>(std::distance(localColumnIDs.begin(), localColumn));
+    auto& localNodeGroups = localNodeTable.getNodeGroups();
+    auto dataChunk = constructDataChunkForColumns({columnID});
+    std::vector<ValueVector*> outVectors = {&dataChunk.getValueVectorMutable(0)};
+    auto scanState =
+        std::make_unique<NodeTableScanState>(nullptr, std::move(outVectors), dataChunk.state);
+    scanState->source = TableScanSource::UNCOMMITTED;
+    scanState->setToTable(transaction, const_cast<NodeTable*>(this), {localColumnID}, {});
+    for (node_group_idx_t nodeGroupIdx = 0; nodeGroupIdx < localNodeGroups.getNumNodeGroups();
+         ++nodeGroupIdx) {
+        auto* nodeGroup = localNodeGroups.getNodeGroupNoLock(nodeGroupIdx);
+        if (nodeGroup->getNumChunkedGroups() == 0) {
+            continue;
+        }
+        scanState->nodeGroup = nodeGroup;
+        scanState->nodeGroupIdx = nodeGroupIdx;
+        nodeGroup->initializeScanState(transaction, *scanState);
+        while (true) {
+            const auto scanResult = nodeGroup->scan(transaction, *scanState);
+            if (scanResult == NODE_GROUP_SCAN_EMPTY_RESULT) {
+                break;
+            }
+            auto* scannedVector = scanState->outputVectors[0];
+            for (idx_t i = 0; i < scannedVector->state->getSelSize(); ++i) {
+                const auto pos = scannedVector->state->getSelVector()[i];
+                if (scannedVector->isNull(pos) || !matches(ArtKey::encode(scannedVector, pos))) {
+                    continue;
+                }
+                const auto offset = transaction->getUncommittedOffset(*this,
+                    StorageUtils::getStartOffsetOfNodeGroup(nodeGroupIdx) + scanResult.startRow +
+                        pos);
+                if (isVisibleNoLock(transaction, offset)) {
+                    results.push_back(offset);
+                }
+            }
+        }
+    }
 }
 
 bool NodeTable::scanPKColumn(const Transaction* transaction, const Value& keyToLookup,

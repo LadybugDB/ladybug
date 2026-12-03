@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "common/type_utils.h"
@@ -32,6 +33,13 @@ public:
     const std::vector<uint8_t>& getBytes() const { return bytes; }
 
     static ArtKey encode(common::ValueVector* vector, uint64_t vectorPos);
+    // For a FLOAT or DOUBLE zero, the other zero's key (see setOtherZeroKey); empty for other
+    // values.
+    static ArtKey encodeOtherZero(common::ValueVector* vector, uint64_t vectorPos);
+    // The key of a range bound, moved to the side of the two zeros its comparison includes (see
+    // setZeroBoundKey).
+    static ArtKey encodeBound(common::ValueVector* vector, uint64_t vectorPos, bool inclusive,
+        bool isLowerBound);
 
     // Exact, prefix-free, order-preserving (for scalar/string/id/interval types) key part
     // encoding used by composite UNIQUE constraint ART indexes. Normalizes -0.0 to +0.0 and
@@ -120,7 +128,7 @@ public:
         visible_func) override {
         return std::make_unique<DeleteState>();
     }
-    void delete_(transaction::Transaction*, const common::ValueVector& nodeIDVector,
+    void delete_(transaction::Transaction* transaction, const common::ValueVector& nodeIDVector,
         DeleteState&) override;
 
     bool lookupPrimaryKey(const transaction::Transaction* transaction,
@@ -228,9 +236,42 @@ private:
         const visible_func& isVisible) const;
     bool eraseInternal(Node& node, const std::vector<uint8_t>& key, uint64_t depth, bool& erased);
     void erase(const ArtKey& key);
-    static void eraseOffsetFromLeaf(Node& node, common::offset_t offset);
+    static bool eraseOffsetFromLeaf(Node& node, common::offset_t offset);
+    static void eraseOffsetRangeFromLeaf(Node& node, common::offset_t startOffset,
+        common::offset_t endOffset);
+    // Calls visit(byte, child) on every child of the node and removes the children it reports
+    // empty.
+    template<typename F>
+    void pruneChildren(Node& node, F&& visit);
     static void resetNodePayload(Node& node);
+    // Removes the offset from every leaf under the node and the nodes left empty, and returns
+    // whether the node is empty.
     bool eraseOffsetInternal(Node& node, common::offset_t offset);
+    // The same, also setting found and appending the key of the first leaf holding the offset to
+    // reversedKey, last byte first, as the recursion unwinds. Once found, the rest of the walk
+    // tracks nothing.
+    bool eraseOffsetInternal(Node& node, common::offset_t offset, std::vector<uint8_t>& reversedKey,
+        bool& found);
+    // Removes the offset from the tree and returns the key it was stored under, if any.
+    std::optional<std::vector<uint8_t>> eraseOffsetInternal(common::offset_t offset);
+    // Removes the offset from the leaf of the key only.
+    bool eraseOffsetUnderKey(Node& node, const std::vector<uint8_t>& key, uint64_t depth,
+        common::offset_t offset);
+    bool eraseOffsetRangeInternal(Node& node, common::offset_t startOffset,
+        common::offset_t endOffset);
+
+    // A secondary index changes in place within a transaction: SET and DELETE immediately, COPY
+    // and commit insert keys. The changes are logged so a rollback can undo them.
+    struct UndoEntry {
+        enum class Kind : uint8_t { INSERTED_RANGE, INSERTED_KEY, ERASED_KEY };
+        Kind kind;
+        std::vector<uint8_t> key;
+        common::offset_t startOffset;
+        // Exclusive; INSERTED_RANGE only.
+        common::offset_t endOffset;
+    };
+    void logUndo(transaction::Transaction* transaction, UndoEntry entry);
+    void rollbackChanges(common::transaction_t transactionID);
     Node* allocateNode();
     void releaseNode(Node* node);
     void recordKindChange(Node& node, Node::Kind newKind);
@@ -265,6 +306,8 @@ private:
     bool checkpointRollbackDirty = true;
     bool hasCheckpointRollbackState = false;
     mutable std::mutex mutex;
+    // One log per write transaction; several can be active at once.
+    std::unordered_map<common::transaction_t, std::vector<UndoEntry>> undoLogs;
 };
 
 } // namespace storage

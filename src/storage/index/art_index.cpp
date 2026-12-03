@@ -549,9 +549,7 @@ std::optional<std::vector<uint8_t>> ArtKey::encodeCompositeSelected(
     return out;
 }
 
-// For a FLOAT or DOUBLE zero at vectorPos, the other zero's key (see setOtherZeroKey); other values
-// have no second key.
-static ArtKey getOtherZeroKey(ValueVector* vector, uint64_t vectorPos) {
+ArtKey ArtKey::encodeOtherZero(ValueVector* vector, uint64_t vectorPos) {
     ArtKey otherZero;
     if (!vector->isNull(vectorPos)) {
         TypeUtils::visit(vector->dataType.getPhysicalType(), [&]<typename T>(T) {
@@ -563,8 +561,7 @@ static ArtKey getOtherZeroKey(ValueVector* vector, uint64_t vectorPos) {
     return otherZero;
 }
 
-// The key of a range bound, moved to the right side of the two zeros (see setZeroBoundKey).
-static ArtKey getBoundKey(ValueVector* vector, uint64_t vectorPos, bool inclusive,
+ArtKey ArtKey::encodeBound(ValueVector* vector, uint64_t vectorPos, bool inclusive,
     bool isLowerBound) {
     auto bound = ArtKey::encode(vector, vectorPos);
     if (!vector->isNull(vectorPos)) {
@@ -967,7 +964,7 @@ bool ArtPrimaryKeyIndex::lookupPrimaryKey(const transaction::Transaction* transa
     // WAL replay re-applies inserts that were accepted when committed; a WAL written before zeros
     // were checked against each other may hold both.
     const auto isReplay = transaction != nullptr && transaction->isRecovery();
-    const auto otherKey = isReplay ? ArtKey{} : getOtherZeroKey(keyVector, vectorPos);
+    const auto otherKey = isReplay ? ArtKey{} : ArtKey::encodeOtherZero(keyVector, vectorPos);
     auto lookupKey = [&](const ArtKey& key) {
         if (!diskBacked) {
             return lookup(key, result, isVisible);
@@ -1034,7 +1031,7 @@ void ArtPrimaryKeyIndex::appendVisibleOffsets(const Node& node, std::vector<offs
     }
 }
 
-void ArtPrimaryKeyIndex::eraseOffsetFromLeaf(Node& node, offset_t offset) {
+bool ArtPrimaryKeyIndex::eraseOffsetFromLeaf(Node& node, offset_t offset) {
     if (node.offset.has_value() && node.offset.value() == offset) {
         if (node.overflowOffsets && !node.overflowOffsets->empty()) {
             node.offset = node.overflowOffsets->back();
@@ -1042,19 +1039,39 @@ void ArtPrimaryKeyIndex::eraseOffsetFromLeaf(Node& node, offset_t offset) {
             if (node.overflowOffsets->empty()) {
                 node.overflowOffsets.reset();
             }
-            return;
+            return true;
         }
         node.offset.reset();
-        return;
+        return true;
     }
     if (!node.overflowOffsets) {
-        return;
+        return false;
     }
     auto it = std::find(node.overflowOffsets->begin(), node.overflowOffsets->end(), offset);
-    if (it != node.overflowOffsets->end()) {
+    const auto found = it != node.overflowOffsets->end();
+    if (found) {
         node.overflowOffsets->erase(it);
     }
     if (node.overflowOffsets->empty()) {
+        node.overflowOffsets.reset();
+    }
+    return found;
+}
+
+void ArtPrimaryKeyIndex::eraseOffsetRangeFromLeaf(Node& node, offset_t startOffset,
+    offset_t endOffset) {
+    auto inRange = [&](offset_t offset) { return offset >= startOffset && offset < endOffset; };
+    if (node.overflowOffsets) {
+        std::erase_if(*node.overflowOffsets, inRange);
+    }
+    if (node.offset.has_value() && inRange(node.offset.value())) {
+        node.offset.reset();
+    }
+    if (!node.offset.has_value() && node.overflowOffsets && !node.overflowOffsets->empty()) {
+        node.offset = node.overflowOffsets->back();
+        node.overflowOffsets->pop_back();
+    }
+    if (node.overflowOffsets && node.overflowOffsets->empty()) {
         node.overflowOffsets.reset();
     }
 }
@@ -1266,14 +1283,14 @@ uint64_t ArtPrimaryKeyIndex::getAllocatedNodeCount() const {
     return numAllocatedNodes;
 }
 
-bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset) {
-    eraseOffsetFromLeaf(node, offset);
+template<typename F>
+void ArtPrimaryKeyIndex::pruneChildren(Node& node, F&& visit) {
     switch (node.kind) {
     case Node::Kind::NODE4:
     case Node::Kind::NODE16: {
         for (auto i = 0u; i < node.count;) {
             auto* child = node.small.children[i];
-            if (eraseOffsetInternal(*child, offset)) {
+            if (visit(node.small.keys[i], *child)) {
                 node.removeChild(node.small.keys[i]);
                 releaseNode(child);
                 continue;
@@ -1289,7 +1306,7 @@ bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset) {
                 continue;
             }
             auto* child = node.node48->children[pos];
-            if (eraseOffsetInternal(*child, offset)) {
+            if (visit(static_cast<uint8_t>(byte), *child)) {
                 node.removeChild(static_cast<uint8_t>(byte));
                 releaseNode(child);
             }
@@ -1301,7 +1318,7 @@ bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset) {
             if (!child) {
                 continue;
             }
-            if (eraseOffsetInternal(*child, offset)) {
+            if (visit(static_cast<uint8_t>(byte), *child)) {
                 node.removeChild(static_cast<uint8_t>(byte));
                 releaseNode(child);
             }
@@ -1310,7 +1327,121 @@ bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset) {
     default:
         UNREACHABLE_CODE;
     }
+}
+
+bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset) {
+    eraseOffsetFromLeaf(node, offset);
+    pruneChildren(node, [&](uint8_t, Node& child) { return eraseOffsetInternal(child, offset); });
     return node.empty();
+}
+
+bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset,
+    std::vector<uint8_t>& reversedKey, bool& found) {
+    found = eraseOffsetFromLeaf(node, offset);
+    pruneChildren(node, [&](uint8_t byte, Node& child) {
+        if (found) {
+            return eraseOffsetInternal(child, offset);
+        }
+        const auto isEmpty = eraseOffsetInternal(child, offset, reversedKey, found);
+        if (found) {
+            reversedKey.push_back(byte);
+        }
+        return isEmpty;
+    });
+    if (found) {
+        reversedKey.insert(reversedKey.end(), node.prefix.rbegin(), node.prefix.rend());
+    }
+    return node.empty();
+}
+
+std::optional<std::vector<uint8_t>> ArtPrimaryKeyIndex::eraseOffsetInternal(offset_t offset) {
+    std::vector<uint8_t> reversedKey;
+    auto found = false;
+    eraseOffsetInternal(root, offset, reversedKey, found);
+    if (!found) {
+        return std::nullopt;
+    }
+    std::reverse(reversedKey.begin(), reversedKey.end());
+    return reversedKey;
+}
+
+bool ArtPrimaryKeyIndex::eraseOffsetUnderKey(Node& node, const std::vector<uint8_t>& key,
+    uint64_t depth, offset_t offset) {
+    if (matchPrefix(node.prefix, key, depth) != node.prefix.size()) {
+        return false;
+    }
+    depth += node.prefix.size();
+    if (depth == key.size()) {
+        eraseOffsetFromLeaf(node, offset);
+        return node.empty();
+    }
+    auto* child = node.getChild(key[depth]);
+    if (child == nullptr) {
+        return false;
+    }
+    if (eraseOffsetUnderKey(*child, key, depth + 1, offset)) {
+        node.removeChild(key[depth]);
+        releaseNode(child);
+    }
+    return node.empty();
+}
+
+bool ArtPrimaryKeyIndex::eraseOffsetRangeInternal(Node& node, offset_t startOffset,
+    offset_t endOffset) {
+    eraseOffsetRangeFromLeaf(node, startOffset, endOffset);
+    pruneChildren(node, [&](uint8_t, Node& child) {
+        return eraseOffsetRangeInternal(child, startOffset, endOffset);
+    });
+    return node.empty();
+}
+
+void ArtPrimaryKeyIndex::logUndo(transaction::Transaction* transaction, UndoEntry entry) {
+    if (transaction == nullptr) {
+        return;
+    }
+    const auto transactionID = transaction->getID();
+    auto [it, isNewTransaction] = undoLogs.try_emplace(transactionID);
+    if (isNewTransaction) {
+        transaction->pushCommitCallback([this, transactionID](transaction::Transaction&) {
+            std::lock_guard lck{mutex};
+            undoLogs.erase(transactionID);
+        });
+        transaction->pushRollbackCallback(
+            [this, transactionID](transaction::Transaction&) { rollbackChanges(transactionID); });
+    }
+    auto& undoLog = it->second;
+    // Adjacent inserted ranges are merged, so a large COPY needs few entries.
+    if (entry.kind == UndoEntry::Kind::INSERTED_RANGE && !undoLog.empty() &&
+        undoLog.back().kind == UndoEntry::Kind::INSERTED_RANGE &&
+        undoLog.back().endOffset == entry.startOffset) {
+        undoLog.back().endOffset = entry.endOffset;
+        return;
+    }
+    undoLog.push_back(std::move(entry));
+}
+
+void ArtPrimaryKeyIndex::rollbackChanges(transaction_t transactionID) {
+    std::lock_guard lck{mutex};
+    const auto it = undoLogs.find(transactionID);
+    if (it == undoLogs.end()) {
+        return;
+    }
+    materializeDiskTree();
+    dirty = true;
+    for (auto entry = it->second.rbegin(); entry != it->second.rend(); ++entry) {
+        switch (entry->kind) {
+        case UndoEntry::Kind::INSERTED_RANGE:
+            eraseOffsetRangeInternal(root, entry->startOffset, entry->endOffset);
+            break;
+        case UndoEntry::Kind::INSERTED_KEY:
+            eraseOffsetUnderKey(root, entry->key, 0, entry->startOffset);
+            break;
+        case UndoEntry::Kind::ERASED_KEY:
+            insertSecondaryInternal(ArtKey{entry->key}, entry->startOffset);
+            break;
+        }
+    }
+    undoLogs.erase(it);
 }
 
 void ArtPrimaryKeyIndex::commitInsert(transaction::Transaction* transaction,
@@ -1336,11 +1467,12 @@ void ArtPrimaryKeyIndex::commitInsert(transaction::Transaction* transaction,
         }
         if (!indexInfo.isPrimary) {
             insertSecondaryInternal(key, offset);
+            logUndo(transaction, {UndoEntry::Kind::INSERTED_RANGE, {}, offset, offset + 1});
             continue;
         }
         // A FLOAT or DOUBLE zero also clashes with the other zero (see setOtherZeroKey), except in
         // WAL replay (see lookupPrimaryKey).
-        const auto otherKey = isReplay ? ArtKey{} : getOtherZeroKey(&keyVector, keyPos);
+        const auto otherKey = isReplay ? ArtKey{} : ArtKey::encodeOtherZero(&keyVector, keyPos);
         offset_t existingOffset = INVALID_OFFSET;
         if ((!otherKey.empty() && lookup(otherKey, existingOffset, artInsertState.isVisible)) ||
             !insertInternal(key, offset, artInsertState.isVisible)) {
@@ -1355,8 +1487,8 @@ std::unique_ptr<Index::UpdateState> ArtPrimaryKeyIndex::initUpdateState(main::Cl
     return std::make_unique<UpdateState>();
 }
 
-void ArtPrimaryKeyIndex::update(transaction::Transaction*, const ValueVector& nodeIDVector,
-    ValueVector& propertyVector, UpdateState&) {
+void ArtPrimaryKeyIndex::update(transaction::Transaction* transaction,
+    const ValueVector& nodeIDVector, ValueVector& propertyVector, UpdateState&) {
     if (indexInfo.isPrimary) {
         UNREACHABLE_CODE;
     }
@@ -1366,17 +1498,20 @@ void ArtPrimaryKeyIndex::update(transaction::Transaction*, const ValueVector& no
     for (auto i = 0u; i < nodeIDVector.state->getSelSize(); i++) {
         const auto nodeIDPos = nodeIDVector.state->getSelVector()[i];
         const auto offset = nodeIDVector.readNodeOffset(nodeIDPos);
-        eraseOffsetInternal(root, offset);
+        if (auto erasedKey = eraseOffsetInternal(offset)) {
+            logUndo(transaction, {UndoEntry::Kind::ERASED_KEY, std::move(*erasedKey), offset, 0});
+        }
         const auto keyPos = propertyVector.state->getSelVector()[i];
         const auto key = ArtKey::encode(&propertyVector, keyPos);
         if (!key.empty()) {
             insertSecondaryInternal(key, offset);
+            logUndo(transaction, {UndoEntry::Kind::INSERTED_KEY, key.getBytes(), offset, 0});
         }
     }
 }
 
-void ArtPrimaryKeyIndex::delete_(transaction::Transaction*, const ValueVector& nodeIDVector,
-    DeleteState&) {
+void ArtPrimaryKeyIndex::delete_(transaction::Transaction* transaction,
+    const ValueVector& nodeIDVector, DeleteState&) {
     if (indexInfo.isPrimary) {
         return;
     }
@@ -1385,14 +1520,17 @@ void ArtPrimaryKeyIndex::delete_(transaction::Transaction*, const ValueVector& n
     dirty = true;
     for (auto i = 0u; i < nodeIDVector.state->getSelSize(); i++) {
         const auto nodeIDPos = nodeIDVector.state->getSelVector()[i];
-        eraseOffsetInternal(root, nodeIDVector.readNodeOffset(nodeIDPos));
+        const auto offset = nodeIDVector.readNodeOffset(nodeIDPos);
+        if (auto erasedKey = eraseOffsetInternal(offset)) {
+            logUndo(transaction, {UndoEntry::Kind::ERASED_KEY, std::move(*erasedKey), offset, 0});
+        }
     }
 }
 
 bool ArtPrimaryKeyIndex::lookupAll(const transaction::Transaction*, ValueVector* keyVector,
     uint64_t vectorPos, std::vector<offset_t>& results, visible_func isVisible) {
     std::lock_guard lck{mutex};
-    const auto otherKey = getOtherZeroKey(keyVector, vectorPos);
+    const auto otherKey = ArtKey::encodeOtherZero(keyVector, vectorPos);
     auto appendKeyOffsets = [&](const ArtKey& key) {
         if (key.empty()) {
             return;
@@ -1602,12 +1740,14 @@ bool ArtPrimaryKeyIndex::scanPrimaryKeyRange(ValueVector* lowerBoundVector, uint
     bool lowerInclusive, ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive,
     idx_t maxResults, std::vector<offset_t>& results, visible_func isVisible) {
     std::lock_guard lck{mutex};
-    auto lowerBound = lowerBoundVector == nullptr ? ArtKey{} :
-                                                    getBoundKey(lowerBoundVector, lowerBoundPos,
-                                                        lowerInclusive, true /* isLowerBound */);
-    auto upperBound = upperBoundVector == nullptr ? ArtKey{} :
-                                                    getBoundKey(upperBoundVector, upperBoundPos,
-                                                        upperInclusive, false /* isLowerBound */);
+    auto lowerBound = lowerBoundVector == nullptr ?
+                          ArtKey{} :
+                          ArtKey::encodeBound(lowerBoundVector, lowerBoundPos, lowerInclusive,
+                              true /* isLowerBound */);
+    auto upperBound = upperBoundVector == nullptr ?
+                          ArtKey{} :
+                          ArtKey::encodeBound(upperBoundVector, upperBoundPos, upperInclusive,
+                              false /* isLowerBound */);
     const auto* lowerBoundPtr = lowerBoundVector == nullptr ? nullptr : &lowerBound;
     const auto* upperBoundPtr = upperBoundVector == nullptr ? nullptr : &upperBound;
     if ((lowerBoundVector != nullptr && lowerBound.empty()) ||
