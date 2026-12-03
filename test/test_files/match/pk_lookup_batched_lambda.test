@@ -1,0 +1,121 @@
+-DATASET CSV empty
+
+--
+
+# Correlated lookups whose key is built with lambda expressions (list_transform) over the
+# correlated variable k. The batched primary-key lookup needs the key's factorization group to be
+# flat-able for every lambda in the key, siblings and nested ones alike. Each query on the indexed
+# id column is paired with the same query on the unindexed id2 column (a plain hash join), and
+# the expected values are derived by hand from:
+#   U(id, id2, name, v): id = id2 = i, name = 'n' + i, v = i % 10 for i in [0, 9999].
+
+-DEFINE_STATEMENT_BLOCK SETUP_U [
+-STATEMENT CREATE NODE TABLE U(id INT64, id2 INT64, name STRING, v INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT COPY U FROM (UNWIND range(0, 9999) AS i RETURN i, i, 'n' + string(i), i % 10);
+---- ok
+]
+
+# Two sibling lambdas that both capture k; the key evaluates to k. Keys 9995..9999 hit (v = 5..9), 10000 misses.
+-CASE CorrelatedOptionalLambdaSiblings
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5) AS k OPTIONAL MATCH (u:U) WHERE u.id = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([-1], y -> y + k), 1) - k RETURN count(*), count(u), sum(u.v);
+---- 1
+6|6|15
+-STATEMENT UNWIND range(0, 5) AS k OPTIONAL MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([-1], y -> y + k), 1) - k RETURN count(*), count(u), sum(u.v);
+---- 1
+6|6|15
+-STATEMENT UNWIND range(9995, 10000) AS k OPTIONAL MATCH (u:U) WHERE u.id = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([-1], y -> y + k), 1) - k RETURN count(*), count(u), sum(u.v);
+---- 1
+6|5|35
+-STATEMENT UNWIND range(9995, 10000) AS k OPTIONAL MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([-1], y -> y + k), 1) - k RETURN count(*), count(u), sum(u.v);
+---- 1
+6|5|35
+
+# Two sibling lambdas where only the first captures k (the second is constant); the key is k + 2.
+-CASE CorrelatedOptionalLambdaSiblingsOneCaptures
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5) AS k OPTIONAL MATCH (u:U) WHERE u.id = list_extract(list_transform([1, 2], x -> x + k), 1) + list_extract(list_transform([1], y -> y), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+6|6|27
+-STATEMENT UNWIND range(0, 5) AS k OPTIONAL MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1, 2], x -> x + k), 1) + list_extract(list_transform([1], y -> y), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+6|6|27
+-STATEMENT UNWIND range(9995, 10000) AS k OPTIONAL MATCH (u:U) WHERE u.id = list_extract(list_transform([1, 2], x -> x + k), 1) + list_extract(list_transform([1], y -> y), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+6|3|24
+-STATEMENT UNWIND range(9995, 10000) AS k OPTIONAL MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1, 2], x -> x + k), 1) + list_extract(list_transform([1], y -> y), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+6|3|24
+-STATEMENT UNWIND range(0, 5) AS k MATCH (u:U) WHERE u.id = list_extract(list_transform([1, 2], x -> x + k), 1) + list_extract(list_transform([1], y -> y), 1) RETURN count(*), sum(u.v);
+---- 1
+6|27
+-STATEMENT UNWIND range(0, 5) AS k MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1, 2], x -> x + k), 1) + list_extract(list_transform([1], y -> y), 1) RETURN count(*), sum(u.v);
+---- 1
+6|27
+
+# Two UNWINDs; one lambda captures k and the other j, so the key is k + j + 2.
+-CASE CorrelatedOptionalLambdaSiblingsTwoVariables
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 2) AS k UNWIND range(0, 1) AS j OPTIONAL MATCH (u:U) WHERE u.id = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([1], y -> y + j), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+6|6|21
+-STATEMENT UNWIND range(0, 2) AS k UNWIND range(0, 1) AS j OPTIONAL MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([1], y -> y + j), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+6|6|21
+-STATEMENT UNWIND range(0, 99) AS k UNWIND range(0, 59) AS j OPTIONAL MATCH (u:U) WHERE u.id = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([1], y -> y + j), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+6000|6000|27000
+-STATEMENT UNWIND range(0, 99) AS k UNWIND range(0, 59) AS j OPTIONAL MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([1], y -> y + j), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+6000|6000|27000
+-STATEMENT UNWIND range(9990, 9999) AS k UNWIND range(0, 4) AS j OPTIONAL MATCH (u:U) WHERE u.id = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([1], y -> y + j), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+50|30|190
+-STATEMENT UNWIND range(9990, 9999) AS k UNWIND range(0, 4) AS j OPTIONAL MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([1], y -> y + j), 1) RETURN count(*), count(u), sum(u.v);
+---- 1
+50|30|190
+
+# Nested lambdas; the key evaluates to 2k + 4. Keys 9996 and 9998 hit (v = 6, 8), 10000 and 10002 miss.
+-CASE CorrelatedOptionalLambdaNested
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5) AS k OPTIONAL MATCH (u:U) WHERE u.id = list_extract(list_transform(list_transform([1, 2], x -> x + k), y -> y * 2), 2) RETURN count(*), count(u), sum(u.v);
+---- 1
+6|6|24
+-STATEMENT UNWIND range(0, 5) AS k OPTIONAL MATCH (u:U) WHERE u.id2 = list_extract(list_transform(list_transform([1, 2], x -> x + k), y -> y * 2), 2) RETURN count(*), count(u), sum(u.v);
+---- 1
+6|6|24
+-STATEMENT UNWIND range(4996, 4999) AS k OPTIONAL MATCH (u:U) WHERE u.id = list_extract(list_transform(list_transform([1, 2], x -> x + k), y -> y * 2), 2) RETURN count(*), count(u), sum(u.v);
+---- 1
+4|2|14
+-STATEMENT UNWIND range(4996, 4999) AS k OPTIONAL MATCH (u:U) WHERE u.id2 = list_extract(list_transform(list_transform([1, 2], x -> x + k), y -> y * 2), 2) RETURN count(*), count(u), sum(u.v);
+---- 1
+4|2|14
+
+# The same keys through MATCH instead of OPTIONAL MATCH.
+-CASE MatchLambdaKeys
+-INSERT_STATEMENT_BLOCK SETUP_U
+-STATEMENT UNWIND range(0, 5) AS k MATCH (u:U) WHERE u.id = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([-1], y -> y + k), 1) - k RETURN count(*), sum(u.v);
+---- 1
+6|15
+-STATEMENT UNWIND range(0, 5) AS k MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([-1], y -> y + k), 1) - k RETURN count(*), sum(u.v);
+---- 1
+6|15
+-STATEMENT UNWIND range(9995, 10000) AS k MATCH (u:U) WHERE u.id = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([-1], y -> y + k), 1) - k RETURN count(*), sum(u.v);
+---- 1
+5|35
+-STATEMENT UNWIND range(9995, 10000) AS k MATCH (u:U) WHERE u.id2 = list_extract(list_transform([1], x -> x + k), 1) + list_extract(list_transform([-1], y -> y + k), 1) - k RETURN count(*), sum(u.v);
+---- 1
+5|35
+-STATEMENT UNWIND range(0, 5) AS k MATCH (u:U) WHERE u.id = list_extract(list_transform(list_transform([1, 2], x -> x + k), y -> y * 2), 2) RETURN count(*), sum(u.v);
+---- 1
+6|24
+-STATEMENT UNWIND range(0, 5) AS k MATCH (u:U) WHERE u.id2 = list_extract(list_transform(list_transform([1, 2], x -> x + k), y -> y * 2), 2) RETURN count(*), sum(u.v);
+---- 1
+6|24
+-STATEMENT UNWIND range(4996, 4999) AS k MATCH (u:U) WHERE u.id = list_extract(list_transform(list_transform([1, 2], x -> x + k), y -> y * 2), 2) RETURN count(*), sum(u.v);
+---- 1
+2|14
+-STATEMENT UNWIND range(4996, 4999) AS k MATCH (u:U) WHERE u.id2 = list_extract(list_transform(list_transform([1, 2], x -> x + k), y -> y * 2), 2) RETURN count(*), sum(u.v);
+---- 1
+2|14
