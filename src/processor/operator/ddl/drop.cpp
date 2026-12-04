@@ -305,6 +305,10 @@ void Drop::dropIndex(const main::ClientContext* context) {
         throw BinderException(
             std::format("Table {} is not a node table; cannot drop index.", dropInfo.name));
     }
+    auto* nodeTableEntry = tableEntry->ptrCast<NodeTableCatalogEntry>();
+    if (nodeTableEntry->isPartitioned() || nodeTableEntry->isPartitionChild()) {
+        throw BinderException("DROP INDEX is not supported on partitioned node tables yet.");
+    }
     auto tableID = tableEntry->getTableID();
     auto storageManager = storage::StorageManager::Get(*context);
     auto* nodeTable = storageManager->getTable(tableID)->ptrCast<storage::NodeTable>();

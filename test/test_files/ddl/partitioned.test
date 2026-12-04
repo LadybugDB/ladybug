@@ -363,3 +363,59 @@ L_p3
 -STATEMENT DROP TABLE L;
 ---- 1
 Table L has been dropped.
+
+-CASE PartitionedIndexRestrictions
+-STATEMENT CREATE NODE TABLE O (id INT64 PRIMARY KEY, g INT64) PARTITION BY HASH (id) PARTITIONS 4;
+---- 1
+Table O has been created.
+-STATEMENT CREATE (:O {id: 1, g: 10});
+---- ok
+# CREATE INDEX (ART and HASH, primary key and secondary column, IF NOT EXISTS) is rejected on both
+# the partitioned parent and its partitions rather than failing inside StorageManager::getTable.
+-STATEMENT CREATE ART INDEX o_g FOR (o:O) ON (o.g);
+---- error
+Binder exception: CREATE INDEX is not supported on partitioned node tables yet. Create the index on a non-partitioned table instead.
+-STATEMENT CREATE ART INDEX o_g1 FOR (o:O_p1) ON (o.g);
+---- error
+Binder exception: CREATE INDEX is not supported on partitioned node tables yet. Create the index on a non-partitioned table instead.
+-STATEMENT CREATE ART INDEX o_id FOR (o:O) ON (o.id);
+---- error
+Binder exception: CREATE INDEX is not supported on partitioned node tables yet. Create the index on a non-partitioned table instead.
+-STATEMENT CREATE ART INDEX o_id1 FOR (o:O_p1) ON (o.id);
+---- error
+Binder exception: CREATE INDEX is not supported on partitioned node tables yet. Create the index on a non-partitioned table instead.
+-STATEMENT CREATE HASH INDEX o_pk FOR (o:O) ON (o.id);
+---- error
+Binder exception: CREATE INDEX is not supported on partitioned node tables yet. Create the index on a non-partitioned table instead.
+-STATEMENT CREATE HASH INDEX o_pk1 FOR (o:O_p1) ON (o.id);
+---- error
+Binder exception: CREATE INDEX is not supported on partitioned node tables yet. Create the index on a non-partitioned table instead.
+-STATEMENT CREATE ART INDEX o_g IF NOT EXISTS FOR (o:O) ON (o.g);
+---- error
+Binder exception: CREATE INDEX is not supported on partitioned node tables yet. Create the index on a non-partitioned table instead.
+# DROP INDEX is rejected cleanly on both the parent and its partitions too.
+-STATEMENT DROP INDEX O._PK;
+---- error
+Binder exception: DROP INDEX is not supported on partitioned node tables yet.
+-STATEMENT DROP INDEX O_p1._PK;
+---- error
+Binder exception: DROP INDEX is not supported on partitioned node tables yet.
+-STATEMENT DROP INDEX IF EXISTS O.nonexistent;
+---- error
+Binder exception: DROP INDEX is not supported on partitioned node tables yet.
+-STATEMENT DROP INDEX IF EXISTS O_p1.nonexistent;
+---- error
+Binder exception: DROP INDEX is not supported on partitioned node tables yet.
+# Table remains intact and readable after rejected index DDL, with only partition _PK indexes.
+-STATEMENT CALL show_indexes() RETURN table_name, index_name ORDER BY table_name;
+---- 4
+O_p0|_PK
+O_p1|_PK
+O_p2|_PK
+O_p3|_PK
+-STATEMENT MATCH (o:O) RETURN o.id, o.g;
+---- 1
+1|10
+-STATEMENT DROP TABLE O;
+---- 1
+Table O has been dropped.
