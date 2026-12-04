@@ -111,9 +111,10 @@ namespace {
 
 struct UncommittedIndexInserter final : IndexScanHelper {
     UncommittedIndexInserter(row_idx_t startNodeOffset, NodeTable* table, Index* index,
-        visible_func isVisible)
+        const LocalNodeTable& localNodeTable, visible_func isVisible)
         : IndexScanHelper(table, index), startNodeOffset(startNodeOffset),
-          nodeIDVector(LogicalType::INTERNAL_ID()), isVisible(std::move(isVisible)) {}
+          localNodeTable(localNodeTable), nodeIDVector(LogicalType::INTERNAL_ID()),
+          isVisible(std::move(isVisible)) {}
 
     std::unique_ptr<NodeTableScanState> initScanState(const Transaction* transaction,
         DataChunk& dataChunk) override;
@@ -122,6 +123,7 @@ struct UncommittedIndexInserter final : IndexScanHelper {
         const std::vector<ValueVector*>& scannedVectors) override;
 
     row_idx_t startNodeOffset;
+    const LocalNodeTable& localNodeTable;
     ValueVector nodeIDVector;
     visible_func isVisible;
     std::unique_ptr<Index::InsertState> insertState;
@@ -168,12 +170,9 @@ std::unique_ptr<NodeTableScanState> UncommittedIndexInserter::initScanState(
     auto scanState = IndexScanHelper::initScanState(transaction, dataChunk);
     nodeIDVector.setState(dataChunk.state);
     scanState->source = TableScanSource::UNCOMMITTED;
-    // Local node groups hold the live columns packed, so map the index's storage columns.
-    // The table being committed keeps its local table until commit clears it.
-    auto* localTable = transaction->getLocalStorage()->getLocalTable(*table);
-    DASSERT(localTable != nullptr);
-    scanState->columnIDs =
-        localTable->cast<LocalNodeTable>().getLocalColumnIDs(scanState->columnIDs);
+    for (auto& columnID : scanState->columnIDs) {
+        columnID = localNodeTable.getLocalColumnID(columnID);
+    }
     return scanState;
 }
 
@@ -528,6 +527,9 @@ void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) 
     localTable->insert(transaction, insertState);
     UniqueConstraintChecker::recordInsert(transaction->getClientContext(), this,
         nodeInsertState.propertyVectors, nullptr, nullptr);
+    // LocalNodeTable::insert appended the property vectors as its columns, in order; it refuses
+    // vectors that don't match its columns, except during recovery.
+    const auto& localNodeTable = localTable->cast<LocalNodeTable>();
     for (auto i = 0u; i < indexes.size(); i++) {
         // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
         // and index->insert() would segfault. Such a holder has no catalog entry, so no
@@ -538,7 +540,8 @@ void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) 
         auto index = indexes[i].getIndex();
         std::vector<ValueVector*> indexedPropertyVectors;
         for (const auto columnID : index->getIndexInfo().columnIDs) {
-            indexedPropertyVectors.push_back(insertState.propertyVectors[columnID]);
+            indexedPropertyVectors.push_back(
+                insertState.propertyVectors[localNodeTable.getLocalColumnID(columnID)]);
         }
         index->insert(transaction, nodeInsertState.nodeIDVector, indexedPropertyVectors,
             *nodeInsertState.indexInsertStates[i]);
@@ -804,7 +807,7 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
             continue;
         }
         UncommittedIndexInserter indexInserter{startNodeOffset, this, index.getIndex(),
-            getVisibleFunc(transaction)};
+            localNodeTable, getVisibleFunc(transaction)};
         // We need to scan from local storage here because some tuples in local node groups might
         // have been deleted.
         scanIndexColumns(context, indexInserter, localNodeTable.getNodeGroups());
