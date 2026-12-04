@@ -1,5 +1,7 @@
 #include "storage/local_storage/local_node_table.h"
 
+#include <algorithm>
+
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "common/cast.h"
 #include "common/exception/message.h"
@@ -9,6 +11,7 @@
 #include "storage/index/hash_index.h"
 #include "storage/storage_utils.h"
 #include "storage/table/node_table.h"
+#include <format>
 
 using namespace lbug::common;
 using namespace lbug::transaction;
@@ -74,6 +77,14 @@ offset_t LocalNodeTable::validateUniquenessConstraint(const Transaction* transac
 
 bool LocalNodeTable::insert(Transaction* transaction, TableInsertState& insertState) {
     auto& nodeInsertState = insertState.constCast<NodeTableInsertState>();
+    // The vectors follow the current table entry, the columns the entry this table was built
+    // from; they differ after a DROP later in the transaction. Recovery skips the check: a build
+    // without it could commit such a transaction.
+    if (!transaction->isRecovery() && insertState.propertyVectors.size() != columnIDs.size()) {
+        throw RuntimeException(std::format("Cannot insert into table {}: its columns changed in "
+                                           "this transaction after rows were inserted into it.",
+            table.getTableName()));
+    }
     const auto nodeOffset = startOffset + nodeGroups.getNumTotalRows();
     DASSERT(nodeInsertState.pkVector.state->getSelVector().getSelSize() == 1);
     if (!hashIndex->insert(nodeInsertState.pkVector, nodeOffset,
@@ -117,6 +128,17 @@ bool LocalNodeTable::delete_(Transaction* transaction, TableDeleteState& deleteS
         StorageUtils::getQuotientRemainder(offset - startOffset, StorageConfig::NODE_GROUP_SIZE);
     const auto nodeGroup = nodeGroups.getNodeGroup(nodeGroupIdx);
     return nodeGroup->delete_(transaction, rowIdxInGroup);
+}
+
+column_id_t LocalNodeTable::getLocalColumnID(column_id_t storageColumnID) const {
+    const auto it = std::find(columnIDs.begin(), columnIDs.end(), storageColumnID);
+    if (it == columnIDs.end()) {
+        throw RuntimeException(
+            std::format("An index on table {} refers to column {}, which the "
+                        "table no longer has. Please drop and rebuild the index.",
+                table.getTableName(), storageColumnID));
+    }
+    return static_cast<column_id_t>(std::distance(columnIDs.begin(), it));
 }
 
 bool LocalNodeTable::addColumn(TableAddColumnState& addColumnState) {

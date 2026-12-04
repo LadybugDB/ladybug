@@ -732,3 +732,69 @@ x`y
 ---- 1
 2
 
+-CASE ArtIndexAfterAnEarlierColumnIsDropped
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, age INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT CREATE ART INDEX p_age FOR (p:P) ON (p.age);
+---- ok
+-STATEMENT ALTER TABLE P DROP name;
+---- ok
+-STATEMENT CREATE (:P {ID: 1, age: 42});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.age = 42 RETURN p.ID;
+---- 1
+1
+-STATEMENT ALTER TABLE P ADD extra INT64 DEFAULT 7;
+---- ok
+-STATEMENT CREATE (:P {ID: 2, age: 50, extra: 42});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.age = 50 RETURN p.ID;
+---- 1
+2
+-STATEMENT MATCH (p:P) WHERE p.age = 42 RETURN p.ID;
+---- 1
+1
+
+-CASE InsertAfterADropInTheSameTransaction
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, age INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT CREATE ART INDEX p_age FOR (p:P) ON (p.age);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:P {ID: 1, name: 'a', age: 42});
+---- ok
+-STATEMENT ALTER TABLE P DROP name;
+---- ok
+-STATEMENT CREATE (:P {ID: 2, age: 50});
+---- error
+Runtime exception: Cannot insert into table P: its columns changed in this transaction after rows were inserted into it.
+-STATEMENT MATCH (p:P) RETURN count(*);
+---- 1
+0
+
+# After the checkpoint renumbers the columns, the index keeps its old column id (#1422).
+-CASE ArtIndexOnARenumberedColumn
+-SKIP_IN_MEM
+-STATEMENT CREATE NODE TABLE P (ID INT64, name STRING, age INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT CREATE ART INDEX p_age FOR (p:P) ON (p.age);
+---- ok
+-STATEMENT CREATE (:P {ID: 1, name: 'a', age: 42});
+---- ok
+-STATEMENT ALTER TABLE P DROP name;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT CREATE (:P {ID: 2, age: 50});
+---- error
+Runtime exception: An index on table P refers to column 2, which the table no longer has. Please drop and rebuild the index.
+-STATEMENT DROP INDEX P.p_age;
+---- ok
+-STATEMENT CREATE ART INDEX p_age FOR (p:P) ON (p.age);
+---- ok
+-STATEMENT CREATE (:P {ID: 2, age: 50});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.age = 50 RETURN p.ID;
+---- 1
+2
