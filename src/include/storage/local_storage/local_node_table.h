@@ -41,10 +41,10 @@ public:
 
     TableStats getStats() const { return nodeGroups.getStats(); }
     const std::vector<common::column_id_t>& getColumnIDs() const { return columnIDs; }
-    // The local column holding each storage column, INVALID_COLUMN_ID where this table has none.
-    // Local columns are packed, while storage column ids keep a gap after a DROP.
-    std::vector<common::column_id_t> getLocalColumnIDs(
-        const std::vector<common::column_id_t>& storageColumnIDs) const;
+    // The local column holding an index's storage column; throws if this table has none. Local
+    // columns are packed, while storage column ids keep a gap after a DROP. Property columns
+    // only: ROW_IDX_COLUMN_ID throws too.
+    common::column_id_t getLocalColumnID(common::column_id_t storageColumnID) const;
     common::offset_t getStartOffset() const { return startOffset; }
     bool isVisible(const transaction::Transaction* transaction, common::offset_t offset) const;
 
