@@ -2,19 +2,23 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <functional>
 #include <optional>
 #include <unordered_set>
 
 #include "binder/expression/lambda_expression.h"
 #include "binder/expression/literal_expression.h"
+#include "binder/expression/parameter_expression.h"
 #include "binder/expression/property_expression.h"
 #include "binder/expression/scalar_function_expression.h"
 #include "binder/expression_visitor.h"
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/index_catalog_entry.h"
 #include "catalog/catalog_entry/table_catalog_entry.h"
+#include "common/data_chunk/data_chunk_state.h"
 #include "common/string_utils.h"
+#include "common/vector/value_vector.h"
 #include "function/arithmetic/vector_arithmetic_functions.h"
 #include "function/list/vector_list_functions.h"
 #include "function/sequence/sequence_functions.h"
@@ -34,7 +38,10 @@
 #include "planner/operator/logical_table_function_call.h"
 #include "planner/operator/operator_properties.h"
 #include "planner/operator/scan/logical_scan_node_table.h"
+#include "storage/buffer_manager/memory_manager.h"
 #include "storage/index/art_index.h"
+#include "storage/local_storage/local_storage.h"
+#include "storage/local_storage/local_table.h"
 #include "storage/storage_manager.h"
 #include "storage/table/columnar_node_table_base.h"
 #include "storage/table/node_table.h"
@@ -775,13 +782,177 @@ static bool isNodeProperty(const Expression& expression, const Expression& nodeI
     return property.getVariableName() == nodeID.constCast<PropertyExpression>().getVariableName();
 }
 
-static std::optional<std::pair<std::shared_ptr<Expression>, std::string>>
-popSecondaryARTEqualityComparison(PredicateSet& predicateSet, const Expression& nodeID,
-    table_id_t tableID, main::ClientContext* context, const std::string& dbName = {}) {
+// Returns the name of a secondary ART index on the property, or an empty string if none exists.
+static std::string getSecondaryARTIndexName(const PropertyExpression& property, table_id_t tableID,
+    main::ClientContext* context, const std::string& dbName) {
+    if (property.isPrimaryKey(tableID) || !property.hasProperty(tableID)) {
+        return {};
+    }
     auto [cat, sm] = main::DatabaseManager::resolveTableStorage(*context, tableID, dbName);
     auto transaction = transaction::Transaction::Get(*context);
     auto tableEntry = cat->getTableCatalogEntry(transaction, tableID);
+    // Bind-time property presence (hasProperty) can disagree with the catalog entry
+    // resolved here (e.g. ANY-graph tables share IDs with main-catalog tables and
+    // resolveTableStorage with an empty dbName prefers the main catalog). Never throw
+    // from the optimizer on that mismatch; skip the rewrite and keep scan + filter.
+    if (!tableEntry->containsProperty(property.getPropertyName())) {
+        return {};
+    }
+    const auto propertyID = tableEntry->getPropertyID(property.getPropertyName());
     auto* table = sm->getTable(tableID)->ptrCast<NodeTable>();
+    for (auto* indexEntry : cat->getIndexEntries(transaction, tableID)) {
+        if (!indexEntry->containsPropertyID(propertyID) ||
+            !StringUtils::caseInsensitiveEquals(indexEntry->getIndexType(),
+                ArtPrimaryKeyIndex::getIndexType().typeName)) {
+            continue;
+        }
+        auto index = table->getIndex(indexEntry->getIndexName());
+        if (!index.has_value() || index.value()->isPrimary()) {
+            continue;
+        }
+        return indexEntry->getIndexName();
+    }
+    return {};
+}
+
+static const TableStats* getStorageStats(const CardinalityEstimator* cardinalityEstimator,
+    table_id_t tableID) {
+    if (cardinalityEstimator == nullptr) {
+        return nullptr;
+    }
+    auto* stats = cardinalityEstimator->getTableStats(tableID);
+    return stats != nullptr && stats->storageStats.has_value() ? &*stats->storageStats : nullptr;
+}
+
+double FilterPushDownOptimizer::estimateScanCost(double numRows, double rowCost) const {
+    const auto numThreads = std::max<uint64_t>(1, context->getClientConfig()->numThreads);
+    return PlannerKnobs::SCAN_STARTUP_COST + numRows * rowCost / static_cast<double>(numThreads);
+}
+
+static double getARTLookupCost(double numRows) {
+    return PlannerKnobs::ART_INDEX_LEVEL_COST * std::log2(std::max(2.0, numRows));
+}
+
+bool FilterPushDownOptimizer::isPrimaryKeyLookupCheaper(table_id_t tableID, bool isHashIndex,
+    uint64_t numKeys, bool isBaked) const {
+    auto* stats = getStorageStats(cardinalityEstimator, tableID);
+    if (stats == nullptr) {
+        return true;
+    }
+    const auto numRows = static_cast<double>(stats->getTableCard());
+    const auto keys = static_cast<double>(numKeys);
+    const auto keyCost =
+        isHashIndex ? PlannerKnobs::HASH_INDEX_KEY_LOOKUP_COST : getARTLookupCost(numRows);
+    const auto indexCost = keys * (keyCost + PlannerKnobs::INDEX_ROW_FETCH_COST) +
+                           (isBaked ? PlannerKnobs::REPLAN_COST : 0);
+    // The scan sorts the list and binary-searches it for each row.
+    const auto scanCost =
+        estimateScanCost(numRows, PlannerKnobs::IN_LIST_SCAN_ROW_COST +
+                                      PlannerKnobs::IN_LIST_SCAN_PROBE_COST * std::log2(keys + 1)) +
+        keys * PlannerKnobs::IN_LIST_SCAN_KEY_COST;
+    return indexCost < scanCost;
+}
+
+// A parameter, or a cast of one.
+static bool isParameter(const Expression& expression) {
+    if (expression.expressionType == ExpressionType::FUNCTION && expression.getNumChildren() > 0) {
+        return isParameter(*expression.getChild(0));
+    }
+    return expression.expressionType == ExpressionType::PARAMETER;
+}
+
+// Number of keys in a constant key list: a literal, a parameter, or a cast of either.
+static uint64_t getNumKeys(const Expression& keys) {
+    if (keys.expressionType == ExpressionType::FUNCTION) {
+        return getNumKeys(*keys.getChild(0));
+    }
+    if (keys.expressionType != ExpressionType::LITERAL &&
+        keys.expressionType != ExpressionType::PARAMETER) {
+        return 1;
+    }
+    const auto value = keys.expressionType == ExpressionType::LITERAL ?
+                           keys.constCast<LiteralExpression>().getValue() :
+                           keys.constCast<ParameterExpression>().getValue();
+    return value.getDataType().getLogicalTypeID() == LogicalTypeID::LIST ? value.getChildrenSize() :
+                                                                           1;
+}
+
+// The index-or-scan choice for a rewritten key list depends on its size, so a plan that took the
+// index can't be reused for other values of a parameter in the list.
+static void markParameterBakedIntoPlan(const Expression& keys) {
+    if (keys.expressionType == ExpressionType::PARAMETER) {
+        keys.constCast<ParameterExpression>().markBakedIntoPlan();
+    } else if (keys.expressionType == ExpressionType::FUNCTION && keys.getNumChildren() > 0) {
+        markParameterBakedIntoPlan(*keys.getChild(0));
+    }
+}
+
+// The number of index entries under a literal key, or nullopt for any other key.
+static std::optional<uint64_t> countLiteralKeyEntries(ArtPrimaryKeyIndex& index,
+    const Expression& key, const LogicalType& keyType, MemoryManager* memoryManager) {
+    if (key.expressionType != ExpressionType::LITERAL) {
+        return std::nullopt;
+    }
+    const auto& value = key.constCast<LiteralExpression>().getValue();
+    if (value.getDataType() != keyType) {
+        return std::nullopt;
+    }
+    if (value.isNull()) {
+        return 0;
+    }
+    ValueVector keyVector(keyType.copy(), memoryManager);
+    keyVector.state = DataChunkState::getSingleValueDataChunkState();
+    keyVector.copyFromValue(0, value);
+    return index.countKey(&keyVector, 0);
+}
+
+bool FilterPushDownOptimizer::isSecondaryARTLookupCheaper(table_id_t tableID,
+    const std::string& dbName, const PropertyExpression& property, const std::string& indexName,
+    const Expression& key) const {
+    auto* stats = getStorageStats(cardinalityEstimator, tableID);
+    if (stats == nullptr) {
+        return true;
+    }
+    const auto numRows = static_cast<double>(stats->getTableCard());
+    auto* sm = main::DatabaseManager::resolveTableStorage(*context, tableID, dbName).second;
+    auto index = sm->getTable(tableID)->ptrCast<NodeTable>()->getIndex(indexName);
+    if (!index.has_value()) {
+        return true;
+    }
+    auto& artIndex = index.value()->cast<ArtPrimaryKeyIndex>();
+    // A literal key is counted in the index: a per-key average misjudges hot keys and columns
+    // whose distinct-value estimate is stale.
+    double numMatchedRows = 0;
+    if (const auto numEntries = countLiteralKeyEntries(artIndex, key, property.getDataType(),
+            MemoryManager::Get(*context))) {
+        numMatchedRows = static_cast<double>(*numEntries);
+    } else {
+        const auto numDistinct = stats->getNumDistinctValues(artIndex.getIndexInfo().columnIDs[0]);
+        if (numDistinct == 0) {
+            return true;
+        }
+        numMatchedRows = std::max(1.0, numRows / static_cast<double>(numDistinct));
+    }
+    numMatchedRows = std::min(numRows, numMatchedRows);
+    // The ART index lacks this transaction's inserts, so each lookup also checks all of the
+    // transaction's uncommitted rows.
+    double numUncommittedRows = 0;
+    if (auto* localStorage = transaction::Transaction::Get(*context)->getLocalStorage()) {
+        if (auto* localTable = localStorage->getLocalTable(tableID)) {
+            numUncommittedRows = static_cast<double>(localTable->getNumTotalRows());
+        }
+    }
+    const auto indexCost = getARTLookupCost(numRows) +
+                           numMatchedRows * PlannerKnobs::INDEX_ROW_FETCH_COST +
+                           numUncommittedRows * PlannerKnobs::UNCOMMITTED_ROW_MATCH_COST;
+    return indexCost < estimateScanCost(numRows, PlannerKnobs::SCAN_ROW_COST);
+}
+
+static std::optional<std::pair<std::shared_ptr<Expression>, std::string>>
+popSecondaryARTEqualityComparison(PredicateSet& predicateSet, const Expression& nodeID,
+    table_id_t tableID, main::ClientContext* context, const std::string& dbName,
+    const std::function<bool(const PropertyExpression&, const Expression&, const std::string&)>&
+        isIndexCheaper) {
     for (auto i = 0u; i < predicateSet.equalityPredicates.size(); ++i) {
         auto predicate = predicateSet.equalityPredicates[i];
         auto lhs = predicate->getChild(0);
@@ -793,30 +964,12 @@ popSecondaryARTEqualityComparison(PredicateSet& predicateSet, const Expression& 
             continue;
         }
         auto& property = lhs->constCast<PropertyExpression>();
-        if (property.isPrimaryKey(tableID) || !property.hasProperty(tableID)) {
+        auto indexName = getSecondaryARTIndexName(property, tableID, context, dbName);
+        if (indexName.empty() || !isIndexCheaper(property, *rhs, indexName)) {
             continue;
         }
-        // Bind-time property presence (hasProperty) can disagree with the catalog entry
-        // resolved here (e.g. ANY-graph tables share IDs with main-catalog tables and
-        // resolveTableStorage with an empty dbName prefers the main catalog). Never throw
-        // from the optimizer on that mismatch; skip the rewrite and keep scan + filter.
-        if (!tableEntry->containsProperty(property.getPropertyName())) {
-            continue;
-        }
-        const auto propertyID = tableEntry->getPropertyID(property.getPropertyName());
-        for (auto* indexEntry : cat->getIndexEntries(transaction, tableID)) {
-            if (!indexEntry->containsPropertyID(propertyID) ||
-                !StringUtils::caseInsensitiveEquals(indexEntry->getIndexType(),
-                    ArtPrimaryKeyIndex::getIndexType().typeName)) {
-                continue;
-            }
-            auto index = table->getIndex(indexEntry->getIndexName());
-            if (!index.has_value() || index.value()->isPrimary()) {
-                continue;
-            }
-            predicateSet.equalityPredicates.erase(predicateSet.equalityPredicates.begin() + i);
-            return std::make_pair(rhs, indexEntry->getIndexName());
-        }
+        predicateSet.equalityPredicates.erase(predicateSet.equalityPredicates.begin() + i);
+        return std::make_pair(rhs, indexName);
     }
     return std::nullopt;
 }
@@ -837,10 +990,11 @@ static bool hasFloatingPointKey(const PropertyExpression& property) {
     return type == PhysicalTypeID::FLOAT || type == PhysicalTypeID::DOUBLE;
 }
 
-// Pops `n.property IN <constant list>` for a property accepted by canUseIndex and returns the
+// Pops `n.property IN <constant list>` for which canUseIndex(property, list) holds and returns the
 // list. The list must already have the property's type, so its elements are usable as index keys.
 static std::shared_ptr<Expression> popInListComparison(PredicateSet& predicateSet,
-    const Expression& nodeID, const std::function<bool(const PropertyExpression&)>& canUseIndex) {
+    const Expression& nodeID,
+    const std::function<bool(const PropertyExpression&, const Expression&)>& canUseIndex) {
     auto& predicates = predicateSet.nonEqualityPredicates;
     for (auto i = 0u; i < predicates.size(); ++i) {
         if (!isListContains(*predicates[i])) {
@@ -851,7 +1005,7 @@ static std::shared_ptr<Expression> popInListComparison(PredicateSet& predicateSe
         if (!isNodeProperty(*element, nodeID) || !isConstantExpression(list) ||
             list->getDataType().getLogicalTypeID() != LogicalTypeID::LIST ||
             ListType::getChildType(list->getDataType()) != element->getDataType() ||
-            !canUseIndex(element->constCast<PropertyExpression>())) {
+            !canUseIndex(element->constCast<PropertyExpression>(), *list)) {
             continue;
         }
         predicates.erase(predicates.begin() + i);
@@ -883,9 +1037,16 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         auto [cat, sm] = main::DatabaseManager::resolveTableStorage(*context, id, dbName);
         return sm->getTable(id)->ptrCast<storage::NodeTable>();
     };
+    std::string dbName;
+    // Set when the cost guard turns down a secondary `=` lookup: a FLOAT or DOUBLE equality after
+    // it then stays a filter, as on main, since its lookup could return NaN rows (see
+    // hasFloatingPointKey).
+    bool rejectedIndexLookup = false;
     if (tableIDs.size() == 1) {
         primaryKeyEqualityComparison =
             predicateSet.popNodePKEqualityComparison(*nodeID, tableIDs[0]);
+        auto dbIt = dbMap.find(tableIDs[0]);
+        dbName = dbIt != dbMap.end() ? dbIt->second : std::string{};
     }
     if (primaryKeyEqualityComparison != nullptr) { // Try rewrite index scan
         auto* table = getResolvedTable(tableIDs[0]);
@@ -910,11 +1071,16 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         if (pkIndex != nullptr && dynamic_cast<storage::ColumnarNodeTableBase*>(table) == nullptr) {
             const auto isHashIndex = pkIndex->getIndexInfo().indexType !=
                                      storage::ArtPrimaryKeyIndex::getIndexType().typeName;
-            primaryKeyList =
-                popInListComparison(predicateSet, *nodeID, [&](const PropertyExpression& property) {
+            primaryKeyList = popInListComparison(predicateSet, *nodeID,
+                [&](const PropertyExpression& property, const Expression& list) {
                     return property.isPrimaryKey(tableIDs[0]) &&
-                           (isHashIndex || !hasFloatingPointKey(property));
+                           (isHashIndex || !hasFloatingPointKey(property)) &&
+                           isPrimaryKeyLookupCheaper(tableIDs[0], isHashIndex, getNumKeys(list),
+                               isParameter(list));
                 });
+            if (primaryKeyList != nullptr) {
+                markParameterBakedIntoPlan(*primaryKeyList);
+            }
         }
         if (primaryKeyList != nullptr) {
             scan.setScanType(LogicalScanNodeTableType::PRIMARY_KEY_SCAN);
@@ -935,10 +1101,19 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         }
     }
     if (scan.getScanType() == LogicalScanNodeTableType::SCAN && tableIDs.size() == 1) {
-        auto dbIt = dbMap.find(tableIDs[0]);
-        auto dbName = dbIt != dbMap.end() ? dbIt->second : std::string{};
-        auto secondaryIndexComparison =
-            popSecondaryARTEqualityComparison(predicateSet, *nodeID, tableIDs[0], context, dbName);
+        auto secondaryIndexComparison = popSecondaryARTEqualityComparison(predicateSet, *nodeID,
+            tableIDs[0], context, dbName,
+            [&](const PropertyExpression& property, const Expression& key,
+                const std::string& indexName) {
+                if (hasFloatingPointKey(property)) {
+                    return !rejectedIndexLookup;
+                }
+                if (isSecondaryARTLookupCheaper(tableIDs[0], dbName, property, indexName, key)) {
+                    return true;
+                }
+                rejectedIndexLookup = true;
+                return false;
+            });
         if (secondaryIndexComparison.has_value()) {
             scan.setScanType(LogicalScanNodeTableType::SECONDARY_INDEX_SCAN);
             scan.setExtraInfo(std::make_unique<SecondaryIndexScanInfo>(
