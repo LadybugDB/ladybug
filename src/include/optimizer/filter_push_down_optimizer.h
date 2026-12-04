@@ -6,6 +6,9 @@ namespace lbug {
 namespace main {
 class ClientContext;
 }
+namespace binder {
+class PropertyExpression;
+} // namespace binder
 namespace planner {
 class CardinalityEstimator;
 class LogicalScanNodeTable;
@@ -116,6 +119,18 @@ private:
 
     std::shared_ptr<planner::LogicalOperator> visitChildren(
         const std::shared_ptr<planner::LogicalOperator>& op);
+
+    // Whether looking up numKeys keys in the primary key is estimated to be cheaper than scanning
+    // the table; isBaked adds planning the statement again for each execution. Without statistics
+    // the index is assumed cheaper.
+    bool isPrimaryKeyLookupCheaper(common::table_id_t tableID, bool isHashIndex, uint64_t numKeys,
+        bool isBaked) const;
+    // key is the equality operand; a literal key is counted in the index.
+    bool isSecondaryARTLookupCheaper(common::table_id_t tableID, const std::string& dbName,
+        const binder::PropertyExpression& property, const std::string& indexName,
+        const binder::Expression& key) const;
+    // A scan that filters each row at rowCost.
+    double estimateScanCost(double numRows, double rowCost) const;
 
 private:
     PredicateSet predicateSet;
