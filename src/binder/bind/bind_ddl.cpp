@@ -577,6 +577,12 @@ std::unique_ptr<BoundStatement> Binder::bindCreateIndex(const Statement& stateme
     if (!nodeTableEntry->getStorage().empty()) {
         throw BinderException("CREATE INDEX is only supported on native node tables.");
     }
+    // A partitioned parent holds no physical storage, and each partition owns its own
+    // StorageManager in PartitionStorageRegistry, so CreateIndex cannot target either yet.
+    if (nodeTableEntry->isPartitioned() || nodeTableEntry->isPartitionChild()) {
+        throw BinderException("CREATE INDEX is not supported on partitioned node tables yet. "
+                              "Create the index on a non-partitioned table instead.");
+    }
     const auto isPrimaryIndex =
         StringUtils::caseInsensitiveEquals(nodeTableEntry->getPrimaryKeyName(), info.propertyName);
     const auto isArtIndex = StringUtils::caseInsensitiveEquals(indexType,
