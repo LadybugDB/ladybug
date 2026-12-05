@@ -262,6 +262,8 @@ public:
         NodeGroupScanState& nodeGroupScanState, common::sel_t posInOutput) const;
     bool delete_(const transaction::Transaction* transaction, CSRNodeGroupScanSource source,
         common::row_idx_t rowIdxInGroup);
+    bool isCommittedRowDeleted(const transaction::Transaction* transaction,
+        CSRNodeGroupScanSource source, common::row_idx_t rowIdxInGroup) const;
 
     void addColumn(TableAddColumnState& addColumnState, PageAllocator* pageAllocator,
         ColumnStats* newColumnStats) override;

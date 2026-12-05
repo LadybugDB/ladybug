@@ -5,7 +5,9 @@
 #include "common/types/types.h"
 #include "storage/storage_manager.h"
 #include "storage/table/rel_table.h"
+#include "storage/table/rel_table_data.h"
 #include "storage/table/table.h"
+#include "transaction/transaction.h"
 #include <format>
 
 namespace lbug {
@@ -137,6 +139,58 @@ TEST_F(RelDeleteTest, RelDetachDeleteStudyAt) {
         EXPECT_EQ(2, tup->getValue(0)->getValue<int64_t>());
         EXPECT_EQ(1, tup->getValue(1)->getValue<int64_t>());
     }
+}
+
+class RelRowLookupTest : public PrivateApiTest {};
+
+// A committed rel deleted after its nodes' rel lists were cached stays in the cache, so a later
+// lookup in the same transaction must re-check that the row is still visible. Cypher can't tell:
+// executors ignore whether the update found its row. Passes on a build without the cache, whose
+// scan skips deleted rows; fails if the cache's visibility check is removed.
+TEST_F(RelRowLookupTest, UpdateMissesRelDeletedAfterListsWereCached) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE REL TABLE K(FROM P TO P, since INT64)")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:P {id: 1}), (:P {id: 2})")->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (a:P {id: 1}), (b:P {id: 2}) UNWIND range(1, 3000) AS i "
+                            "CREATE (a)-[:K {since: i}]->(b)")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION")->isSuccess());
+    // Updating every rel caches both nodes' lists.
+    ASSERT_TRUE(conn->query("MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) SET r.since = 0")->isSuccess());
+    auto result =
+        conn->query("MATCH (a:P {id: 1})-[r:K]->(b:P {id: 2}) RETURN id(a), id(b), id(r) LIMIT 1");
+    ASSERT_EQ(1, result->getNumTuples());
+    const auto tuple = result->getNext();
+
+    const auto transaction = transaction::Transaction::Get(*conn->getClientContext());
+    const auto& relGroupEntry = database->getCatalog()
+                                    ->getTableCatalogEntry(transaction, "K")
+                                    ->constCast<catalog::RelGroupCatalogEntry>();
+    auto& relTable = storage::StorageManager::Get(*conn->getClientContext())
+                         ->getTable(relGroupEntry.getRelEntryInfos()[0].oid)
+                         ->cast<storage::RelTable>();
+    const auto state = std::make_shared<common::DataChunkState>();
+    state->getSelVectorUnsafe().setSelSize(1);
+    common::ValueVector srcNodeIDVector(common::LogicalType::INTERNAL_ID());
+    common::ValueVector dstNodeIDVector(common::LogicalType::INTERNAL_ID());
+    common::ValueVector relIDVector(common::LogicalType::INTERNAL_ID());
+    common::ValueVector propertyVector(common::LogicalType::INT64());
+    for (auto* vector : {&srcNodeIDVector, &dstNodeIDVector, &relIDVector, &propertyVector}) {
+        vector->setState(state);
+    }
+    srcNodeIDVector.setValue(0, tuple->getValue(0)->getValue<common::internalID_t>());
+    dstNodeIDVector.setValue(0, tuple->getValue(1)->getValue<common::internalID_t>());
+    relIDVector.setValue(0, tuple->getValue(2)->getValue<common::internalID_t>());
+    propertyVector.setValue<int64_t>(0, 7);
+
+    storage::RelTableDeleteState deleteState{srcNodeIDVector, dstNodeIDVector, relIDVector};
+    ASSERT_TRUE(relTable.delete_(transaction, deleteState));
+    const auto columnID = relGroupEntry.getColumnID("since");
+    EXPECT_FALSE(relTable.getDirectedTableData(common::RelDataDirection::FWD)
+                     ->update(transaction, srcNodeIDVector, relIDVector, columnID, propertyVector));
+    EXPECT_FALSE(relTable.getDirectedTableData(common::RelDataDirection::BWD)
+                     ->update(transaction, dstNodeIDVector, relIDVector, columnID, propertyVector));
+    ASSERT_TRUE(conn->query("COMMIT")->isSuccess());
 }
 
 } // namespace testing
