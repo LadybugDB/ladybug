@@ -43,10 +43,12 @@ struct LBUG_API RelTableScanState : TableScanState {
     // nodeIDVector) of the bound nodes that belong to it. Empty when the batch is covered by
     // a single node group (the common case).
     std::vector<std::pair<NodeGroup*, std::vector<common::sel_t>>> boundNodeGroupPlan;
-    // All bound node positions of the current batch. Only populated for multi-group
-    // batches, so cachedBoundNodeSelVector can be restored to the full batch once all node
-    // groups have been scanned (the local/uncommitted scan and downstream resume paths
-    // iterate over the full batch).
+    // All bound node positions of the current batch, so cachedBoundNodeSelVector can be
+    // restored to the full batch. Native tables populate it only for multi-group batches and
+    // restore it once all node groups have been scanned (the local/uncommitted scan and
+    // downstream resume paths iterate over the full batch); they leave it populated. Columnar
+    // tables populate it while they scan a batch's repeated bound nodes in rounds, and restore
+    // and clear it when the rounds end.
     std::vector<common::sel_t> allBoundNodePositions;
     // Reusable workspace for RelTable::initScanState: the batch's bound-node positions
     // (copied from the input selection vector, then sorted by node offset). Kept on the

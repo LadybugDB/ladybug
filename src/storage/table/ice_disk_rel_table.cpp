@@ -80,6 +80,10 @@ void IceDiskRelTable::initScanState(Transaction* transaction, TableScanState& sc
     // state, and multi-rel scans only share one backend's state when that backend covers the
     // columnar tables in the scan (see ColumnarTableHooks::supportsMixedColumnarScan).
     auto& iceDiskScanState = scanState.cast<ColumnarRelTableScanState>();
+    if (resetCachedBoundNodeSelVec) {
+        // A new batch; a scan stopped mid-round may have left the previous one here.
+        iceDiskScanState.allBoundNodePositions.clear();
+    }
 
     // The scan state is shared across all rel tables in a multi-rel scan, so the readers
     // must follow the current table: re-open them whenever the scan switches to a table
@@ -113,11 +117,15 @@ void IceDiskRelTable::initScanState(Transaction* transaction, TableScanState& sc
 
     // Create a set of bound node IDs for fast lookup
     std::unordered_map<common::offset_t, common::sel_t> boundNodeOffsets;
+    iceDiskScanState.deferredBoundNodePositions.clear();
     for (size_t i = 0; i < iceDiskScanState.cachedBoundNodeSelVector.getSelSize(); ++i) {
         common::sel_t boundNodeIdx = iceDiskScanState.cachedBoundNodeSelVector[i];
         const auto boundNodeID = iceDiskScanState.nodeIDVector->getValue<nodeID_t>(boundNodeIdx);
-        boundNodeOffsets.insert({boundNodeID.offset, boundNodeIdx});
+        if (!boundNodeOffsets.insert({boundNodeID.offset, boundNodeIdx}).second) {
+            iceDiskScanState.deferredBoundNodePositions.push_back(boundNodeIdx);
+        }
     }
+    removeDeferredBoundNodes(iceDiskScanState);
 
     iceDiskScanState.reset(std::move(boundNodeOffsets));
 
@@ -256,15 +264,11 @@ void IceDiskRelTable::loadIndptrData(Transaction* transaction) const {
 }
 
 bool IceDiskRelTable::scanInternal(Transaction* transaction, TableScanState& scanState) {
-    if (scanState.source == TableScanSource::NONE) {
-        return false;
-    }
     auto& iceDiskScanState = scanState.cast<ColumnarRelTableScanState>();
-
-    if (layout == IceDiskRelTableLayout::FLAT) {
-        return scanFlat(transaction, iceDiskScanState);
-    }
-    return scanCSR(transaction, iceDiskScanState);
+    return scanBoundNodeRounds(transaction, scanState, [&] {
+        return layout == IceDiskRelTableLayout::FLAT ? scanFlat(transaction, iceDiskScanState) :
+                                                       scanCSR(transaction, iceDiskScanState);
+    });
 }
 
 bool IceDiskRelTable::scanCSR(Transaction* transaction,
