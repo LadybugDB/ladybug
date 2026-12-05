@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "common/assert.h"
+#include "common/enums/rel_direction.h"
 #include "common/exception/runtime.h"
 #include "main/client_context.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -120,6 +121,15 @@ std::vector<std::pair<offset_t, row_idx_t>> ColumnarRelTableBase::getTopKDegrees
 RelDegreeSummary ColumnarRelTableBase::getDegreeSummary(const Transaction* transaction,
     RelDataDirection direction) {
     auto entries = getAllDegreeEntries(transaction, direction);
+    // Rows with no degree entries mean the format keeps no degrees for this direction (a CSR
+    // sorted by source has none for BWD, a flat layout none at all). An empty summary would
+    // read as "at most one edge per node", so throw and let the planner fall back to schema
+    // stats.
+    if (entries.empty() && getTotalRowCount(transaction) > 0) {
+        throw RuntimeException("Degree data is not available for the " +
+                               RelDirectionUtils::relDirectionToString(direction) +
+                               " direction of " + relGroupEntry->getName());
+    }
     RelDegreeSummary summary;
     summary.numActiveBoundNodes = entries.size();
     for (const auto& [_, degree] : entries) {

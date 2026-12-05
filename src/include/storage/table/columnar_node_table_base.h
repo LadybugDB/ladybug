@@ -68,6 +68,10 @@ public:
 
     common::row_idx_t getNumTotalRows(const transaction::Transaction* transaction) override;
 
+    // The rows live outside the native node groups, so only the cardinality is known; column
+    // statistics stay empty.
+    TableStats getStats(const transaction::Transaction* transaction) const override;
+
 protected:
     const catalog::NodeTableCatalogEntry* nodeTableCatalogEntry;
     mutable std::unique_ptr<ColumnarNodeTableScanSharedState> tableScanSharedState;

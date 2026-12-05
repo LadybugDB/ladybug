@@ -304,7 +304,7 @@ public:
         return nodeGroups->getNodeGroupNoLock(nodeGroupIdx);
     }
 
-    TableStats getStats(const transaction::Transaction* transaction) const;
+    virtual TableStats getStats(const transaction::Transaction* transaction) const;
     // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
     void mergeStats(const std::vector<common::column_id_t>& columnIDs, const TableStats& stats) {
         nodeGroups->mergeStats(columnIDs, stats);

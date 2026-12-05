@@ -449,6 +449,8 @@ TEST_F(ArrowCsrRelTableTest, TwoHopServesRepeatedBoundNodes) {
     };
     checkTwoHop("MATCH (a:csr_person)-[r1:csr_knows]->(b:csr_person)-[r2:csr_knows]->"
                 "(c:csr_person {id: 3}) RETURN r1.weight, r2.weight ORDER BY r1.weight, r2.weight");
+    checkTwoHop("MATCH (a:csr_person {id: 0})-[r1:csr_knows]->(b:csr_person)-[r2:csr_knows]->"
+                "(c:csr_person) RETURN r1.weight, r2.weight ORDER BY r1.weight, r2.weight");
 }
 
 // Regression test for #1527: primary key match over Arrow CSR rel table must not return node 0's

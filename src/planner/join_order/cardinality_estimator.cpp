@@ -324,7 +324,14 @@ static std::optional<cardinality_t> getPropertyNumDistinct(main::ClientContext* 
         auto columnID = entry->getColumnID(prop.getPropertyName());
         if (columnID != INVALID_COLUMN_ID && columnID != ROW_IDX_COLUMN_ID) {
             auto& stats = tableStats.at(tableID).storageStats.value();
-            return atLeastOne(stats.getNumDistinctValues(columnID));
+            const auto numDistinct = stats.getNumDistinctValues(columnID);
+            // Zero means the column keeps no statistics (nested types, columnar tables); nulls
+            // count as a value. Treating it as one distinct value would make every equality
+            // filter keep all rows, so let the caller use its default instead.
+            if (numDistinct == 0) {
+                return {};
+            }
+            return numDistinct;
         }
     }
     return {};
