@@ -9,6 +9,7 @@
 #include "graph_test/private_graph_test.h"
 #include "gtest/gtest.h"
 #include "storage/table/arrow_table_support.h"
+#include "test_helper/test_helper.h"
 
 using namespace lbug;
 
@@ -671,6 +672,58 @@ TEST_F(ArrowRelTableTest, MultiBatchArrowRelTableBwdScan) {
         "MATCH (:arrow_rel_person)<-[:arrow_rel_knows]-(:arrow_rel_person) RETURN count(*)");
     ASSERT_TRUE(countResult->isSuccess()) << countResult->getErrorMessage();
     ASSERT_EQ(countResult->getNext()->getValue(0)->getValue<int64_t>(), 3);
+}
+
+// The second extend of a two-hop chain reads one b per first-hop edge, so the parallel edges 0->1
+// and 1->3 repeat b in its batch of bound nodes. Every repeat must get its rows.
+TEST_F(ArrowRelTableTest, TwoHopServesRepeatedBoundNodes) {
+    {
+        ArrowSchemaWrapper schema;
+        createStructSchema(&schema, 1);
+        createSchema<int64_t>(schema.children[0], "id");
+        std::vector<int64_t> ids = {0, 1, 2, 3};
+        std::vector<ArrowArrayWrapper> batches;
+        batches.push_back(createStructArray(4, {[&](ArrowArray* a) { createInt64Array(a, ids); }}));
+        auto r = ArrowTableSupport::createViewFromArrowTable(*conn, "rb_node", std::move(schema),
+            std::move(batches));
+        ASSERT_TRUE(r.queryResult->isSuccess()) << r.queryResult->getErrorMessage();
+    }
+    {
+        ArrowSchemaWrapper schema;
+        createStructSchema(&schema, 3);
+        createSchema<int64_t>(schema.children[0], "from");
+        createSchema<int64_t>(schema.children[1], "to");
+        createSchema<int64_t>(schema.children[2], "weight");
+        std::vector<int64_t> from = {0, 0, 0, 1, 1, 2};
+        std::vector<int64_t> to = {1, 1, 2, 3, 3, 3};
+        std::vector<int64_t> w = {1, 2, 3, 4, 5, 6};
+        std::vector<ArrowArrayWrapper> batches;
+        batches.push_back(
+            createStructArray(6, {[&](ArrowArray* a) { createInt64Array(a, from); },
+                                     [&](ArrowArray* a) { createInt64Array(a, to); },
+                                     [&](ArrowArray* a) { createInt64Array(a, w); }}));
+        auto r = ArrowTableSupport::createRelTableFromArrowTable(*conn, "rb_edge", "rb_node",
+            "rb_node", std::move(schema), std::move(batches));
+        ASSERT_TRUE(r.queryResult->isSuccess()) << r.queryResult->getErrorMessage();
+    }
+
+    const std::vector<std::string> expected{"1|4", "1|5", "2|4", "2|5", "3|6"};
+    auto checkTwoHop = [&](const std::string& query) {
+        // Without a hash join the extends chain, so the second reads the first one's output.
+        const auto plan = conn->query("EXPLAIN LOGICAL " + query)->toString();
+        EXPECT_NE(plan.find("EXTEND"), std::string::npos) << plan;
+        EXPECT_EQ(plan.find("HASH_JOIN"), std::string::npos) << plan;
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(
+            lbug::testing::TestHelper::convertResultToString(*result, true /* checkOutputOrder */),
+            expected)
+            << query;
+    };
+    checkTwoHop("MATCH (a:rb_node {id: 0})-[r1:rb_edge]->(b:rb_node)-[r2:rb_edge]->(c:rb_node) "
+                "RETURN r1.weight, r2.weight ORDER BY r1.weight, r2.weight");
+    checkTwoHop("MATCH (a:rb_node)-[r1:rb_edge]->(b:rb_node)-[r2:rb_edge]->(c:rb_node {id: 3}) "
+                "RETURN r1.weight, r2.weight ORDER BY r1.weight, r2.weight");
 }
 
 TEST_F(ArrowRelTableTest, LargeBatchArrowRelTable) {

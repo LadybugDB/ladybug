@@ -15,5 +15,11 @@ common::row_idx_t ColumnarNodeTableBase::getNumTotalRows(const Transaction* tran
     return getTotalRowCount(transaction);
 }
 
+TableStats ColumnarNodeTableBase::getStats(const Transaction* transaction) const {
+    auto stats = NodeTable::getStats(transaction);
+    stats.incrementCardinality(getTotalRowCount(transaction));
+    return stats;
+}
+
 } // namespace storage
 } // namespace lbug
