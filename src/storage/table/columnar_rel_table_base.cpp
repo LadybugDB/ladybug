@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "common/assert.h"
 #include "common/exception/runtime.h"
 #include "main/client_context.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -56,6 +57,44 @@ void ColumnarRelTableScanState::reloadCachedBatchData(Transaction* transaction) 
 
 common::row_idx_t ColumnarRelTableBase::getNumTotalRows(const Transaction* transaction) {
     return getTotalRowCount(transaction);
+}
+
+void ColumnarRelTableBase::removeDeferredBoundNodes(ColumnarRelTableScanState& scanState) {
+    const auto& deferred = scanState.deferredBoundNodePositions;
+    if (deferred.empty()) {
+        return;
+    }
+    const auto& selVector = scanState.cachedBoundNodeSelVector;
+    // A non-empty vector already holds this batch: saved by an earlier round, or left by a native
+    // multi-group scan of the same batch in a multi-rel scan.
+    const auto saveFullBatch = scanState.allBoundNodePositions.empty();
+    std::vector<sel_t> kept;
+    auto nextDeferred = 0u;
+    for (auto i = 0u; i < selVector.getSelSize(); ++i) {
+        if (saveFullBatch) {
+            scanState.allBoundNodePositions.push_back(selVector[i]);
+        }
+        if (nextDeferred < deferred.size() && selVector[i] == deferred[nextDeferred]) {
+            ++nextDeferred;
+            continue;
+        }
+        kept.push_back(selVector[i]);
+    }
+    DASSERT(nextDeferred == deferred.size());
+    scanState.setCachedBoundNodeSelVectorToPositions(kept);
+}
+
+bool ColumnarRelTableBase::startNextBoundNodeRound(ColumnarRelTableScanState& scanState) {
+    if (scanState.deferredBoundNodePositions.empty()) {
+        if (!scanState.allBoundNodePositions.empty()) {
+            scanState.setCachedBoundNodeSelVectorToPositions(scanState.allBoundNodePositions);
+            scanState.allBoundNodePositions.clear();
+        }
+        return false;
+    }
+    scanState.setCachedBoundNodeSelVectorToPositions(scanState.deferredBoundNodePositions);
+    scanState.deferredBoundNodePositions.clear();
+    return true;
 }
 
 common::row_idx_t ColumnarRelTableBase::getNumActiveBoundNodes(const Transaction* transaction,

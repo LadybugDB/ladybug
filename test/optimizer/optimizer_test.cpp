@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -13,6 +15,7 @@
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "common/enums/storage_format.h"
 #include "common/exception/internal.h"
+#include "common/file_system/local_file_system.h"
 #include "common/system_config.h"
 #include "graph_test/private_graph_test.h"
 #include "optimizer/remove_unnecessary_distinct_optimizer.h"
@@ -2248,6 +2251,105 @@ TEST_F(AntiEdgeChainStorageGateTest, CountPrimaryKeyKeepsIcebugDiskKey) {
     assertNonNativeEntries();
     auto plan = getRoot("MATCH (u:user)-[:follows]->(v:user) RETURN COUNT(DISTINCT v.id);");
     ASSERT_TRUE(OptimizerTest::scansNodeProperty(plan->getLastOperator().get(), "v", "id"));
+}
+
+// The second extend of (a)-[r1]->(b)-[r2]->(c) reads one b per r1, so parallel edges repeat b in
+// its batch of bound nodes. Columnar rel scans key that batch by node offset and used to serve only
+// the first position of a repeated node, dropping the rows of the others.
+class IcebugDiskRepeatedBoundNodeTest : public StatsOptimizerTest {
+public:
+    void SetUp() override {
+        StatsOptimizerTest::SetUp();
+        // 0->1 and 1->3 each have three parallel e edges, so a batch repeats node 1 three times.
+        for (const auto* query : {"CREATE NODE TABLE n(id INT64, PRIMARY KEY(id));",
+                 "CREATE REL TABLE e(FROM n TO n, w INT64);",
+                 "CREATE REL TABLE f(FROM n TO n, w INT64);",
+                 "UNWIND range(0, 99) AS i CREATE (:n {id: i});",
+                 "UNWIND [[0, 1, 1], [0, 1, 2], [0, 1, 3], [0, 2, 4], [1, 3, 5], [1, 3, 6], "
+                 "[1, 3, 7], [2, 3, 8]] AS t MATCH (x:n {id: t[1]}), (y:n {id: t[2]}) "
+                 "CREATE (x)-[:e {w: t[3]}]->(y);",
+                 "UNWIND [[1, 2, 10], [2, 0, 11]] AS t MATCH (x:n {id: t[1]}), (y:n {id: t[2]}) "
+                 "CREATE (x)-[:f {w: t[3]}]->(y);"}) {
+            auto result = conn->query(query);
+            ASSERT_TRUE(result->isSuccess()) << query << ": " << result->getErrorMessage();
+        }
+        const auto tempDir = TestHelper::getTempDir(getTestGroupAndName());
+        std::filesystem::create_directories(tempDir);
+        const auto exportDir = common::LocalFileSystem::joinPath(tempDir, "export");
+        auto result = conn->query("EXPORT DATABASE '" + exportDir + "';");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        icebugDB = std::make_unique<main::Database>(
+            common::LocalFileSystem::joinPath(tempDir, "icebug.lbdb"));
+        icebugConn = std::make_unique<main::Connection>(icebugDB.get());
+        result = icebugConn->query(
+            "IMPORT DATABASE '" + exportDir + "' (storage_format = 'icebug-disk');");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        // The same e edges in the flat layout, read from the rels file the export also writes.
+        result = icebugConn->query("CREATE REL TABLE ef(FROM n TO n, w INT64) WITH (storage = '" +
+                                   common::LocalFileSystem::joinPath(exportDir, "rels_e.parquet") +
+                                   "', format = 'icebug-disk');");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+
+    void TearDown() override {
+        icebugConn.reset();
+        icebugDB.reset();
+        StatsOptimizerTest::TearDown();
+    }
+
+    // The query must chain both extends; a hash join between them never repeats a bound node.
+    // outerDirection pins which extend reads the repeated batch.
+    void checkChainedTwoHop(const std::string& query, const std::vector<std::string>& expected,
+        std::optional<common::ExtendDirection> outerDirection = std::nullopt) {
+        auto plan = TestRunner::getLogicalPlan(query, *icebugConn);
+        std::vector<planner::LogicalOperator*> extends;
+        collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::EXTEND,
+            extends);
+        ASSERT_EQ(extends.size(), 2u);
+        ASSERT_TRUE(OptimizerTest::hasOperatorType(extends[0]->getChild(0).get(),
+            planner::LogicalOperatorType::EXTEND));
+        if (outerDirection.has_value()) {
+            ASSERT_EQ(extends[0]->constCast<planner::LogicalExtend>().getDirection(),
+                *outerDirection);
+        }
+        auto result = icebugConn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(TestHelper::convertResultToString(*result, true /* checkOutputOrder */),
+            expected);
+    }
+
+    // r1 in {1, 2, 3} to node 1 times r2 in {5, 6, 7} to node 3, plus 0->2->3.
+    const std::vector<std::string> twoHopOverE{"1|5", "1|6", "1|7", "2|5", "2|6", "2|7", "3|5",
+        "3|6", "3|7", "4|8"};
+    std::unique_ptr<main::Database> icebugDB;
+    std::unique_ptr<main::Connection> icebugConn;
+};
+
+TEST_F(IcebugDiskRepeatedBoundNodeTest, BackwardExtendServesEveryRepeat) {
+    checkChainedTwoHop("MATCH (a:n)-[r1:e]->(b:n)-[r2:e]->(c:n {id: 3}) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        twoHopOverE);
+}
+
+TEST_F(IcebugDiskRepeatedBoundNodeTest, FlatLayoutForwardExtendServesEveryRepeat) {
+    checkChainedTwoHop("MATCH (a:n {id: 0})-[r1:ef]->(b:n)-[r2:ef]->(c:n) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        twoHopOverE);
+}
+
+TEST_F(IcebugDiskRepeatedBoundNodeTest, FlatLayoutBackwardExtendServesEveryRepeat) {
+    checkChainedTwoHop("MATCH (a:n)-[r1:ef]->(b:n)-[r2:ef]->(c:n {id: 3}) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        twoHopOverE);
+}
+
+// A multi-rel extend scans its tables one after another over the same batch, so the table that
+// runs the rounds must leave the full batch for the next one.
+TEST_F(IcebugDiskRepeatedBoundNodeTest, MultiRelBackwardExtendServesEveryRepeatOfEachTable) {
+    checkChainedTwoHop("MATCH (a:n)-[r1:e|f]->(b:n)-[r2:e]->(c:n {id: 3}) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        {"1|5", "1|6", "1|7", "2|5", "2|6", "2|7", "3|5", "3|6", "3|7", "4|8", "10|8"},
+        common::ExtendDirection::BWD);
 }
 
 TEST_F(OptimizerTest, BoolFoldingCancelsDoubleNegationItProduces) {
