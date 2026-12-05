@@ -794,20 +794,22 @@ void RelTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntr
     }
     // commit rel table data
     auto transaction = transaction::Transaction::Get(*context);
+    // After this, each list's rows are exactly its live rows, which the loop below commits.
+    localRelTable.removeDeletedRows();
     for (auto& relData : directedRelData) {
         const auto direction = relData->getDirection();
         const auto columnToSkip = (direction == RelDataDirection::FWD) ?
                                       LOCAL_BOUND_NODE_ID_COLUMN_ID :
                                       LOCAL_NBR_NODE_ID_COLUMN_ID;
-        for (auto& [boundNodeOffset, rowIndices] : localRelTable.getCSRIndex(direction)) {
+        for (auto& [boundNodeOffset, list] : localRelTable.getCSRIndex(direction)) {
             auto [nodeGroupIdx, boundOffsetInGroup] =
                 StorageUtils::getQuotientRemainder(boundNodeOffset, StorageConfig::NODE_GROUP_SIZE);
             auto& nodeGroup =
                 relData->getOrCreateNodeGroup(transaction, nodeGroupIdx)->cast<CSRNodeGroup>();
-            pushInsertInfo(transaction, direction, nodeGroup, rowIndices.size(),
+            pushInsertInfo(transaction, direction, nodeGroup, list.rows.size(),
                 CSRNodeGroupScanSource::COMMITTED_IN_MEMORY);
             prepareCommitForNodeGroup(transaction, columnIDsToCommit, localNodeGroup, nodeGroup,
-                boundOffsetInGroup, rowIndices, columnToSkip);
+                boundOffsetInGroup, list.rows, columnToSkip);
         }
     }
 
@@ -1133,7 +1135,7 @@ static row_idx_t getCommittedDegree(const RelTableData& relTableData, const CSRN
 template<typename FUNC>
 void RelTable::forEachDegree(const Transaction* transaction, RelDataDirection direction,
     FUNC&& func) {
-    static_assert(std::is_same_v<DirectedCSRIndex::index_t, std::map<offset_t, row_idx_vec_t>>,
+    static_assert(std::is_same_v<DirectedCSRIndex::index_t, std::map<offset_t, LocalRelRows>>,
         "uncommitted rels are merged in offset order");
     static const DirectedCSRIndex::index_t noLocalRels;
     const DirectedCSRIndex::index_t* localRels = &noLocalRels;
