@@ -210,3 +210,87 @@ Q|2000|-30000000|-29990|-10
 -STATEMENT MATCH (a:P)-[r:KF]->(b:P) RETURN a.id, b.id, count(r), sum(r.since);
 ---- 1
 1|2|2000|3000000
+
+# This case and the next pass on main too; they guard results across deleted rows that lists keep.
+-CASE DeleteEveryUncommittedRelOfANode
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE REL TABLE KF(FROM P TO P, since INT64) WITH (storage_direction = 'fwd');
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2});
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2})
+           UNWIND range(1, 3000) AS i
+           CREATE (a)-[:K {since: i}]->(b), (b)-[:K {since: -i}]->(a), (a)-[:KF {since: i}]->(b);
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r]->(:P {id: 2}) WHERE r.since > 1000 DELETE r;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r]->(:P {id: 2}) RETURN label(r), count(r), sum(r.since) ORDER BY label(r);
+---- 2
+K|1000|500500
+KF|1000|500500
+-STATEMENT MATCH (:P {id: 1})-[r]->(:P {id: 2}) DELETE r;
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2})
+           UNWIND range(1, 10) AS i
+           CREATE (a)-[:K {since: 100 * i}]->(b);
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) SET r.since = r.since + 1;
+---- ok
+-STATEMENT MATCH (x:P)-[r]->(y:P) RETURN label(r), x.id, count(r), sum(r.since) ORDER BY label(r), x.id;
+---- 2
+K|1|10|5510
+K|2|3000|-4501500
+-STATEMENT MATCH (:P {id: 2})-[r:K]->(:P {id: 1}) DELETE r;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) WHERE r.since < 500 DELETE r;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (x:P)-[r]->(y:P) RETURN label(r), x.id, count(r), sum(r.since);
+---- 1
+K|1|6|4506
+
+-CASE DegreesOfPartlyDeletedUncommittedRels
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT UNWIND range(0, 3000) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (h:P {id: 0}), (b:P) WHERE b.id > 0 CREATE (h)-[:K {since: b.id}]->(b);
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}) UNWIND range(1, 100) AS i CREATE (a)-[:K {since: i}]->(b);
+---- ok
+-STATEMENT MATCH ()-[r:K]->() WHERE r.since % 3 = 0 DELETE r;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) WHERE r.since = 1 UNWIND [1, 2] AS x DELETE r;
+---- ok
+-STATEMENT MATCH (u:P)-[:K]->(v) RETURN u.id, count(v) AS deg ORDER BY deg DESC LIMIT 2;
+---- 2
+0|2000
+1|66
+-STATEMENT MATCH (u:P)<-[:K]-(v) RETURN u.id, count(v) AS deg ORDER BY deg DESC LIMIT 1;
+---- 1
+2|67
+-STATEMENT MATCH (u:P)-[:K]->(v) RETURN count(DISTINCT u.id);
+---- 1
+2
+-STATEMENT MATCH ()-[e:K]->() RETURN count(e);
+---- 1
+2066
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (u:P)-[:K]->(v) RETURN u.id, count(v) AS deg ORDER BY deg DESC LIMIT 2;
+---- 2
+0|2000
+1|66
+-STATEMENT MATCH ()-[e:K]->() RETURN count(e);
+---- 1
+2066

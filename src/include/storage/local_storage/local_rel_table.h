@@ -18,8 +18,18 @@ class RelTable;
 struct TableScanState;
 struct RelTableUpdateState;
 
+// A bound node's uncommitted rows in ascending order. A long list keeps deleted rows until they are
+// more than half of it, so removing a row from it is amortised O(1); size() counts live rows only.
+struct LocalRelRows {
+    row_idx_vec_t rows;
+    common::row_idx_t numDeleted = 0;
+
+    common::row_idx_t size() const { return rows.size() - numDeleted; }
+    bool empty() const { return size() == 0; }
+};
+
 struct DirectedCSRIndex {
-    using index_t = std::map<common::offset_t, row_idx_vec_t>;
+    using index_t = std::map<common::offset_t, LocalRelRows>;
 
     explicit DirectedCSRIndex(common::RelDataDirection direction) : direction(direction) {}
 
@@ -54,6 +64,7 @@ public:
         for (auto& index : directedIndices) {
             index.clear();
         }
+        deletedRows.clear();
     }
     bool isEmpty() const {
         DASSERT(directedIndices.size() >= 1);
@@ -73,6 +84,8 @@ public:
         return directedIndices[directionIdx].index;
     }
     NodeGroup& getLocalNodeGroup() const { return *localNodeGroup; }
+    // Drops deleted rows from every list, so each list holds exactly its live rows.
+    void removeDeletedRows();
 
     static std::vector<common::column_id_t> rewriteLocalColumnIDs(
         common::RelDataDirection direction, const std::vector<common::column_id_t>& columnIDs);
@@ -80,6 +93,11 @@ public:
         common::column_id_t columnID);
 
 private:
+    bool isDeleted(common::row_idx_t row) const {
+        return row < deletedRows.size() && deletedRows[row];
+    }
+    void removeDeletedRows(LocalRelRows& list) const;
+
     // We don't duplicate local rel tuples. Tuples are stored same as node tuples.
     // Chunks stored in local rel table are organized as follows:
     // [srcNodeID, dstNodeID, relID, property1, property2, ...]
@@ -87,6 +105,9 @@ private:
     // NodeID.
     std::vector<DirectedCSRIndex> directedIndices;
     std::unique_ptr<NodeGroup> localNodeGroup;
+    // Marks, by local row, deleted rows that a list still holds. insert only appends rows and
+    // delete_ never frees one, so a mark stays valid.
+    std::vector<bool> deletedRows;
 };
 
 } // namespace storage

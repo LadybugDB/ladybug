@@ -83,7 +83,7 @@ bool LocalRelTable::insert(Transaction*, TableInsertState& state) {
             const auto& nodeIDVector = insertState.getBoundNodeIDVector(directedIndex.direction);
             const auto nodePos = getPosToRead(nodeIDVector, i);
             const auto nodeOffset = nodeIDVector.readNodeOffset(nodePos);
-            auto& rows = directedIndex.index[nodeOffset];
+            auto& rows = directedIndex.index[nodeOffset].rows;
             DASSERT(rows.empty() || rows.back() < rowToInsert);
             rows.push_back(rowToInsert);
         }
@@ -93,16 +93,16 @@ bool LocalRelTable::insert(Transaction*, TableInsertState& state) {
 }
 
 // Until commit rewrites them, local rel IDs are MAX_NUM_ROWS_IN_TABLE + local row, and local rows
-// never move. A row is live, and bound to the given nodes in every stored direction, iff it is
-// still in those nodes' (ascending) row lists.
-static row_idx_t findMatchingRow(const std::vector<row_idx_vec_t*>& rowIndicesToCheck,
+// never move. A row is bound to the given nodes in every stored direction iff it is in those nodes'
+// (ascending) row lists; it is live iff it is also not marked deleted.
+static row_idx_t findMatchingRow(const std::vector<LocalRelRows*>& rowIndicesToCheck,
     offset_t relOffset) {
     if (rowIndicesToCheck.empty() || relOffset < StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
         return INVALID_ROW_IDX;
     }
     const row_idx_t row = relOffset - StorageConstants::MAX_NUM_ROWS_IN_TABLE;
     for (const auto* rowIndex : rowIndicesToCheck) {
-        if (!std::binary_search(rowIndex->begin(), rowIndex->end(), row)) {
+        if (!std::binary_search(rowIndex->rows.begin(), rowIndex->rows.end(), row)) {
             return INVALID_ROW_IDX;
         }
     }
@@ -113,7 +113,7 @@ bool LocalRelTable::update(Transaction* transaction, TableUpdateState& state) {
     DASSERT(transaction->isDummy());
     const auto& updateState = state.cast<RelTableUpdateState>();
 
-    std::vector<row_idx_vec_t*> rowIndicesToUpdate;
+    std::vector<LocalRelRows*> rowIndicesToUpdate;
     for (auto& directedIndex : directedIndices) {
         const auto& nodeIDVector = updateState.getBoundNodeIDVector(directedIndex.direction);
         DASSERT(nodeIDVector.state->getSelVector().getSelSize() == 1);
@@ -131,7 +131,7 @@ bool LocalRelTable::update(Transaction* transaction, TableUpdateState& state) {
     }
     const auto relOffset = updateState.relIDVector.readNodeOffset(relIDPos);
     const auto matchedRow = findMatchingRow(rowIndicesToUpdate, relOffset);
-    if (matchedRow == INVALID_ROW_IDX) {
+    if (matchedRow == INVALID_ROW_IDX || isDeleted(matchedRow)) {
         return false;
     }
     DASSERT(updateState.columnID != NBR_ID_COLUMN_ID);
@@ -142,10 +142,13 @@ bool LocalRelTable::update(Transaction* transaction, TableUpdateState& state) {
     return true;
 }
 
+// Shifting a short list is cheaper than keeping a deleted row in it.
+static constexpr row_idx_t MAX_ROWS_TO_ERASE_IN_PLACE = 64;
+
 bool LocalRelTable::delete_(Transaction*, TableDeleteState& state) {
     const auto& deleteState = state.cast<RelTableDeleteState>();
 
-    std::vector<row_idx_vec_t*> rowIndicesToDeleteFrom;
+    std::vector<LocalRelRows*> rowIndicesToDeleteFrom;
     auto& directedIndex =
         directedIndices[RelDirectionUtils::relDirectionToKeyIdx(deleteState.detachDeleteDirection)];
     auto& reverseDirectedIndex = directedIndices[RelDirectionUtils::relDirectionToKeyIdx(
@@ -179,17 +182,49 @@ bool LocalRelTable::delete_(Transaction*, TableDeleteState& state) {
     }
     const auto relOffset = deleteState.relIDVector.readNodeOffset(relIDPos);
     const auto matchedRow = findMatchingRow(rowIndicesToDeleteFrom, relOffset);
-    if (matchedRow == INVALID_ROW_IDX) {
+    if (matchedRow == INVALID_ROW_IDX || isDeleted(matchedRow)) {
         return false;
     }
 
+    // A long list keeps the deleted row and needs it marked; a short one erases it in place.
+    const auto keepsRow = [](const LocalRelRows* list) {
+        return list->rows.size() > MAX_ROWS_TO_ERASE_IN_PLACE;
+    };
+    if (std::any_of(rowIndicesToDeleteFrom.begin(), rowIndicesToDeleteFrom.end(), keepsRow)) {
+        if (matchedRow >= deletedRows.size()) {
+            deletedRows.resize(localNodeGroup->getNumRows());
+        }
+        deletedRows[matchedRow] = true;
+    }
     for (auto* rowIndexToDeleteFrom : rowIndicesToDeleteFrom) {
-        const auto it = std::lower_bound(rowIndexToDeleteFrom->begin(), rowIndexToDeleteFrom->end(),
-            matchedRow);
-        DASSERT(it != rowIndexToDeleteFrom->end() && *it == matchedRow);
-        rowIndexToDeleteFrom->erase(it);
+        auto& rows = rowIndexToDeleteFrom->rows;
+        if (!keepsRow(rowIndexToDeleteFrom)) {
+            const auto it = std::lower_bound(rows.begin(), rows.end(), matchedRow);
+            DASSERT(it != rows.end() && *it == matchedRow);
+            rows.erase(it);
+        } else if (++rowIndexToDeleteFrom->numDeleted * 2 > rows.size()) {
+            removeDeletedRows(*rowIndexToDeleteFrom);
+        }
     }
     return true;
+}
+
+void LocalRelTable::removeDeletedRows(LocalRelRows& list) const {
+    std::erase_if(list.rows, [this](row_idx_t row) { return isDeleted(row); });
+    list.numDeleted = 0;
+}
+
+void LocalRelTable::removeDeletedRows() {
+    if (deletedRows.empty()) {
+        return;
+    }
+    for (auto& directedIndex : directedIndices) {
+        for (auto& [_, list] : directedIndex.index) {
+            if (list.numDeleted > 0) {
+                removeDeletedRows(list);
+            }
+        }
+    }
 }
 
 bool LocalRelTable::addColumn(TableAddColumnState& addColumnState) {
@@ -249,7 +284,12 @@ bool LocalRelTable::scan(const Transaction* transaction, TableScanState& state) 
         auto& localCSRIndex =
             directedIndices[RelDirectionUtils::relDirectionToKeyIdx(relScanState.direction)].index;
         if (localScanState.rowIndices.empty() && localCSRIndex.contains(boundNodeOffset)) {
-            localScanState.rowIndices = localCSRIndex.at(boundNodeOffset);
+            const auto& list = localCSRIndex.at(boundNodeOffset);
+            localScanState.rowIndices = list.rows;
+            if (list.numDeleted > 0) {
+                std::erase_if(localScanState.rowIndices,
+                    [this](row_idx_t row) { return isDeleted(row); });
+            }
             localScanState.nextRowToScan = 0;
             DASSERT(
                 std::is_sorted(localScanState.rowIndices.begin(), localScanState.rowIndices.end()));
