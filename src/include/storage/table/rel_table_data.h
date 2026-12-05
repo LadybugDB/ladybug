@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cmath>
 #include <shared_mutex>
 
@@ -8,6 +9,7 @@
 #include "storage/table/column.h"
 #include "storage/table/csr_node_group.h"
 #include "storage/table/node_group_collection.h"
+#include "storage/table/rel_row_lookup_cache.h"
 
 namespace lbug {
 namespace catalog {
@@ -140,6 +142,15 @@ private:
     std::pair<CSRNodeGroupScanSource, common::row_idx_t> findMatchingRow(
         transaction::Transaction* transaction, common::ValueVector& boundNodeIDVector,
         const common::ValueVector& relIDVector) const;
+    // Calls visit(relOffset, source, readRowIdx) on the bound node's committed rels visible to
+    // the transaction until it returns true.
+    template<typename Visit>
+    void scanCommittedRels(transaction::Transaction* transaction,
+        common::ValueVector& boundNodeIDVector, common::node_group_idx_t nodeGroupIdx,
+        Visit visit) const;
+    void buildRowLookupEntry(transaction::Transaction* transaction,
+        common::ValueVector& boundNodeIDVector, common::node_group_idx_t nodeGroupIdx,
+        RelRowLookupCache& cache, RelRowLookupCache::Entry& entry) const;
 
     template<typename T1, typename T2>
     static double divideNoRoundUp(T1 v1, T2 v2) {
@@ -184,6 +195,9 @@ private:
 
     PersistentVersionRecordHandler persistentVersionRecordHandler;
     InMemoryVersionRecordHandler inMemoryVersionRecordHandler;
+
+    // Bumped on every append to committed storage (COPY, commit); see RelRowLookupCache.
+    std::atomic<uint64_t> appendVersion{0};
 };
 
 } // namespace storage

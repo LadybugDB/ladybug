@@ -31,6 +31,7 @@ add_library(lbug_storage_store
         external_table_hooks.cpp
         ice_disk_node_table.cpp
         ice_disk_rel_table.cpp
+        rel_row_lookup_cache.cpp
         rel_table.cpp
         rel_table_data.cpp
         string_chunk_data.cpp

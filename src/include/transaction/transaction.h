@@ -34,6 +34,7 @@ class UpdateInfo;
 struct VectorUpdateInfo;
 class ChunkedNodeGroup;
 class VersionRecordHandler;
+class RelRowLookupCache;
 } // namespace storage
 namespace transaction {
 class TransactionManager;
@@ -130,6 +131,8 @@ public:
 
     storage::LocalStorage* getLocalStorage() const { return localStorage.get(); }
     LocalCacheManager& getLocalCacheManager() { return localCacheManager; }
+    // Null for transactions that cannot update or delete rels.
+    storage::RelRowLookupCache* getRelRowLookupCache();
     bool isUnCommitted(const storage::Table& table, common::offset_t nodeOffset) const;
     bool isUnCommitted(common::table_id_t tableID, common::offset_t nodeOffset) const;
     common::row_idx_t getLocalRowIdx(const storage::Table& table,
@@ -194,6 +197,7 @@ private:
     std::vector<std::unique_ptr<catalog::Catalog>> retiredGraphCatalogs;
     std::unordered_set<catalog::Catalog*> changedCatalogs;
     mutable std::mutex changedCatalogsMutex;
+    std::unique_ptr<storage::RelRowLookupCache> relRowLookupCache;
 };
 
 // TODO(bmwinger): These shouldn't need to be exported

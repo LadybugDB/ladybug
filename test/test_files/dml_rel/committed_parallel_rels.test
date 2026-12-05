@@ -1,0 +1,305 @@
+-DATASET CSV empty
+
+--
+
+# These pass without the rel row lookup cache too; they guard its results on lists long enough
+# to be cached. CopyRelsAfterSetInTransaction fails if appends don't reset cached lists.
+
+-CASE SetCommittedParallelRelsAsInIssue
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: 0}), (:P {id: 1});
+---- ok
+-STATEMENT MATCH (a:P {id: 0}), (b:P {id: 1}) UNWIND range(1, 3000) AS i CREATE (a)-[r:K {since: i}]->(b);
+---- ok
+-STATEMENT MATCH (a:P {id: 0})-[r:K]->(b:P {id: 1}) SET r.since = 7 RETURN count(r);
+---- 1
+3000
+-STATEMENT MATCH (a:P {id: 0})<-[r:K]-(b:P {id: 1}) RETURN count(r);
+---- 1
+0
+-STATEMENT MATCH (b:P {id: 1})<-[r:K]-(a:P {id: 0}) RETURN count(r), sum(r.since);
+---- 1
+3000|21000
+
+-CASE SetAndDeleteCommittedParallelRels
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE REL TABLE KF(FROM P TO P, since INT64) WITH (storage_direction = 'fwd');
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2})
+           UNWIND range(1, 3000) AS i
+           CREATE (a)-[:K {since: i}]->(b), (b)-[:K {since: -i}]->(a),
+                  (a)-[:KF {since: i}]->(b), (b)-[:KF {since: -i}]->(a);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH ()-[r]->() WHERE r.since % 3 = 0 DELETE r;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) WHERE r.since <= 10 UNWIND [1, 2] AS x DELETE r;
+---- ok
+-STATEMENT MATCH ()-[r]->() SET r.since = r.since * 10;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r]->(:P {id: 2}) RETURN label(r), count(r), sum(r.since), max(r.since) ORDER BY label(r);
+---- 2
+K|1993|29999630|29990
+KF|2000|30000000|29990
+-STATEMENT MATCH (:P {id: 2})<-[r:K]-(:P {id: 1}) RETURN count(r), sum(r.since), min(r.since);
+---- 1
+1993|29999630|110
+-STATEMENT MATCH (:P {id: 2})-[r]->(:P {id: 1}) RETURN label(r), count(r), sum(r.since), min(r.since) ORDER BY label(r);
+---- 2
+K|2000|-30000000|-29990
+KF|2000|-30000000|-29990
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r]->(:P {id: 2}) RETURN label(r), count(r), sum(r.since), max(r.since) ORDER BY label(r);
+---- 2
+K|1993|29999630|29990
+KF|2000|30000000|29990
+-STATEMENT MATCH (:P {id: 1})<-[r:K]-(:P {id: 2}) RETURN count(r), sum(r.since), max(r.since);
+---- 1
+2000|-30000000|-10
+
+-CASE SetCommittedRelsAcrossCheckpoint
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}) UNWIND range(1, 3000) AS i CREATE (a)-[:K {since: i}]->(b);
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}) UNWIND range(3001, 6000) AS i CREATE (a)-[:K {since: i}]->(b);
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) WHERE r.since % 4 = 0 DELETE r;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) SET r.since = r.since * 10;
+---- ok
+-STATEMENT MATCH (:P {id: 2})<-[r:K]-(:P {id: 1}) RETURN count(r), sum(r.since), min(r.since), max(r.since);
+---- 1
+4500|135000000|10|59990
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) RETURN count(r), sum(r.since), min(r.since), max(r.since);
+---- 1
+4500|135000000|10|59990
+
+-CASE CopyRelsAfterSetInTransaction
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}) UNWIND range(1, 3000) AS i CREATE (a)-[:K {since: i}]->(b);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) SET r.since = 0;
+---- ok
+-STATEMENT COPY K FROM (UNWIND range(1, 3000) AS i RETURN 1, 2, i);
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) SET r.since = r.since + 1;
+---- ok
+-STATEMENT MATCH (:P {id: 2})<-[r:K]-(:P {id: 1}) RETURN count(r), sum(r.since), count(CASE WHEN r.since = 1 THEN 1 END);
+---- 1
+6000|4507500|3000
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) RETURN count(r), sum(r.since);
+---- 1
+6000|4507500
+
+-CASE RollBackSetAndDeleteOfCommittedRels
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}) UNWIND range(1, 3000) AS i CREATE (a)-[:K {since: i}]->(b);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) SET r.since = -r.since;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) WHERE r.since % 2 = 0 DELETE r;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) RETURN count(r), sum(r.since);
+---- 1
+1500|-2250000
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (:P {id: 2})<-[r:K]-(:P {id: 1}) RETURN count(r), sum(r.since), min(r.since);
+---- 1
+3000|4501500|1
+
+-CASE SetDeletedCommittedRelsInSameStatement
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2}), (:P {id: 3});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}), (c:P {id: 3})
+           UNWIND range(1, 3000) AS i
+           CREATE (a)-[:K {since: i}]->(b), (c)-[:K {since: i}]->(b);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) SET r.since = 0;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) DELETE r SET r.since = 7;
+---- ok
+-STATEMENT MATCH (x:P)-[r:K]->(:P {id: 2}) RETURN x.id, count(r), sum(r.since);
+---- 1
+3|3000|4501500
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (x:P)-[r:K]->(:P {id: 2}) RETURN x.id, count(r), sum(r.since);
+---- 1
+3|3000|4501500
+
+-CASE DetachDeleteNodesWithCommittedParallelRels
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE REL TABLE KF(FROM P TO P, since INT64) WITH (storage_direction = 'fwd');
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2}), (:P {id: 3});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}), (c:P {id: 3})
+           UNWIND range(1, 3000) AS i
+           CREATE (a)-[:K {since: i}]->(b), (b)-[:K {since: i}]->(c), (b)-[:KF {since: i}]->(c),
+                  (a)-[:K {since: i}]->(c), (c)-[:KF {since: -i}]->(a);
+---- ok
+-STATEMENT MATCH (b:P {id: 2}) DETACH DELETE b;
+---- ok
+-STATEMENT MATCH (x)-[r]->(y) RETURN label(r), x.id, y.id, count(r), sum(r.since) ORDER BY label(r);
+---- 2
+K|1|3|3000|4501500
+KF|3|1|3000|-4501500
+-STATEMENT MATCH (y:P {id: 3})<-[r:K]-(x) RETURN x.id, count(r);
+---- 1
+1|3000
+
+-CASE DetachDeleteLeavesOfCommittedHub
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: 0}), (:P {id: -1});
+---- ok
+-STATEMENT MATCH (h:P {id: 0}), (g:P {id: -1})
+           UNWIND range(1, 3000) AS i
+           CREATE (h)-[:K {since: i}]->(x:P {id: i})-[:K {since: -i}]->(g);
+---- ok
+-STATEMENT MATCH (x:P) WHERE x.id > 0 AND x.id % 3 <> 0 DETACH DELETE x;
+---- ok
+-STATEMENT MATCH (h:P {id: 0})-[r:K]->(x) RETURN count(r), sum(r.since);
+---- 1
+1000|1501500
+-STATEMENT MATCH (g:P {id: -1})<-[r:K]-(x) RETURN count(r), sum(r.since);
+---- 1
+1000|-1501500
+-STATEMENT MATCH (h:P {id: 0}) DETACH DELETE h;
+---- ok
+-STATEMENT MATCH ()-[r:K]->() RETURN count(r), sum(r.since);
+---- 1
+1000|-1501500
+
+-CASE SetCommittedRelsOfTwoAlternatingHubs
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: -1}), (:P {id: -2});
+---- ok
+-STATEMENT MATCH (h1:P {id: -1}), (h2:P {id: -2})
+           UNWIND range(1, 3000) AS i
+           CREATE (h1)<-[:K {since: i}]-(x:P {id: i})-[:K {since: -i}]->(h2);
+---- ok
+-STATEMENT MATCH (x:P)-[r:K]->(:P) WHERE x.id > 0 SET r.since = r.since * 2;
+---- ok
+-STATEMENT MATCH (h:P)<-[r:K]-(x:P) RETURN h.id, count(r), sum(r.since) ORDER BY h.id;
+---- 2
+-2|3000|-9003000
+-1|3000|9003000
+
+-CASE SetAndDeleteCommittedParallelRelsInRelGroup
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE NODE TABLE Q(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE G(FROM P TO P, FROM P TO Q, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2}), (:Q {id: 1});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}), (c:Q {id: 1})
+           UNWIND range(1, 3000) AS i
+           CREATE (a)-[r1:G]->(b), (a)-[r2:G]->(c)
+           SET r1.since = i, r2.since = -i;
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:P)-[r:G]->(b) WHERE r.since % 3 = 0 DELETE r;
+---- ok
+-STATEMENT MATCH (a:P)-[r:G]->(b) SET r.since = r.since * 10;
+---- ok
+-STATEMENT MATCH (a:P)-[r:G]->(b) RETURN label(b), count(r), sum(r.since), min(r.since), max(r.since) ORDER BY label(b);
+---- 2
+P|2000|30000000|10|29990
+Q|2000|-30000000|-29990|-10
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (b)<-[r:G]-(a:P) RETURN label(b), count(r), sum(r.since), min(r.since), max(r.since) ORDER BY label(b);
+---- 2
+P|2000|30000000|10|29990
+Q|2000|-30000000|-29990|-10
+
+-CASE DeleteCommittedParallelRelsRecovery
+-STATEMENT CALL force_checkpoint_on_close=false;
+---- ok
+-STATEMENT CALL auto_checkpoint=false;
+---- ok
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE REL TABLE KF(FROM P TO P, since INT64) WITH (storage_direction = 'fwd');
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2}), (:P {id: 3});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}), (c:P {id: 3})
+           UNWIND range(1, 3000) AS i
+           CREATE (a)-[:K {since: i}]->(b), (b)-[:K {since: -i}]->(a), (a)-[:KF {since: i}]->(b),
+                  (c)-[:K {since: i}]->(b);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH ()-[r:K]->() WHERE r.since % 3 = 0 DELETE r;
+---- ok
+-STATEMENT MATCH ()-[r:KF]->() WHERE r.since % 3 = 0 DELETE r;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) WHERE r.since <= 10 UNWIND [1, 2] AS x DELETE r;
+---- ok
+-STATEMENT MATCH (c:P {id: 3}) DETACH DELETE c;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-RELOADDB
+-STATEMENT MATCH (x)-[r]->(y) RETURN label(r), x.id, y.id, count(r), sum(r.since) ORDER BY label(r), x.id;
+---- 3
+K|1|2|1993|2999963
+K|2|1|2000|-3000000
+KF|1|2|2000|3000000

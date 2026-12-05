@@ -10,6 +10,7 @@
 #include "storage/local_storage/local_node_table.h"
 #include "storage/local_storage/local_storage.h"
 #include "storage/storage_manager.h"
+#include "storage/table/rel_row_lookup_cache.h"
 #include "storage/undo_buffer.h"
 #include "storage/wal/local_wal.h"
 #include "transaction/transaction_context.h"
@@ -299,6 +300,16 @@ void Transaction::pushVectorUpdateInfo(storage::UpdateInfo& updateInfo,
 }
 
 Transaction::~Transaction() = default;
+
+storage::RelRowLookupCache* Transaction::getRelRowLookupCache() {
+    if (!isWriteTransaction() && !isRecovery()) {
+        return nullptr;
+    }
+    if (!relRowLookupCache) {
+        relRowLookupCache = std::make_unique<storage::RelRowLookupCache>();
+    }
+    return relRowLookupCache.get();
+}
 
 common::offset_t Transaction::getMinUncommittedNodeOffset(const storage::Table& table) const {
     if (localStorage && localStorage->getLocalTable(table)) {

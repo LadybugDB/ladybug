@@ -1018,6 +1018,31 @@ bool CSRNodeGroup::delete_(const Transaction* transaction, CSRNodeGroupScanSourc
     }
 }
 
+bool CSRNodeGroup::isCommittedRowDeleted(const Transaction* transaction,
+    CSRNodeGroupScanSource source, row_idx_t rowIdxInGroup) const {
+    switch (source) {
+    case CSRNodeGroupScanSource::COMMITTED_PERSISTENT: {
+        DASSERT(persistentChunkGroup);
+        return persistentChunkGroup->isDeleted(transaction, rowIdxInGroup);
+    }
+    case CSRNodeGroupScanSource::COMMITTED_IN_MEMORY: {
+        auto [chunkIdx, rowInChunk] = StorageUtils::getQuotientRemainder(rowIdxInGroup,
+            StorageConfig::CHUNKED_NODE_GROUP_CAPACITY);
+        const auto lock = chunkedGroups.lock();
+        // Like delete_ and update, treat a stale index as a missing row (#611).
+        if (chunkIdx >= chunkedGroups.getNumGroups(lock)) {
+            return true;
+        }
+        return chunkedGroups.getGroup(lock, chunkIdx)->isDeleted(transaction, rowInChunk);
+    }
+    case CSRNodeGroupScanSource::UNCOMMITTED:
+    case CSRNodeGroupScanSource::NONE: {
+        UNREACHABLE_CODE;
+    }
+    }
+    UNREACHABLE_CODE;
+}
+
 void CSRNodeGroup::addColumn(TableAddColumnState& addColumnState, PageAllocator* pageAllocator,
     ColumnStats* newColumnStats) {
     if (persistentChunkGroup) {

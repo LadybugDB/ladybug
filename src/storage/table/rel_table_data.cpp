@@ -190,6 +190,50 @@ std::pair<CSRNodeGroupScanSource, row_idx_t> RelTableData::findMatchingRow(Trans
         return {CSRNodeGroupScanSource::NONE, INVALID_ROW_IDX};
     }
 
+    RelRowLookupCache::Entry* entry = nullptr;
+    if (auto* cache = transaction->getRelRowLookupCache()) {
+        entry =
+            &cache->getEntry(table.getTableID(), direction, boundNodeOffset, appendVersion.load());
+        if (entry->shouldBuild()) {
+            buildRowLookupEntry(transaction, boundNodeIDVector, nodeGroupIdx, *cache, *entry);
+        }
+        // A built entry holds every row the transaction could see when it was built; rows seen
+        // since were appended, which reset the entry. So a miss needs no scan, and a hit only
+        // needs a check that the row wasn't deleted since.
+        if (entry->built) {
+            const auto* row = entry->find(relOffset);
+            if (row == nullptr ||
+                getNodeGroup(nodeGroupIdx)
+                    ->cast<CSRNodeGroup>()
+                    .isCommittedRowDeleted(transaction, row->source, row->rowIdx)) {
+                return {CSRNodeGroupScanSource::NONE, INVALID_ROW_IDX};
+            }
+            return {row->source, row->rowIdx};
+        }
+    }
+
+    std::pair<CSRNodeGroupScanSource, row_idx_t> match{CSRNodeGroupScanSource::NONE,
+        INVALID_ROW_IDX};
+    uint64_t numRowsScanned = 0;
+    scanCommittedRels(transaction, boundNodeIDVector, nodeGroupIdx,
+        [&](offset_t scannedRelOffset, CSRNodeGroupScanSource source, auto readRowIdx) {
+            numRowsScanned++;
+            if (scannedRelOffset != relOffset) {
+                return false;
+            }
+            match = {source, readRowIdx()};
+            return true;
+        });
+    if (entry != nullptr) {
+        entry->numLookups++;
+        entry->numRowsScanned += numRowsScanned;
+    }
+    return match;
+}
+
+template<typename Visit>
+void RelTableData::scanCommittedRels(Transaction* transaction, ValueVector& boundNodeIDVector,
+    node_group_idx_t nodeGroupIdx, Visit visit) const {
     DataChunk scanChunk(1);
     // RelID output vector.
     scanChunk.insert(0, std::make_shared<ValueVector>(LogicalType::INTERNAL_ID()));
@@ -198,28 +242,38 @@ std::pair<CSRNodeGroupScanSource, row_idx_t> RelTableData::findMatchingRow(Trans
         std::vector{&scanChunk.getValueVectorMutable(0)}, scanChunk.state, true /*randomLookup*/);
     scanState->setToTable(transaction, &table, columnIDs, {}, direction);
     scanState->initState(transaction, getNodeGroup(nodeGroupIdx));
-    row_idx_t matchingRowIdx = INVALID_ROW_IDX;
-    auto source = CSRNodeGroupScanSource::NONE;
     const auto scannedIDVector = scanState->outputVectors[0];
-    while (true) {
-        const auto scanResult = scanState->nodeGroup->scan(transaction, *scanState);
-        if (scanResult == NODE_GROUP_SCAN_EMPTY_RESULT) {
-            break;
-        }
+    while (scanState->nodeGroup->scan(transaction, *scanState) != NODE_GROUP_SCAN_EMPTY_RESULT) {
+        const auto source = scanState->nodeGroupScanState->cast<CSRNodeGroupScanState>().source;
         for (auto i = 0u; i < scanState->outState->getSelVector().getSelSize(); i++) {
             const auto pos = scanState->outState->getSelVector()[i];
-            if (scannedIDVector->getValue<internalID_t>(pos).offset == relOffset) {
+            const auto readRowIdx = [&] {
                 const auto rowIdxPos = scanState->rowIdxVector->state->getSelVector()[i];
-                matchingRowIdx = scanState->rowIdxVector->getValue<row_idx_t>(rowIdxPos);
-                source = scanState->nodeGroupScanState->cast<CSRNodeGroupScanState>().source;
-                break;
+                return scanState->rowIdxVector->getValue<row_idx_t>(rowIdxPos);
+            };
+            if (visit(scannedIDVector->getValue<internalID_t>(pos).offset, source, readRowIdx)) {
+                return;
             }
         }
-        if (matchingRowIdx != INVALID_ROW_IDX) {
-            break;
-        }
     }
-    return {source, matchingRowIdx};
+}
+
+void RelTableData::buildRowLookupEntry(Transaction* transaction, ValueVector& boundNodeIDVector,
+    node_group_idx_t nodeGroupIdx, RelRowLookupCache& cache,
+    RelRowLookupCache::Entry& entry) const {
+    std::vector<RelRowLookupCache::Row> rows;
+    scanCommittedRels(transaction, boundNodeIDVector, nodeGroupIdx,
+        [&](offset_t relOffset, CSRNodeGroupScanSource source, auto readRowIdx) {
+            if (rows.size() == RelRowLookupCache::MAX_NUM_CACHED_ROWS) {
+                entry.tooLarge = true;
+                return true;
+            }
+            rows.push_back({relOffset, readRowIdx(), source});
+            return false;
+        });
+    if (!entry.tooLarge) {
+        cache.setRows(entry, std::move(rows));
+    }
 }
 
 bool RelTableData::checkIfNodeHasRels(Transaction* transaction,
@@ -260,6 +314,11 @@ void RelTableData::pushInsertInfo(const Transaction* transaction, const CSRNodeG
             !nodeGroup.getPersistentChunkedGroup() ||
             nodeGroup.getPersistentChunkedGroup()->getNumRows() == 0);
 
+    // Parallel COPY threads append here, so the version is atomic. The cache itself needs no
+    // lock: it belongs to one transaction, whose SET, DELETE and MERGE operators run
+    // single-threaded (isParallel() is false, which QueryProcessor::initTask applies to their
+    // pipeline), as does WAL replay.
+    appendVersion++;
     const auto [startRow, shouldIncrementNumRows] =
         (source == CSRNodeGroupScanSource::COMMITTED_PERSISTENT) ?
             std::make_pair(static_cast<row_idx_t>(0), false) :
