@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "common/assert.h"
+#include "common/enums/rel_direction.h"
 #include "common/exception/runtime.h"
 #include "main/client_context.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -58,6 +60,44 @@ common::row_idx_t ColumnarRelTableBase::getNumTotalRows(const Transaction* trans
     return getTotalRowCount(transaction);
 }
 
+void ColumnarRelTableBase::removeDeferredBoundNodes(ColumnarRelTableScanState& scanState) {
+    const auto& deferred = scanState.deferredBoundNodePositions;
+    if (deferred.empty()) {
+        return;
+    }
+    const auto& selVector = scanState.cachedBoundNodeSelVector;
+    // A non-empty vector already holds this batch: saved by an earlier round, or left by a native
+    // multi-group scan of the same batch in a multi-rel scan.
+    const auto saveFullBatch = scanState.allBoundNodePositions.empty();
+    std::vector<sel_t> kept;
+    auto nextDeferred = 0u;
+    for (auto i = 0u; i < selVector.getSelSize(); ++i) {
+        if (saveFullBatch) {
+            scanState.allBoundNodePositions.push_back(selVector[i]);
+        }
+        if (nextDeferred < deferred.size() && selVector[i] == deferred[nextDeferred]) {
+            ++nextDeferred;
+            continue;
+        }
+        kept.push_back(selVector[i]);
+    }
+    DASSERT(nextDeferred == deferred.size());
+    scanState.setCachedBoundNodeSelVectorToPositions(kept);
+}
+
+bool ColumnarRelTableBase::startNextBoundNodeRound(ColumnarRelTableScanState& scanState) {
+    if (scanState.deferredBoundNodePositions.empty()) {
+        if (!scanState.allBoundNodePositions.empty()) {
+            scanState.setCachedBoundNodeSelVectorToPositions(scanState.allBoundNodePositions);
+            scanState.allBoundNodePositions.clear();
+        }
+        return false;
+    }
+    scanState.setCachedBoundNodeSelVectorToPositions(scanState.deferredBoundNodePositions);
+    scanState.deferredBoundNodePositions.clear();
+    return true;
+}
+
 common::row_idx_t ColumnarRelTableBase::getNumActiveBoundNodes(const Transaction* transaction,
     RelDataDirection direction) {
     return getActiveBoundNodeCount(transaction, direction);
@@ -81,6 +121,15 @@ std::vector<std::pair<offset_t, row_idx_t>> ColumnarRelTableBase::getTopKDegrees
 RelDegreeSummary ColumnarRelTableBase::getDegreeSummary(const Transaction* transaction,
     RelDataDirection direction) {
     auto entries = getAllDegreeEntries(transaction, direction);
+    // Rows with no degree entries mean the format keeps no degrees for this direction (a CSR
+    // sorted by source has none for BWD, a flat layout none at all). An empty summary would
+    // read as "at most one edge per node", so throw and let the planner fall back to schema
+    // stats.
+    if (entries.empty() && getTotalRowCount(transaction) > 0) {
+        throw RuntimeException("Degree data is not available for the " +
+                               RelDirectionUtils::relDirectionToString(direction) +
+                               " direction of " + relGroupEntry->getName());
+    }
     RelDegreeSummary summary;
     summary.numActiveBoundNodes = entries.size();
     for (const auto& [_, degree] : entries) {

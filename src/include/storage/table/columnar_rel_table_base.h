@@ -38,6 +38,12 @@ struct LBUG_API ColumnarRelTableScanState : RelTableScanState {
     std::unordered_map<common::offset_t, common::sel_t>
         boundNodeOffsets; // Map from bound node offset to selection vector index
 
+    // The backends key a batch's bound nodes by offset, one position per offset. A batch can
+    // repeat an offset (parallel edges upstream), so the repeats wait here and are scanned in
+    // further rounds over the same table (see ColumnarRelTableBase::startNextBoundNodeRound).
+    // While rounds run, allBoundNodePositions holds the full batch to restore.
+    std::vector<common::sel_t> deferredBoundNodePositions;
+
     // Monotonic cursor into the indptr array for CSR scans. Since rows are examined in
     // increasing global (CSR) order, the source node of the current row is found by advancing
     // this cursor (O(1) amortized) instead of a binary search per row.
@@ -133,6 +139,29 @@ public:
 protected:
     catalog::RelGroupCatalogEntry* relGroupEntry;
     mutable std::mutex dataAccessMutex;
+
+    // Bound-node rounds. initScanState collects the positions that repeat an offset into
+    // deferredBoundNodePositions, in selection order, and calls removeDeferredBoundNodes, so a
+    // round sees each offset once. scanInternal runs its backend scan through
+    // scanBoundNodeRounds, which starts the next round whenever one is exhausted.
+    static void removeDeferredBoundNodes(ColumnarRelTableScanState& scanState);
+    // Puts the deferred positions into the cached selection, or restores the full selection and
+    // returns false when none are left.
+    static bool startNextBoundNodeRound(ColumnarRelTableScanState& scanState);
+    template<typename ScanRound>
+    bool scanBoundNodeRounds(transaction::Transaction* transaction, TableScanState& scanState,
+        ScanRound&& scanRound) {
+        auto& columnarScanState = scanState.cast<ColumnarRelTableScanState>();
+        while (true) {
+            if (scanState.source != TableScanSource::NONE && scanRound()) {
+                return true;
+            }
+            if (!startNextBoundNodeRound(columnarScanState)) {
+                return false;
+            }
+            initScanState(transaction, scanState, false /* resetCachedBoundNodeSelVec */);
+        }
+    }
 
     // Template method pattern: subclasses implement format-specific operations
     virtual std::string getColumnarFormatName() const = 0;

@@ -8,6 +8,7 @@
 #include "graph_test/private_graph_test.h"
 #include "gtest/gtest.h"
 #include "storage/table/arrow_table_support.h"
+#include "test_helper/test_helper.h"
 
 using namespace lbug;
 
@@ -415,6 +416,41 @@ TEST_F(ArrowCsrRelTableTest, MultiBatchCsrIndicesAndIndptr) {
         conn->query("MATCH (:csr_person)-[e:csr_knows]->(:csr_person) RETURN sum(e.weight)");
     ASSERT_TRUE(sumResult->isSuccess()) << sumResult->getErrorMessage();
     ASSERT_EQ(sumResult->getNext()->getValue(0)->getValue<common::int128_t>(), 100);
+}
+
+// The second extend of a two-hop chain reads one b per first-hop edge, so the parallel edges 0->1
+// and 1->3 repeat b in its batch of bound nodes. Every repeat must get its rows.
+TEST_F(ArrowCsrRelTableTest, TwoHopServesRepeatedBoundNodes) {
+    std::vector<uint64_t> dst = {1, 1, 2, 3, 3, 3};
+    std::vector<int64_t> w = {1, 2, 3, 4, 5, 6};
+    std::vector<uint64_t> indptr = {0, 3, 5, 6, 6};
+    std::vector<ArrowArrayWrapper> indices, indptrArrays;
+    indices.push_back(createStructArray(6, {[&](ArrowArray* a) { createUint64Array(a, dst); },
+                                               [&](ArrowArray* a) { createInt64Array(a, w); }}));
+    indptrArrays.push_back(
+        createStructArray(5, {[&](ArrowArray* a) { createUint64Array(a, indptr); }}));
+    auto created = ArrowTableSupport::createRelTableFromArrowCSR(*conn, "csr_knows", "csr_person",
+        "csr_person", makeFwdIndicesSchema(), std::move(indices), makeIndptrSchema(),
+        std::move(indptrArrays));
+    ASSERT_TRUE(created.queryResult->isSuccess()) << created.queryResult->getErrorMessage();
+
+    const std::vector<std::string> expected{"1|4", "1|5", "2|4", "2|5", "3|6"};
+    auto checkTwoHop = [&](const std::string& query) {
+        // Without a hash join the extends chain, so the second reads the first one's output.
+        const auto plan = conn->query("EXPLAIN LOGICAL " + query)->toString();
+        EXPECT_NE(plan.find("EXTEND"), std::string::npos) << plan;
+        EXPECT_EQ(plan.find("HASH_JOIN"), std::string::npos) << plan;
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(
+            lbug::testing::TestHelper::convertResultToString(*result, true /* checkOutputOrder */),
+            expected)
+            << query;
+    };
+    checkTwoHop("MATCH (a:csr_person)-[r1:csr_knows]->(b:csr_person)-[r2:csr_knows]->"
+                "(c:csr_person {id: 3}) RETURN r1.weight, r2.weight ORDER BY r1.weight, r2.weight");
+    checkTwoHop("MATCH (a:csr_person {id: 0})-[r1:csr_knows]->(b:csr_person)-[r2:csr_knows]->"
+                "(c:csr_person) RETURN r1.weight, r2.weight ORDER BY r1.weight, r2.weight");
 }
 
 // Regression test for #1527: primary key match over Arrow CSR rel table must not return node 0's

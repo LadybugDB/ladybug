@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -11,8 +13,10 @@
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
+#include "common/enums/rel_direction.h"
 #include "common/enums/storage_format.h"
 #include "common/exception/internal.h"
+#include "common/file_system/local_file_system.h"
 #include "common/system_config.h"
 #include "graph_test/private_graph_test.h"
 #include "optimizer/remove_unnecessary_distinct_optimizer.h"
@@ -31,6 +35,8 @@
 #include "planner/operator/scan/logical_query_primary_key_lookup.h"
 #include "planner/operator/scan/logical_scan_node_table.h"
 #include "planner/operator/sip/logical_semi_masker.h"
+#include "storage/stats/planner_stats.h"
+#include "storage/storage_manager.h"
 #include "test_runner/test_runner.h"
 #include "transaction/transaction.h"
 #include <format>
@@ -2248,6 +2254,208 @@ TEST_F(AntiEdgeChainStorageGateTest, CountPrimaryKeyKeepsIcebugDiskKey) {
     assertNonNativeEntries();
     auto plan = getRoot("MATCH (u:user)-[:follows]->(v:user) RETURN COUNT(DISTINCT v.id);");
     ASSERT_TRUE(OptimizerTest::scansNodeProperty(plan->getLastOperator().get(), "v", "id"));
+}
+
+// Icebug-disk rows live in parquet files, not in native node groups. The planner must still see
+// the real row count, and an equality on a column without statistics must get the default
+// selectivity instead of keeping every row.
+TEST_F(AntiEdgeChainStorageGateTest, IcebugDiskScanEstimatesUseParquetRowCount) {
+    createIcebugDiskTables();
+    auto plan = getRoot("MATCH (u:user) WHERE u.name = 'Adam' RETURN u.age;");
+    std::vector<planner::LogicalOperator*> scans;
+    collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::SCAN_NODE_TABLE,
+        scans);
+    ASSERT_EQ(scans.size(), 1u);
+    EXPECT_EQ(scans[0]->getCardinality(), 4u);
+    auto* filter = OptimizerTest::findFilter(plan->getLastOperator().get());
+    ASSERT_NE(filter, nullptr);
+    // 4 rows at the default equality selectivity round up to 1; one assumed distinct value gives 4.
+    EXPECT_EQ(filter->getCardinality(), 1u);
+    // Without a distinct count, the groups are bounded by the input rows, not by one value.
+    plan = getRoot("MATCH (u:user) RETURN u.name, count(*);");
+    std::vector<planner::LogicalOperator*> aggregates;
+    collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::AGGREGATE,
+        aggregates);
+    ASSERT_EQ(aggregates.size(), 1u);
+    EXPECT_EQ(aggregates[0]->getCardinality(), 4u);
+}
+
+// Icebug-disk CSR files are sorted by source node and keep no backward degrees. That direction
+// must fall back to schema stats: an empty degree list read as "at most one edge per node" and
+// made every backward extend look free.
+TEST_F(AntiEdgeChainStorageGateTest, IcebugDiskBackwardDegreesFallBackToSchemaStats) {
+    createIcebugDiskTables();
+    getRoot("MATCH (u:user)-[:follows]->(v:user) RETURN v.name;");
+    const auto* entry =
+        database->getCatalog()
+            ->getTableCatalogEntry(&transaction::DUMMY_CHECKPOINT_TRANSACTION, "follows")
+            ->ptrCast<catalog::RelGroupCatalogEntry>();
+    const auto stats = storage::StorageManager::Get(*conn->getClientContext())
+                           ->getCachedPlannerTableStats(entry->getRelEntryInfos()[0].oid);
+    ASSERT_TRUE(stats.has_value());
+    const auto& fwd = stats->relDirectionStats[common::RelDirectionUtils::relDirectionToKeyIdx(
+        common::RelDataDirection::FWD)];
+    const auto& bwd = stats->relDirectionStats[common::RelDirectionUtils::relDirectionToKeyIdx(
+        common::RelDataDirection::BWD)];
+    ASSERT_TRUE(fwd.has_value());
+    ASSERT_TRUE(bwd.has_value());
+    // Measured from the indptr file: Adam follows two users, Karissa and Zhang one each.
+    EXPECT_EQ(fwd->numActiveBoundNodes, 3u);
+    EXPECT_EQ(fwd->maxDegree, 2u);
+    EXPECT_EQ(bwd->numRows, 4u);
+    EXPECT_EQ(bwd->numActiveBoundNodes, 0u);
+    EXPECT_FALSE(bwd->boundKeysUnique);
+}
+
+// #1674: a filter on the source node must drive a forward extend. With every icebug-disk table
+// estimated at one row, the planner scanned all target nodes, extended backward (which reads the
+// whole rel file per batch of bound nodes) and joined the result with the filtered source.
+TEST_F(AntiEdgeChainStorageGateTest, IcebugDiskExtendsForwardFromFilteredSource) {
+    createIcebugDiskTables();
+    auto plan =
+        getRoot("MATCH (a:user {name: 'Adam'})-[f:follows]->(b:user) RETURN f.since, b.name;");
+    std::vector<planner::LogicalOperator*> extends;
+    collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::EXTEND, extends);
+    ASSERT_EQ(extends.size(), 1u);
+    const auto& extend = extends[0]->constCast<planner::LogicalExtend>();
+    EXPECT_EQ(extend.getBoundNode()->toString(), "a");
+    EXPECT_EQ(extend.getDirection(), common::ExtendDirection::FWD);
+}
+
+// The second extend of (a)-[r1]->(b)-[r2]->(c) reads one b per r1, so parallel edges repeat b in
+// its batch of bound nodes. Columnar rel scans key that batch by node offset and used to serve only
+// the first position of a repeated node, dropping the rows of the others.
+class IcebugDiskRepeatedBoundNodeTest : public StatsOptimizerTest {
+public:
+    void SetUp() override {
+        StatsOptimizerTest::SetUp();
+        // 0->1 and 1->3 each have three parallel e edges, so a batch repeats node 1 three times.
+        for (const auto* query : {"CREATE NODE TABLE n(id INT64, PRIMARY KEY(id));",
+                 "CREATE REL TABLE e(FROM n TO n, w INT64);",
+                 "CREATE REL TABLE f(FROM n TO n, w INT64);",
+                 "UNWIND range(0, 99) AS i CREATE (:n {id: i});",
+                 "UNWIND [[0, 1, 1], [0, 1, 2], [0, 1, 3], [0, 2, 4], [1, 3, 5], [1, 3, 6], "
+                 "[1, 3, 7], [2, 3, 8]] AS t MATCH (x:n {id: t[1]}), (y:n {id: t[2]}) "
+                 "CREATE (x)-[:e {w: t[3]}]->(y);",
+                 "UNWIND [[1, 2, 10], [2, 0, 11]] AS t MATCH (x:n {id: t[1]}), (y:n {id: t[2]}) "
+                 "CREATE (x)-[:f {w: t[3]}]->(y);"}) {
+            auto result = conn->query(query);
+            ASSERT_TRUE(result->isSuccess()) << query << ": " << result->getErrorMessage();
+        }
+        const auto tempDir = TestHelper::getTempDir(getTestGroupAndName());
+        std::filesystem::create_directories(tempDir);
+        const auto exportDir = common::LocalFileSystem::joinPath(tempDir, "export");
+        auto result = conn->query("EXPORT DATABASE '" + exportDir + "';");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        icebugDB = std::make_unique<main::Database>(
+            common::LocalFileSystem::joinPath(tempDir, "icebug.lbdb"));
+        icebugConn = std::make_unique<main::Connection>(icebugDB.get());
+        result = icebugConn->query(
+            "IMPORT DATABASE '" + exportDir + "' (storage_format = 'icebug-disk');");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        // The same e edges in the flat layout, read from the rels file the export also writes.
+        result = icebugConn->query("CREATE REL TABLE ef(FROM n TO n, w INT64) WITH (storage = '" +
+                                   common::LocalFileSystem::joinPath(exportDir, "rels_e.parquet") +
+                                   "', format = 'icebug-disk');");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+
+    void TearDown() override {
+        icebugConn.reset();
+        icebugDB.reset();
+        StatsOptimizerTest::TearDown();
+    }
+
+    // The query must chain both extends; a hash join between them never repeats a bound node.
+    // outerDirection pins which extend reads the repeated batch.
+    void checkChainedTwoHop(const std::string& query, const std::vector<std::string>& expected,
+        std::optional<common::ExtendDirection> outerDirection = std::nullopt) {
+        auto plan = TestRunner::getLogicalPlan(query, *icebugConn);
+        std::vector<planner::LogicalOperator*> extends;
+        collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::EXTEND,
+            extends);
+        ASSERT_EQ(extends.size(), 2u);
+        ASSERT_TRUE(OptimizerTest::hasOperatorType(extends[0]->getChild(0).get(),
+            planner::LogicalOperatorType::EXTEND));
+        if (outerDirection.has_value()) {
+            ASSERT_EQ(extends[0]->constCast<planner::LogicalExtend>().getDirection(),
+                *outerDirection);
+        }
+        auto result = icebugConn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(TestHelper::convertResultToString(*result, true /* checkOutputOrder */),
+            expected);
+    }
+
+    // r1 in {1, 2, 3} to node 1 times r2 in {5, 6, 7} to node 3, plus 0->2->3.
+    const std::vector<std::string> twoHopOverE{"1|5", "1|6", "1|7", "2|5", "2|6", "2|7", "3|5",
+        "3|6", "3|7", "4|8"};
+    std::unique_ptr<main::Database> icebugDB;
+    std::unique_ptr<main::Connection> icebugConn;
+};
+
+TEST_F(IcebugDiskRepeatedBoundNodeTest, ForwardExtendServesEveryRepeat) {
+    checkChainedTwoHop("MATCH (a:n {id: 0})-[r1:e]->(b:n)-[r2:e]->(c:n) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        twoHopOverE);
+}
+
+TEST_F(IcebugDiskRepeatedBoundNodeTest, BackwardExtendServesEveryRepeat) {
+    checkChainedTwoHop("MATCH (a:n)-[r1:e]->(b:n)-[r2:e]->(c:n {id: 3}) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        twoHopOverE);
+}
+
+TEST_F(IcebugDiskRepeatedBoundNodeTest, FlatLayoutForwardExtendServesEveryRepeat) {
+    checkChainedTwoHop("MATCH (a:n {id: 0})-[r1:ef]->(b:n)-[r2:ef]->(c:n) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        twoHopOverE);
+}
+
+TEST_F(IcebugDiskRepeatedBoundNodeTest, FlatLayoutBackwardExtendServesEveryRepeat) {
+    checkChainedTwoHop("MATCH (a:n)-[r1:ef]->(b:n)-[r2:ef]->(c:n {id: 3}) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        twoHopOverE);
+}
+
+// A multi-rel extend scans its tables one after another over the same batch, so the table that
+// runs the rounds must leave the full batch for the next one.
+TEST_F(IcebugDiskRepeatedBoundNodeTest, MultiRelForwardExtendServesEveryRepeatOfEachTable) {
+    checkChainedTwoHop("MATCH (a:n {id: 0})-[r1:e]->(b:n)-[r2:e|f]->(c:n) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        {"1|5", "1|6", "1|7", "1|10", "2|5", "2|6", "2|7", "2|10", "3|5", "3|6", "3|7", "3|10",
+            "4|8", "4|11"},
+        common::ExtendDirection::FWD);
+}
+
+TEST_F(IcebugDiskRepeatedBoundNodeTest, MultiRelBackwardExtendServesEveryRepeatOfEachTable) {
+    checkChainedTwoHop("MATCH (a:n)-[r1:e|f]->(b:n)-[r2:e]->(c:n {id: 3}) "
+                       "RETURN r1.w, r2.w ORDER BY r1.w, r2.w;",
+        {"1|5", "1|6", "1|7", "2|5", "2|6", "2|7", "3|5", "3|6", "3|7", "4|8", "10|8"},
+        common::ExtendDirection::BWD);
+}
+
+// Nested columns keep no distinct counts, so their estimates use the defaults instead of treating
+// the column as holding a single value.
+TEST_F(OptimizerTest, NestedColumnEstimatesWithoutDistinctCounts) {
+    auto plan = getRoot("MATCH (a:person) WHERE a.usedNames = ['Aida'] RETURN a.ID");
+    std::vector<planner::LogicalOperator*> scans;
+    collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::SCAN_NODE_TABLE,
+        scans);
+    ASSERT_EQ(scans.size(), 1u);
+    const auto numPersons = scans[0]->getCardinality();
+    ASSERT_GT(numPersons, 1u);
+    ASSERT_LT(numPersons, 100u);
+    auto* filter = findFilter(plan->getLastOperator().get());
+    ASSERT_NE(filter, nullptr);
+    // Fewer than 100 rows at the default equality selectivity round up to 1.
+    EXPECT_EQ(filter->getCardinality(), 1u);
+    plan = getRoot("MATCH (a:person) RETURN a.usedNames, count(*)");
+    std::vector<planner::LogicalOperator*> aggregates;
+    collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::AGGREGATE,
+        aggregates);
+    ASSERT_EQ(aggregates.size(), 1u);
+    EXPECT_EQ(aggregates[0]->getCardinality(), numPersons);
 }
 
 TEST_F(OptimizerTest, BoolFoldingCancelsDoubleNegationItProduces) {

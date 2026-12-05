@@ -223,14 +223,21 @@ void ArrowRelTable::initScanState([[maybe_unused]] transaction::Transaction* tra
         }
         relScanState.cachedBoundNodeSelVector.setSelSize(
             relScanState.nodeIDVector->state->getSelVector().getSelSize());
+        // A new batch; a scan stopped mid-round may have left the previous one here.
+        relScanState.allBoundNodePositions.clear();
     }
 
     relScanState.arrowBoundNodeOffsetToSelPos.clear();
+    relScanState.deferredBoundNodePositions.clear();
     for (uint64_t i = 0; i < relScanState.cachedBoundNodeSelVector.getSelSize(); ++i) {
         auto boundNodeIdx = relScanState.cachedBoundNodeSelVector[i];
         const auto boundNodeID = relScanState.nodeIDVector->getValue<nodeID_t>(boundNodeIdx);
-        relScanState.arrowBoundNodeOffsetToSelPos.emplace(boundNodeID.offset, boundNodeIdx);
+        if (!relScanState.arrowBoundNodeOffsetToSelPos.emplace(boundNodeID.offset, boundNodeIdx)
+                 .second) {
+            relScanState.deferredBoundNodePositions.push_back(boundNodeIdx);
+        }
     }
+    removeDeferredBoundNodes(relScanState);
 
     relScanState.arrowCurrentBatchIdx = 0;
     relScanState.arrowCurrentBatchOffset = 0;
@@ -266,13 +273,10 @@ static void readSingleArrowValue(const ArrowSchema* schema, const ArrowArray* ar
 }
 
 bool ArrowRelTable::scanInternal(transaction::Transaction* transaction, TableScanState& scanState) {
-    if (scanState.source == TableScanSource::NONE) {
-        return false;
-    }
-    if (layout == ArrowRelTableLayout::CSR) {
-        return scanCSR(scanState);
-    }
-    return scanFlat(transaction, scanState);
+    return scanBoundNodeRounds(transaction, scanState, [&] {
+        return layout == ArrowRelTableLayout::CSR ? scanCSR(scanState) :
+                                                    scanFlat(transaction, scanState);
+    });
 }
 
 bool ArrowRelTable::scanFlat(transaction::Transaction* transaction, TableScanState& scanState) {

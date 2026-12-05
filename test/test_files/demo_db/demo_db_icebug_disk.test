@@ -133,3 +133,15 @@ Adam|Zhang
 Adam|45.000000
 Karissa|50.000000
 Zhang|25.000000
+
+-LOG StatsInfoReportsParquetRowCount
+-STATEMENT CALL stats_info('user') RETURN cardinality
+---- 1
+4
+
+# The rows match main; the forward plan for this shape is pinned in optimizer_test.cpp.
+-LOG MatchFollowsFromFilteredSource
+-STATEMENT MATCH (a:user {name: 'Adam'})-[f:follows]->(b:user) RETURN f.since, b.name ORDER BY b.name;
+---- 2
+2020|Karissa
+2020|Zhang
