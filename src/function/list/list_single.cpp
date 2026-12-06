@@ -6,8 +6,13 @@ using namespace lbug::common;
 namespace lbug {
 namespace function {
 
-bool singleHandler(uint64_t numSelectedValues, uint64_t /*originalSize*/) {
-    return numSelectedValues == 1;
+std::optional<bool> singleHandler(uint64_t numTrue, uint64_t numNull, uint64_t /*originalSize*/) {
+    if (numTrue > 1) {
+        return false;
+    }
+    // With a NULL, the answer depends on what it stands for: a single true needs exactly one true
+    // element, and a NULL could make it zero or two.
+    return numNull > 0 ? std::nullopt : std::optional<bool>(numTrue == 1);
 }
 
 function_set ListSingleFunction::getFunctionSet() {

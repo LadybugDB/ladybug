@@ -6,8 +6,11 @@ using namespace lbug::common;
 namespace lbug {
 namespace function {
 
-bool noneHandler(uint64_t numSelectedValues, uint64_t /*originalSize*/) {
-    return numSelectedValues == 0;
+std::optional<bool> noneHandler(uint64_t numTrue, uint64_t numNull, uint64_t /*originalSize*/) {
+    if (numTrue > 0) {
+        return false;
+    }
+    return numNull > 0 ? std::nullopt : std::optional<bool>(true);
 }
 
 function_set ListNoneFunction::getFunctionSet() {

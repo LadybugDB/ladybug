@@ -6,8 +6,12 @@ using namespace lbug::common;
 namespace lbug {
 namespace function {
 
-bool allHandler(uint64_t numSelectedValues, uint64_t originalSize) {
-    return numSelectedValues == originalSize;
+std::optional<bool> allHandler(uint64_t numTrue, uint64_t numNull, uint64_t originalSize) {
+    if (numTrue + numNull < originalSize) {
+        // At least one element is false.
+        return false;
+    }
+    return numNull > 0 ? std::nullopt : std::optional<bool>(true);
 }
 
 function_set ListAllFunction::getFunctionSet() {
