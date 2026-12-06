@@ -74,10 +74,10 @@ public:
 
     void validateDebuggingInfo(std::string& value, const std::string& expectedVal);
 
-    // Throws if a length prefix asks for more elements than the input can still hold, given
-    // that each takes at least minElementSize bytes. A larger length can only come from a
-    // corrupted or misread stream, and allocating for it first would exhaust memory instead of
-    // reporting the error.
+    // Throws if a length prefix asks for more elements than the input, or the rest of the read
+    // limit when one is set, can still hold, given that each takes at least minElementSize
+    // bytes. A larger length can only come from a corrupted or misread stream, and allocating
+    // for it first would exhaust memory instead of reporting the error.
     void validateLength(uint64_t length, uint64_t minElementSize = 1) const;
 
     template<typename T>

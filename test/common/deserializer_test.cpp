@@ -111,3 +111,19 @@ TEST(DeserializerTest, BufferReaderRejectsReadPastEnd) {
     uint8_t oneMore = 0;
     EXPECT_THROW(exactDeserializer.deserializeValue(oneMore), RuntimeException);
 }
+
+// Inside a record, a length must also fit the rest of the record: the input goes on, but those
+// bytes belong to the next record, and reading past the limit would only zero-fill.
+TEST(DeserializerTest, StringLengthBeyondReadLimitThrows) {
+    auto writer = std::make_shared<BufferWriter>();
+    Serializer serializer{writer};
+    serializer.serializeValue<uint64_t>(16);
+    serializer.serializeValue<uint64_t>(0);
+    serializer.serializeValue<uint64_t>(0);
+    std::vector<uint8_t> bytes{writer->getBlobData(), writer->getBlobData() + writer->getSize()};
+
+    auto deserializer = deserializerOver(bytes);
+    deserializer.beginReadLimit(2 * sizeof(uint64_t));
+    std::string value;
+    EXPECT_THROW(deserializer.deserializeValue(value), RuntimeException);
+}
