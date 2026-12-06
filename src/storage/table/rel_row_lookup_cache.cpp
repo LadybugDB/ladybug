@@ -27,7 +27,11 @@ RelRowLookupCache::Entry& RelRowLookupCache::getEntry(table_id_t tableID,
             entry.direction == direction) {
             if (entry.appendVersion != appendVersion) {
                 numCachedRows -= entry.rows.size();
-                entry = Entry{tableID, direction, boundNodeOffset, appendVersion};
+                entry = Entry{};
+                entry.tableID = tableID;
+                entry.direction = direction;
+                entry.boundNodeOffset = boundNodeOffset;
+                entry.appendVersion = appendVersion;
             }
             entry.lastUse = numUses;
             return entry;
@@ -37,7 +41,12 @@ RelRowLookupCache::Entry& RelRowLookupCache::getEntry(table_id_t tableID,
         }
     }
     numCachedRows -= leastRecentlyUsed->rows.size();
-    *leastRecentlyUsed = Entry{tableID, direction, boundNodeOffset, appendVersion, numUses};
+    *leastRecentlyUsed = Entry{};
+    leastRecentlyUsed->tableID = tableID;
+    leastRecentlyUsed->direction = direction;
+    leastRecentlyUsed->boundNodeOffset = boundNodeOffset;
+    leastRecentlyUsed->appendVersion = appendVersion;
+    leastRecentlyUsed->lastUse = numUses;
     return *leastRecentlyUsed;
 }
 
