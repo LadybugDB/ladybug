@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -10,6 +11,7 @@
 #include "catalog/catalog.h"
 #include "common/checksum.h"
 #include "common/constants.h"
+#include "common/exception/buffer_manager.h"
 #include "common/exception/checkpoint.h"
 #include "common/exception/internal.h"
 #include "common/exception/io.h"
@@ -331,12 +333,21 @@ static uint64_t getReadOffset(Deserializer& deSer, bool enableChecksums) {
     }
 }
 
+// A failed read or allocation says nothing about the bytes being replayed, so lenient replay must
+// not take it for damage or a torn tail.
+static bool isReadOrAllocationFailure(const std::exception& e) {
+    return dynamic_cast<const IOException*>(&e) != nullptr ||
+           dynamic_cast<const BufferManagerException*>(&e) != nullptr ||
+           dynamic_cast<const std::bad_alloc*>(&e) != nullptr;
+}
+
 // Reads the header with the plain reader whatever the checksum setting: ChecksumWriter writes an
 // object's bytes before its checksum, so the WAL starts with the header in both modes. An
 // attached-graph WAL may have been written by a different session (e.g. a standalone graph
 // session) whose checksum setting differs from the recovering session's, so its checksum flag
 // must come from here. A torn header holds no acknowledged commits: with throwOnWalReplayFailure
-// the read error is rethrown, otherwise nullopt lets non-strict recovery retire the WAL.
+// the error is rethrown, otherwise nullopt lets non-strict recovery retire the WAL. A failed read
+// or allocation is rethrown in both modes, since the header may be intact.
 static std::optional<WALHeader> tryReadWALHeader(FileInfo& fileInfo,
     main::ClientContext& clientContext, bool throwOnWalReplayFailure) {
     try {
@@ -345,6 +356,11 @@ static std::optional<WALHeader> tryReadWALHeader(FileInfo& fileInfo,
         const auto walHeader = readWALHeader(deserializer);
         deserializer.getReader()->onObjectEnd();
         return walHeader;
+    } catch (const std::exception& e) {
+        if (throwOnWalReplayFailure || isReadOrAllocationFailure(e)) {
+            throw;
+        }
+        return std::nullopt;
     } catch (...) {
         if (throwOnWalReplayFailure) {
             throw;
@@ -1170,7 +1186,10 @@ private:
         Deserializer deserializer{std::move(reader)};
         try {
             return WALRecord::deserialize(deserializer, clientContext)->type;
-        } catch (const std::exception&) {
+        } catch (const std::exception& e) {
+            if (isReadOrAllocationFailure(e)) {
+                throw;
+            }
             return std::nullopt;
         }
     }
@@ -1391,7 +1410,7 @@ WALReplayer::WALReplayInfo WALReplayer::dryReplay(FileInfo& fileInfo, bool throw
             }
         }
     } catch (const std::exception& e) {
-        if (throwOnWalReplayFailure) {
+        if (throwOnWalReplayFailure || isReadOrAllocationFailure(e)) {
             throw;
         }
         throwUnlessTornWALTail(fileInfo, clientContext, recordStart, enableChecksums, e.what());
