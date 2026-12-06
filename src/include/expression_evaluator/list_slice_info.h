@@ -110,6 +110,15 @@ public:
         return it == quantifierSelectedCounts.end() ? 0 : it->second;
     }
 
+    void incrementQuantifierNullCount(common::sel_t listEntryPos) {
+        quantifierNullCounts[listEntryPos]++;
+    }
+
+    uint64_t getQuantifierNullCount(common::sel_t listEntryPos) const {
+        auto it = quantifierNullCounts.find(listEntryPos);
+        return it == quantifierNullCounts.end() ? 0 : it->second;
+    }
+
 private:
     void updateSelVector();
 
@@ -121,6 +130,8 @@ private:
     // funcs (ANY/ALL/NONE/SINGLE), whose lists may span multiple slices.
     // Lifetime is one evaluateInternal() call, so it is fresh per data chunk.
     std::unordered_map<common::sel_t, uint64_t> quantifierSelectedCounts;
+    // Same, for elements whose lambda predicate evaluated to NULL.
+    std::unordered_map<common::sel_t, uint64_t> quantifierNullCounts;
 
     ListEntryTracker listEntryTracker;
 
