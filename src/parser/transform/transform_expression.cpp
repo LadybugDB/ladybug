@@ -265,12 +265,26 @@ std::unique_ptr<ParsedExpression> Transformer::transformStringListNullOperatorEx
         return transformNullOperatorExpression(*ctx.oC_NullOperatorExpression(),
             std::move(unaryAddSubtractOrFactorialExpression));
     }
-    if (!ctx.oC_ListOperatorExpression().empty()) {
-        auto result = transformListOperatorExpression(*ctx.oC_ListOperatorExpression(0),
-            std::move(unaryAddSubtractOrFactorialExpression));
-        for (auto i = 1u; i < ctx.oC_ListOperatorExpression().size(); ++i) {
-            result = transformListOperatorExpression(*ctx.oC_ListOperatorExpression(i),
-                std::move(result));
+    auto listOperators = ctx.oC_ListOperatorExpression();
+    if (!listOperators.empty()) {
+        auto result = std::move(unaryAddSubtractOrFactorialExpression);
+        for (auto i = 0u; i < listOperators.size(); ++i) {
+            if (!listOperators[i]->IN()) {
+                result = transformListOperatorExpression(*listOperators[i], std::move(result));
+                continue;
+            }
+            // The grammar gives `x IN y[1:2]` as the operator sequence `IN y`, `[1:2]`.
+            // Subscripts up to the next IN apply to y: `x IN (y[1:2])`, not `(x IN y)[1:2]`.
+            auto raw = result->getRawName() + listOperators[i]->getText();
+            auto list = transformPropertyOrLabelsExpression(
+                *listOperators[i]->oC_PropertyOrLabelsExpression());
+            while (i + 1 < listOperators.size() && !listOperators[i + 1]->IN()) {
+                ++i;
+                raw += listOperators[i]->getText();
+                list = transformListOperatorExpression(*listOperators[i], std::move(list));
+            }
+            result = std::make_unique<ParsedFunctionExpression>(ListContainsFunction::name,
+                std::move(list), std::move(result), std::move(raw));
         }
         return result;
     }
@@ -304,15 +318,9 @@ std::unique_ptr<ParsedExpression> Transformer::transformStringOperatorExpression
 
 std::unique_ptr<ParsedExpression> Transformer::transformListOperatorExpression(
     CypherParser::OC_ListOperatorExpressionContext& ctx, std::unique_ptr<ParsedExpression> child) {
+    // Subscripts only: transformStringListNullOperatorExpression folds IN itself.
+    DASSERT(!ctx.IN());
     auto raw = child->getRawName() + ctx.getText();
-    if (ctx.IN()) { // x IN y
-        auto listContains =
-            std::make_unique<ParsedFunctionExpression>(ListContainsFunction::name, std::move(raw));
-        auto right = transformPropertyOrLabelsExpression(*ctx.oC_PropertyOrLabelsExpression());
-        listContains->addChild(std::move(right));
-        listContains->addChild(std::move(child));
-        return listContains;
-    }
     if (ctx.COLON() || ctx.DOTDOT()) { // x[:]/x[..]
         auto listSlice =
             std::make_unique<ParsedFunctionExpression>(ListSliceFunction::name, std::move(raw));

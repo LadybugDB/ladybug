@@ -1,0 +1,75 @@
+-DATASET CSV empty
+
+--
+
+# Subscripts after IN apply to its list operand: `x IN y[1:2]` is `x IN (y[1:2])`.
+-CASE Issue1775PathNodes
+-STATEMENT CREATE NODE TABLE G(idx INT64, PRIMARY KEY(idx));
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM G TO G);
+---- ok
+-STATEMENT CREATE (v0:G {idx: 0}), (v1:G {idx: 1}), (v2:G {idx: 2}),
+                  (v0)-[:E]->(v1), (v1)-[:E]->(v2), (v2)-[:E]->(v0);
+---- ok
+-STATEMENT MATCH p = (a:G)-[:E*2..2]->(c:G) RETURN nodes(p)[1] IN nodes(p)[2:2] AS has_dup;
+---- 3
+False
+False
+False
+-STATEMENT MATCH p = (a:G)-[:E*2..2]->(c:G) RETURN a.idx, nodes(p)[1] IN nodes(p)[1:2];
+---- 3
+0|True
+1|True
+2|True
+-STATEMENT MATCH p = (a:G)-[:E*2..2]->(c:G) WHERE c IN nodes(p)[3:3] RETURN a.idx;
+---- 3
+0
+1
+2
+-STATEMENT MATCH p = (a:G)-[:E*2..2]->(c:G) WHERE a IN nodes(p)[2:3] RETURN a.idx;
+---- 0
+
+-CASE Issue1775Literals
+-STATEMENT RETURN 1 IN [1,2,3][2:3], 2 IN [1,2,3][2:3], 2 IN [1,2,3][2..3], 1 IN [1,2,3][:1],
+                  1 IN [1,2,3][2:], 3 IN [1,2,3][:], 1 IN ([1,2,3])[2:3];
+---- 1
+False|True|True|True|False|True|False
+-STATEMENT RETURN 1 IN [[1],[2]][1], 1 IN [[1],[2]][2], 3 IN [[1,2,3]][1][2:3];
+---- 1
+True|False|True
+# `[1,2,3][1]` is an INT64, not a list.
+-STATEMENT RETURN 1 IN [1,2,3][1];
+---- error
+Binder exception: Function LIST_CONTAINS did not receive correct arguments:
+Actual:   (INT64,INT64)
+Expected: (LIST,ANY) -> BOOL
+-STATEMENT RETURN 1 IN [1,2][2:2] IN [false], true IN [true] IN [[false],[true]][2];
+---- 1
+True|True
+# Guard: subscripts before IN still apply to its left operand.
+-STATEMENT RETURN [1,2,3][2:3][1] IN [2], [[1],[2]][2][1] IN [2];
+---- 1
+True|True
+-STATEMENT RETURN NOT 1 IN [1,2][2:2], 1 IN [1,2][1:1] AND 2 IN [1,2][2:2], NULL IN [1,2][1:1];
+---- 1
+True|True|
+
+-CASE Issue1775ListProperty
+-STATEMENT CREATE NODE TABLE T(id INT64, xs INT64[], PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:T {id: 1, xs: [1,2,3]}), (:T {id: 2, xs: [3,2,1]});
+---- ok
+-STATEMENT MATCH (t:T) RETURN t.id, 1 IN t.xs[2:3], t.xs[1] IN t.xs[2:3];
+---- 2
+1|False|False
+2|True|False
+-STATEMENT MATCH (t:T) WHERE 3 IN t.xs[1:1] RETURN t.id;
+---- 1
+2
+
+-CASE Issue1775MacroAndLambda
+-STATEMENT CREATE MACRO inSlice(x, l) AS x IN l[2:3];
+---- ok
+-STATEMENT RETURN inSlice(1, [1,2,3]), inSlice(2, [1,2,3]), list_filter([1,2,3], y -> y IN [1,2,3][2:3]);
+---- 1
+False|True|[2,3]
