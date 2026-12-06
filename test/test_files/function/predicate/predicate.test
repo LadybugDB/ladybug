@@ -184,3 +184,42 @@ Bob
 ---- 2
 Bob
 Dan
+
+-CASE ListPredicateNullElements
+# A NULL predicate result is unknown, not false (openCypher three-valued logic).
+-STATEMENT RETURN ANY(x IN [0, NULL] WHERE x = 1), ANY(x IN [1, NULL] WHERE x = 1), ANY(x IN [0, 2] WHERE x = 1), ANY(x IN [NULL, NULL] WHERE x = 1)
+---- 1
+|True|False|
+-STATEMENT RETURN NONE(x IN [0, NULL] WHERE x = 1), NONE(x IN [1, NULL] WHERE x = 1), NONE(x IN [0, 2] WHERE x = 1), NONE(x IN [NULL, NULL] WHERE x = 1)
+---- 1
+|False|True|
+-STATEMENT RETURN ALL(x IN [1, NULL] WHERE x = 1), ALL(x IN [0, NULL] WHERE x = 1), ALL(x IN [1, 1] WHERE x = 1), ALL(x IN [NULL, NULL] WHERE x = 1)
+---- 1
+|False|True|
+-STATEMENT RETURN SINGLE(x IN [1, NULL] WHERE x = 1), SINGLE(x IN [1, 1, NULL] WHERE x = 1), SINGLE(x IN [0, NULL] WHERE x = 1), SINGLE(x IN [1, 0] WHERE x = 1), SINGLE(x IN [NULL, NULL] WHERE x = 1)
+---- 1
+|False||True|
+-STATEMENT RETURN ANY(x IN [] WHERE x = 1), NONE(x IN [] WHERE x = 1), ALL(x IN [] WHERE x = 1), SINGLE(x IN [] WHERE x = 1)
+---- 1
+False|True|True|False
+# A NULL list is still NULL.
+-STATEMENT RETURN ANY(x IN CAST(NULL AS INT64[]) WHERE x = 1)
+---- 1
+
+# A predicate that does not use the variable and is NULL.
+-STATEMENT RETURN ANY(x IN [1, 2] WHERE CAST(NULL AS BOOL)), NONE(x IN [1, 2] WHERE CAST(NULL AS BOOL)), ALL(x IN [1, 2] WHERE CAST(NULL AS BOOL)), SINGLE(x IN [1, 2] WHERE CAST(NULL AS BOOL)), NONE(x IN [] WHERE CAST(NULL AS BOOL))
+---- 1
+||||True
+# The NONE() filter from #1769: a NULL flag must not satisfy NONE.
+-STATEMENT UNWIND [[NULL, 0], [1, 0], [0, 0], [NULL, NULL]] AS l RETURN l, NONE(x IN l WHERE x = 1)
+---- 4
+[,0]|
+[1,0]|False
+[0,0]|True
+[,]|
+-STATEMENT UNWIND [[NULL, 0], [1, 0], [0, 0], [NULL, NULL]] AS l WITH l WHERE NONE(x IN l WHERE x = 1) RETURN l
+---- 1
+[0,0]
+-STATEMENT UNWIND [[NULL, 0], [1, 0], [0, 0], [NULL, NULL]] AS l WITH l WHERE NOT ANY(x IN l WHERE x = 1) RETURN l
+---- 1
+[0,0]
