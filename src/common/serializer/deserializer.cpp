@@ -1,5 +1,7 @@
 #include "common/serializer/deserializer.h"
 
+#include <algorithm>
+
 #include "common/exception/runtime.h"
 #include <format>
 
@@ -16,7 +18,8 @@ void Deserializer::deserializeValue(std::string& value) {
 }
 
 void Deserializer::validateLength(uint64_t length, uint64_t minElementSize) const {
-    const auto remainingSize = reader->getRemainingSize();
+    // Inside a record, the bytes after the read limit belong to the next record.
+    const auto remainingSize = std::min(reader->getRemainingSize(), getRemainingReadLimit());
     if (length > remainingSize / minElementSize) {
         throw RuntimeException(std::format(
             "Corrupted data: read a length of {} at offset {}, but only {} bytes remain.", length,
