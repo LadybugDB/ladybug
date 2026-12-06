@@ -4,32 +4,29 @@
 
 #  IN should work with nested list subscripting
 -CASE Scenario1
--SKIP
 ## VERIFY
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, name STRING, PRIMARY KEY(ID));
 ---- ok
 ## Context: any graph
 -STATEMENT WITH [[1,2,3]] AS list
-           RETURN 3 IN list[0] AS r;
+           RETURN 3 IN list[1] AS r;
 ## Outcome: the result should be, in any order:
 ---- 1
 True
 
 #  IN should work with nested literal list subscripting
 -CASE Scenario2
--SKIP
 ## VERIFY
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, name STRING, PRIMARY KEY(ID));
 ---- ok
 ## Context: any graph
--STATEMENT RETURN 3 IN [[1,2,3]][0] AS r;
+-STATEMENT RETURN 3 IN [[1,2,3]][1] AS r;
 ## Outcome: the result should be, in any order:
 ---- 1
 True
 
 #  IN should work with list slices
 -CASE Scenario3
--SKIP
 ## VERIFY
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, name STRING, PRIMARY KEY(ID));
 ---- ok
@@ -42,7 +39,6 @@ False
 
 #  IN should work with literal list slices
 -CASE Scenario4
--SKIP
 ## VERIFY
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, name STRING, PRIMARY KEY(ID));
 ---- ok
