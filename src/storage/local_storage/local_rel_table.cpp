@@ -1,6 +1,7 @@
 #include "storage/local_storage/local_rel_table.h"
 
 #include <algorithm>
+#include <iterator>
 
 #include "common/enums/rel_direction.h"
 #include "storage/table/rel_table.h"
@@ -199,6 +200,7 @@ bool LocalRelTable::delete_(Transaction*, TableDeleteState& state) {
     for (auto* rowIndexToDeleteFrom : rowIndicesToDeleteFrom) {
         auto& rows = rowIndexToDeleteFrom->rows;
         if (!keepsRow(rowIndexToDeleteFrom)) {
+            DASSERT(rowIndexToDeleteFrom->numDeleted == 0);
             const auto it = std::lower_bound(rows.begin(), rows.end(), matchedRow);
             DASSERT(it != rows.end() && *it == matchedRow);
             rows.erase(it);
@@ -225,6 +227,7 @@ void LocalRelTable::removeDeletedRows() {
             }
         }
     }
+    deletedRows.clear();
 }
 
 bool LocalRelTable::addColumn(TableAddColumnState& addColumnState) {
@@ -285,10 +288,13 @@ bool LocalRelTable::scan(const Transaction* transaction, TableScanState& state) 
             directedIndices[RelDirectionUtils::relDirectionToKeyIdx(relScanState.direction)].index;
         if (localScanState.rowIndices.empty() && localCSRIndex.contains(boundNodeOffset)) {
             const auto& list = localCSRIndex.at(boundNodeOffset);
-            localScanState.rowIndices = list.rows;
-            if (list.numDeleted > 0) {
-                std::erase_if(localScanState.rowIndices,
-                    [this](row_idx_t row) { return isDeleted(row); });
+            if (list.numDeleted == 0) {
+                localScanState.rowIndices = list.rows;
+            } else {
+                localScanState.rowIndices.reserve(list.size());
+                std::copy_if(list.rows.begin(), list.rows.end(),
+                    std::back_inserter(localScanState.rowIndices),
+                    [this](row_idx_t row) { return !isDeleted(row); });
             }
             localScanState.nextRowToScan = 0;
             DASSERT(

@@ -294,3 +294,42 @@ K|1|6|4506
 -STATEMENT MATCH ()-[e:K]->() RETURN count(e);
 ---- 1
 2066
+
+# Passes on main too. Node 1's and node 2's lists keep deleted rows during the SET, and the
+# DETACH DELETE compacts both midway.
+-CASE SetAndDetachDeleteOverKeptDeletedRows
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2}), (:P {id: 3});
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}), (c:P {id: 3})
+           UNWIND range(1, 300) AS i
+           CREATE (a)-[:K {since: i}]->(b)
+           WITH a, c, i WHERE i <= 200
+           CREATE (a)-[:K {since: 1000 + i}]->(c);
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) WHERE r.since % 3 = 0 DELETE r;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(:P {id: 2}) WHERE r.since % 3 = 1 SET r.since = r.since + 10000;
+---- ok
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(b:P) RETURN b.id, count(r), sum(r.since) ORDER BY b.id;
+---- 2
+2|200|1030000
+3|200|220100
+-STATEMENT MATCH (b:P {id: 2}) DETACH DELETE b;
+---- ok
+-STATEMENT MATCH (a:P)-[r:K]->(b:P) RETURN a.id, b.id, count(r), sum(r.since);
+---- 1
+1|3|200|220100
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (a:P)-[r:K]->(b:P) RETURN a.id, b.id, count(r), sum(r.since);
+---- 1
+1|3|200|220100
+-STATEMENT MATCH (p:P) RETURN count(p);
+---- 1
+2

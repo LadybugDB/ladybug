@@ -24,7 +24,10 @@ struct LocalRelRows {
     row_idx_vec_t rows;
     common::row_idx_t numDeleted = 0;
 
-    common::row_idx_t size() const { return rows.size() - numDeleted; }
+    common::row_idx_t size() const {
+        DASSERT(rows.size() >= numDeleted);
+        return rows.size() - numDeleted;
+    }
     bool empty() const { return size() == 0; }
 };
 
