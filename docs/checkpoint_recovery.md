@@ -134,10 +134,14 @@ point on, so a transaction it cancelled before that point is applied.
 The rule is a heuristic. Without checksums a record that does not decode counts as damaged. The
 next record is found through the length fields, so a damaged length field hides the records after
 it, and they are dropped with the tail, even when a `CHECKPOINT` record is among them; recovery
-then replays transactions the checkpoint already applied. A damaged record whose data holds an
-aligned 4 KiB block of zeros counts as a hole, so the records after it are dropped too. A power loss
-that leaves other damage before intact records, such as stale data or a hole smaller than 4 KiB,
-refuses the open. With `throwOnWalReplayFailure` true, every failure refuses the open.
+then replays transactions the checkpoint already applied. A damaged `CHECKPOINT` record is not
+recognized either: if the open is refused and no intact `CHECKPOINT` record follows it, the error
+advises truncating the WAL at it, and recovering from the truncated WAL replays the transactions
+that checkpoint already applied. A damaged record whose data holds an aligned 4 KiB block of zeros
+counts as a hole, so the records after it are dropped too. A power loss that leaves other damage
+before intact records, such as stale data or a hole smaller than 4 KiB, refuses the open. A failed
+read or allocation, including a full buffer pool, is not damage: the open fails with that error and
+the WAL is kept. With `throwOnWalReplayFailure` true, every failure refuses the open.
 
 ## Checkpoint bundle format
 
