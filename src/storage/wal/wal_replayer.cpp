@@ -19,6 +19,7 @@
 #include "common/file_system/file_info.h"
 #include "common/file_system/file_system.h"
 #include "common/file_system/virtual_file_system.h"
+#include "common/serializer/buffer_reader.h"
 #include "common/serializer/buffered_file.h"
 #include "common/string_utils.h"
 #include "common/system_message.h"
@@ -1096,7 +1097,9 @@ public:
         // sizes are multiples of 8 combine into the checksum of the whole payload.
         const auto emptyChecksum = checksum(nullptr, 0);
         auto result = emptyChecksum;
-        std::vector<uint8_t> chunk(std::min(payloadSize, WINDOW_SIZE));
+        // checksum() loads 8-byte words, so it reads an aligned copy, not a pointer into the
+        // window.
+        chunk.resize(std::min(payloadSize, WINDOW_SIZE));
         for (uint64_t done = 0; done < payloadSize;) {
             const auto size = std::min(WINDOW_SIZE, payloadSize - done);
             read(chunk.data(), size, offset + done);
@@ -1141,12 +1144,13 @@ public:
     // Whether [offset, offset + size) overlaps a file-system-block-aligned run of zeros: a hole
     // that a power loss left in data written after the last sync, not damage to synced data.
     bool overlapsZeroBlock(uint64_t offset, uint64_t size) {
-        std::vector<uint8_t> block(ZERO_BLOCK_SIZE);
         for (auto blockStart = offset / ZERO_BLOCK_SIZE * ZERO_BLOCK_SIZE;
-             blockStart < offset + size && blockStart + ZERO_BLOCK_SIZE <= fileSize;
+             blockStart < offset + size && fileSize >= ZERO_BLOCK_SIZE &&
+             blockStart <= fileSize - ZERO_BLOCK_SIZE;
              blockStart += ZERO_BLOCK_SIZE) {
-            read(block.data(), ZERO_BLOCK_SIZE, blockStart);
-            if (std::ranges::all_of(block, [](uint8_t byte) { return byte == 0; })) {
+            const auto* block = windowAt(blockStart, ZERO_BLOCK_SIZE);
+            if (std::all_of(block, block + ZERO_BLOCK_SIZE,
+                    [](uint8_t byte) { return byte == 0; })) {
                 return true;
             }
         }
@@ -1172,17 +1176,26 @@ private:
         if (enableChecksums && !checksumMatches(offset, frameSize - checksumSize)) {
             return std::nullopt;
         }
-        const auto type = decodeRecordType(offset);
+        const auto type = decodeRecordType(offset, frameSize - checksumSize);
         if (enableChecksums) {
             return type.value_or(WALRecordType::INVALID_RECORD);
         }
         return type;
     }
 
-    // The type of the record frame at `offset`, or nullopt when it does not decode.
-    std::optional<WALRecordType> decodeRecordType(uint64_t offset) {
-        auto reader = std::make_unique<BufferedFileReader>(fileInfo);
-        reader->resetReadOffset(offset);
+    // The type of the record at `offset`, whose length prefix and payload take `recordSize` bytes,
+    // or nullopt when it does not decode. A record that fits in the window is decoded from it; the
+    // window does not change until the decode returns. A larger one is read from the file.
+    std::optional<WALRecordType> decodeRecordType(uint64_t offset, uint64_t recordSize) {
+        std::unique_ptr<Reader> reader;
+        if (recordSize <= WINDOW_SIZE) {
+            reader = std::make_unique<BufferReader>(windowAt(offset, recordSize),
+                static_cast<size_t>(recordSize));
+        } else {
+            auto fileReader = std::make_unique<BufferedFileReader>(fileInfo);
+            fileReader->resetReadOffset(offset);
+            reader = std::move(fileReader);
+        }
         Deserializer deserializer{std::move(reader)};
         try {
             return WALRecord::deserialize(deserializer, clientContext)->type;
@@ -1204,18 +1217,23 @@ private:
         windowStart = offset;
     }
 
-    void read(void* data, uint64_t size, uint64_t offset) {
+    // The bytes [offset, offset + size) of the file, in the window.
+    uint8_t* windowAt(uint64_t offset, uint64_t size) {
+        if (size > WINDOW_SIZE) {
+            throw InternalException(std::format(
+                "Read of {} bytes exceeds the {}-byte WAL tail window.", size, WINDOW_SIZE));
+        }
         if (offset > fileSize || size > fileSize - offset) {
             throw InternalException(
                 std::format("Read of {} bytes at byte {} runs past the end of WAL {}.", size,
                     offset, fileInfo.path));
         }
-        if (size > WINDOW_SIZE) {
-            fileInfo.readFromFile(data, size, offset);
-            return;
-        }
         loadWindow(offset, size);
-        std::memcpy(data, window.data() + (offset - windowStart), size);
+        return window.data() + (offset - windowStart);
+    }
+
+    void read(void* data, uint64_t size, uint64_t offset) {
+        std::memcpy(data, windowAt(offset, size), size);
     }
 
     std::optional<uint64_t> firstNonZeroByte(uint64_t offset) {
@@ -1240,6 +1258,7 @@ private:
     bool enableChecksums;
     std::vector<uint8_t> window;
     uint64_t windowStart = 0;
+    std::vector<uint8_t> chunk;
 };
 
 enum class WALFailureKind : uint8_t { TORN_TAIL, UNREPLAYABLE_RECORD, DAMAGED_RECORD };
