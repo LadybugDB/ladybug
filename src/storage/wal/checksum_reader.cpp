@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "common/checksum.h"
+#include "common/exception/io.h"
 #include "common/exception/storage.h"
 #include "common/serializer/buffered_file.h"
 #include "common/serializer/deserializer.h"
@@ -31,6 +32,9 @@ static void resizeBufferIfNeeded(std::unique_ptr<MemoryBuffer>& entryBuffer, uin
 void ChecksumReader::read(uint8_t* data, uint64_t size) {
     try {
         deserializer.read(data, size);
+    } catch (const common::IOException&) {
+        // A failed read says nothing about the record's bytes, so it is not a mismatch.
+        throw;
     } catch (const std::exception&) {
         if (currentEntrySize.has_value()) {
             throw common::StorageException(std::string{checksumMismatchMessage});

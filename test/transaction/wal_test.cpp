@@ -11,15 +11,18 @@
 #include "api_test/api_test.h"
 #include "binder/ddl/bound_alter_info.h"
 #include "common/checksum.h"
+#include "common/exception/buffer_manager.h"
 #include "common/exception/io.h"
 #include "common/exception/runtime.h"
 #include "common/exception/storage.h"
+#include "common/file_system/local_file_system.h"
 #include "common/file_system/virtual_file_system.h"
 #include "common/serializer/buffer_reader.h"
 #include "common/serializer/buffer_writer.h"
 #include "common/serializer/deserializer.h"
 #include "common/serializer/serializer.h"
 #include "gmock/gmock.h"
+#include "storage/buffer_manager/buffer_manager.h"
 #include "storage/buffer_manager/memory_manager.h"
 #include "storage/storage_utils.h"
 #include "storage/wal/local_wal.h"
@@ -43,6 +46,7 @@ protected:
     void testStrayWALFile(const std::function<void()>& setupNewDBFunc);
     void setupChecksumMismatchTest(std::function<void(std::ofstream&)> corruptFunc);
     void expectChecksumSettingError();
+    void expectOpenFailsOnWALRead(const std::string& walPath, uint64_t failOffset);
 };
 
 class FailingSyncFileSystem final : public FileSystem, public DirectorySyncFileSystem {
@@ -1755,6 +1759,213 @@ TEST_F(WalTest, DamagedLastRecordIsATornTail) {
     flipWALByte(walPath, offsets.back() + sizeof(uint64_t));
     createDBAndConn();
     EXPECT_EQ(tornTailTableCount(*conn), 2u);
+}
+
+// Running out of buffer pool while replaying says nothing about the WAL: the open fails with that
+// error instead of calling the record damaged and advising to truncate the WAL, and a larger buffer
+// pool then recovers the commit.
+TEST_F(WalTest, BufferPoolExhaustedDuringReplayKeepsWAL) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    const uint64_t stringSize = 48ull << 20;
+    systemConfig->bufferPoolSize = 1ull << 30;
+    createDBAndConn();
+    ASSERT_TRUE(conn->query("CALL force_checkpoint_on_close=false")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL auto_checkpoint=false")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE big(id INT64 PRIMARY KEY, s STRING)")->isSuccess());
+    {
+        auto res =
+            conn->query(std::format("CREATE (:big {{id: 1, s: repeat('x', {})}})", stringSize));
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    }
+    conn.reset();
+    database.reset();
+    systemConfig->bufferPoolSize = 16ull << 20;
+    EXPECT_THROW(
+        {
+            try {
+                createDBAndConn();
+            } catch (std::exception& e) {
+                EXPECT_THAT(e.what(), testing::Not(testing::HasSubstr("truncate")));
+                throw;
+            }
+        },
+        lbug::common::BufferManagerException);
+    systemConfig->bufferPoolSize = 1ull << 30;
+    createDBAndConn();
+    auto res = conn->query("MATCH (b:big) RETURN size(b.s)");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    ASSERT_TRUE(res->hasNext());
+    EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), stringSize);
+}
+
+// Serves the WAL from the local file system and fails the first read that reaches failOffset, as a
+// disk error would.
+class FailingWALReadFileSystem final : public FileSystem {
+public:
+    // databasePath limits which files the local file system removes, as in the database's own.
+    FailingWALReadFileSystem(std::string databasePath, std::string walPath, uint64_t failOffset,
+        bool* readFailed)
+        : local{std::move(databasePath)}, walPath{std::move(walPath)}, failOffset{failOffset},
+          readFailed{readFailed} {}
+
+    bool canHandleFile(const std::string_view path) const override { return path == walPath; }
+
+    std::unique_ptr<FileInfo> openFile(const std::string& path, FileOpenFlags flags,
+        lbug::main::ClientContext* context = nullptr) override {
+        return std::make_unique<WALFileInfo>(path, this, local.openFile(path, flags, context));
+    }
+
+    bool fileOrPathExists(const std::string& path,
+        lbug::main::ClientContext* context = nullptr) override {
+        return local.fileOrPathExists(path, context);
+    }
+
+    void removeFileIfExists(const std::string& path,
+        const lbug::main::ClientContext* context = nullptr) override {
+        local.removeFileIfExists(path, context);
+    }
+
+    void syncFile(const FileInfo& fileInfo) const override { localInfo(fileInfo).syncFile(); }
+
+protected:
+    void readFromFile(FileInfo& fileInfo, void* buffer, uint64_t numBytes,
+        uint64_t position) const override {
+        if (!*readFailed && position + numBytes > failOffset) {
+            *readFailed = true;
+            throw IOException{"Injected WAL read failure."};
+        }
+        localInfo(fileInfo).readFromFile(buffer, numBytes, position);
+    }
+
+    int64_t readFile(FileInfo& fileInfo, void* buf, size_t numBytes) const override {
+        return localInfo(fileInfo).readFile(buf, numBytes);
+    }
+
+    void writeFile(FileInfo& fileInfo, const uint8_t* buffer, uint64_t numBytes,
+        uint64_t offset) const override {
+        localInfo(fileInfo).writeFile(buffer, numBytes, offset);
+    }
+
+    int64_t seek(FileInfo& fileInfo, uint64_t offset, int whence) const override {
+        return localInfo(fileInfo).seek(offset, whence);
+    }
+
+    void truncate(FileInfo& fileInfo, uint64_t size) const override {
+        localInfo(fileInfo).truncate(size);
+    }
+
+    uint64_t getFileSize(const FileInfo& fileInfo) const override {
+        return localInfo(fileInfo).getFileSize();
+    }
+
+private:
+    struct WALFileInfo final : FileInfo {
+        WALFileInfo(std::string path, FileSystem* fileSystem, std::unique_ptr<FileInfo> localInfo)
+            : FileInfo{std::move(path), fileSystem}, localInfo{std::move(localInfo)} {}
+
+        std::unique_ptr<FileInfo> localInfo;
+    };
+
+    static FileInfo& localInfo(const FileInfo& fileInfo) {
+        return *fileInfo.constCast<WALFileInfo>().localInfo;
+    }
+
+    LocalFileSystem local;
+    std::string walPath;
+    uint64_t failOffset;
+    bool* readFailed;
+};
+
+// Opens the database with the first read of walPath that reaches failOffset failing: the open must
+// fail with that IOException, without advice to truncate.
+void WalTest::expectOpenFailsOnWALRead(const std::string& walPath, uint64_t failOffset) {
+    bool readFailed = false;
+    auto constructBM = [&](const lbug::main::Database& db) {
+        getFileSystem(db)->registerFileSystem(std::make_unique<FailingWALReadFileSystem>(
+            databasePath, walPath, failOffset, &readFailed));
+        return std::make_unique<lbug::storage::BufferManager>(databasePath, databasePath + ".tmp",
+            systemConfig->bufferPoolSize, systemConfig->maxDBSize, getFileSystem(db),
+            systemConfig->readOnly);
+    };
+    EXPECT_THROW(
+        {
+            try {
+                database = constructDB(databasePath, *systemConfig, constructBM);
+            } catch (std::exception& e) {
+                EXPECT_THAT(e.what(), testing::Not(testing::HasSubstr("truncate")));
+                throw;
+            }
+        },
+        IOException);
+    EXPECT_TRUE(readFailed);
+}
+
+// A failed read while replaying says nothing about the WAL either: the open fails with that error,
+// and the next open recovers the commit.
+TEST_F(WalTest, ReadFailureDuringReplayKeepsWAL) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    const uint64_t stringSize = 64 * 1024;
+    createDBAndConn();
+    ASSERT_TRUE(conn->query("CALL force_checkpoint_on_close=false")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL auto_checkpoint=false")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE big(id INT64 PRIMARY KEY, s STRING)")->isSuccess());
+    {
+        auto res =
+            conn->query(std::format("CREATE (:big {{id: 1, s: repeat('x', {})}})", stringSize));
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    }
+    conn.reset();
+    database.reset();
+    const auto walPath = lbug::storage::StorageUtils::getWALFilePath(databasePath);
+    const auto walSize = std::filesystem::file_size(walPath);
+    ASSERT_GT(walSize, stringSize);
+    // Inside the string, past the reader's first page of the WAL.
+    expectOpenFailsOnWALRead(walPath, walSize - stringSize / 2);
+    createDBAndConn();
+    auto res = conn->query("MATCH (b:big) RETURN size(b.s)");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    ASSERT_TRUE(res->hasNext());
+    EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), stringSize);
+}
+
+// A failed read of an attached graph's WAL header does not make the header torn, so the graph's WAL
+// is kept instead of retired. Graph commits go to the main WAL, so the graph WAL's commit comes
+// from a standalone session on the graph's file, which leaves the row's label and columns null.
+TEST_F(WalTest, GraphWALHeaderReadFailureKeepsGraphWAL) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    ASSERT_TRUE(conn->query("CALL force_checkpoint_on_close=false")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL auto_checkpoint=false")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE GRAPH g ANY")->isSuccess());
+    ASSERT_TRUE(conn->query("USE GRAPH g")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:User {name: 'Alice'})")->isSuccess());
+    ASSERT_TRUE(conn->query("USE GRAPH main")->isSuccess());
+    ASSERT_TRUE(conn->query("CHECKPOINT")->isSuccess());
+    conn.reset();
+    database.reset();
+    const auto graphPath = lbug::storage::StorageUtils::getGraphPath(databasePath, "g");
+    const auto graphWALPath = lbug::storage::StorageUtils::getWALFilePath(graphPath);
+    {
+        auto graphConfig = *systemConfig;
+        graphConfig.autoCheckpoint = false;
+        graphConfig.forceCheckpointOnClose = false;
+        lbug::main::Database graphDatabase{graphPath, graphConfig};
+        lbug::main::Connection graphConnection{&graphDatabase};
+        ASSERT_TRUE(graphConnection.query("CREATE (:User {name: 'Bob'})")->isSuccess());
+    }
+    ASSERT_GT(std::filesystem::file_size(graphWALPath), 0u);
+    expectOpenFailsOnWALRead(graphWALPath, 0 /* failOffset */);
+    createDBAndConn();
+    ASSERT_TRUE(conn->query("USE GRAPH g")->isSuccess());
+    auto res = conn->query("MATCH (n) RETURN COUNT(n)");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    ASSERT_TRUE(res->hasNext());
+    EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 2);
 }
 
 // A zero-filled end after the last record, which a power loss can also leave, is a torn tail.
