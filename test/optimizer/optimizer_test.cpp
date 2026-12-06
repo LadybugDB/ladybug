@@ -13,6 +13,7 @@
 #include "binder/expression/expression_util.h"
 #include "binder/expression/property_expression.h"
 #include "catalog/catalog.h"
+#include "catalog/catalog_entry/index_catalog_entry.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "common/enums/rel_direction.h"
@@ -37,8 +38,10 @@
 #include "planner/operator/scan/logical_query_primary_key_lookup.h"
 #include "planner/operator/scan/logical_scan_node_table.h"
 #include "planner/operator/sip/logical_semi_masker.h"
+#include "storage/index/art_index.h"
 #include "storage/stats/planner_stats.h"
 #include "storage/storage_manager.h"
+#include "storage/table/node_table.h"
 #include "test_runner/test_runner.h"
 #include "transaction/transaction.h"
 #include <format>
@@ -1701,6 +1704,115 @@ TEST_F(OptimizerTest, CountExtendChainWithParameterIndexScan) {
         conn->execute(prepared.get(), std::make_pair(std::string("name"), std::string("n1")));
     ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
     ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 1);
+}
+
+// CREATE INDEX refuses icebug-disk tables, but a database created before that check can hold an
+// ART index on one. It is built from the table's node groups, not from its parquet rows, so filters
+// on its column must still scan the table.
+class IcebugDiskIndexTest : public StatsOptimizerTest {
+public:
+    void createUserTable() {
+        const auto storage = TestHelper::appendLbugRootPath("dataset/demo-db/icebug-disk/");
+        auto result = conn->query("CREATE NODE TABLE user(id INT32, name STRING, age INT64, "
+                                  "PRIMARY KEY(id)) WITH (storage = '" +
+                                  storage + "', format = 'icebug-disk');");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+
+    // Adds the index the way a checkpointed catalog holds it, without the binder.
+    void addArtIndex(const std::string& indexName, const std::string& propertyName,
+        bool isPrimary) {
+        auto* context = conn->getClientContext();
+        ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+        auto* transaction = transaction::Transaction::Get(*context);
+        auto* catalog = catalog::Catalog::Get(*context);
+        auto* entry = catalog->getTableCatalogEntry(transaction, "user");
+        const auto tableID = entry->getTableID();
+        const auto& indexType = storage::ArtPrimaryKeyIndex::getIndexType().typeName;
+        storage::IndexInfo indexInfo{indexName, indexType, tableID,
+            {entry->getColumnID(propertyName)},
+            {entry->getProperty(propertyName).getType().getPhysicalType()}, isPrimary,
+            true /* isBuiltin */};
+        getUserTable().buildIndexAndAdd(context,
+            storage::ArtPrimaryKeyIndex::createNewIndex(std::move(indexInfo)));
+        catalog->createIndex(transaction,
+            std::make_unique<catalog::IndexCatalogEntry>(indexType, tableID, indexName,
+                std::vector<common::property_id_t>{entry->getPropertyID(propertyName)},
+                std::make_unique<catalog::BuiltinIndexAuxInfo>()),
+            true /* skipLoggingToWAL */);
+        ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+        assertIndexLoaded(indexName, isPrimary);
+    }
+
+    void assertIndexLoaded(const std::string& indexName, bool isPrimary) {
+        auto& table = getUserTable();
+        ASSERT_TRUE(database->getCatalog()->containsIndex(
+            &transaction::DUMMY_CHECKPOINT_TRANSACTION, table.getTableID(), indexName));
+        auto index = table.getIndex(indexName);
+        ASSERT_TRUE(index.has_value());
+        ASSERT_EQ(index.value()->isPrimary(), isPrimary);
+        if (isPrimary) {
+            ASSERT_EQ(table.tryGetPrimaryKeyIndex(), index.value());
+        }
+    }
+
+    void reopen() {
+        if (inMemMode) {
+            return;
+        }
+        ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+        conn.reset();
+        createDBAndConn();
+    }
+
+    void expectPlainScan(const std::string& query, std::vector<std::string> expected) {
+        auto plan = getRoot(query);
+        std::vector<planner::LogicalOperator*> scans;
+        collectOperators(plan->getLastOperator().get(),
+            planner::LogicalOperatorType::SCAN_NODE_TABLE, scans);
+        ASSERT_EQ(scans.size(), 1u);
+        ASSERT_EQ(scans[0]->constCast<planner::LogicalScanNodeTable>().getScanType(),
+            planner::LogicalScanNodeTableType::SCAN);
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        sortAndCheckTestResults(TestHelper::convertResultToString(*result), expected);
+    }
+
+private:
+    storage::NodeTable& getUserTable() {
+        auto* context = conn->getClientContext();
+        auto tableID =
+            catalog::Catalog::Get(*context)
+                ->getTableCatalogEntry(&transaction::DUMMY_CHECKPOINT_TRANSACTION, "user")
+                ->getTableID();
+        return storage::StorageManager::Get(*context)
+            ->getTable(tableID)
+            ->cast<storage::NodeTable>();
+    }
+};
+
+TEST_F(IcebugDiskIndexTest, EqualityIgnoresSecondaryIndex) {
+    createUserTable();
+    ASSERT_NO_FATAL_FAILURE(addArtIndex("user_name", "name", false /* isPrimary */));
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_NO_FATAL_FAILURE(assertIndexLoaded("user_name", false /* isPrimary */));
+    const std::string query = "MATCH (u:user) WHERE u.name = 'Karissa' RETURN u.id;";
+    ASSERT_NO_FATAL_FAILURE(expectPlainScan(query, {"250"}));
+    auto result = conn->query("DROP INDEX user.user_name;");
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_NO_FATAL_FAILURE(expectPlainScan(query, {"250"}));
+}
+
+// Without the default hash index, an ART index on the key becomes the primary index, which range
+// filters use.
+TEST_F(IcebugDiskIndexTest, RangeIgnoresPrimaryIndex) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    createUserTable();
+    ASSERT_NO_FATAL_FAILURE(addArtIndex("user_pk", "id", true /* isPrimary */));
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_NO_FATAL_FAILURE(assertIndexLoaded("user_pk", true /* isPrimary */));
+    ASSERT_NO_FATAL_FAILURE(expectPlainScan(
+        "MATCH (u:user) WHERE u.id > CAST(100 AS INT32) RETURN u.id;", {"250", "300"}));
 }
 
 TEST_F(StatsOptimizerTest, FilterPushDownOrdersMostSelectivePredicateFirst) {

@@ -574,7 +574,8 @@ std::unique_ptr<BoundStatement> Binder::bindCreateIndex(const Statement& stateme
     validateNodeTableType(tableEntry);
     validateColumnExistence(tableEntry, info.propertyName);
     auto nodeTableEntry = tableEntry->ptrCast<NodeTableCatalogEntry>();
-    if (!nodeTableEntry->getStorage().empty()) {
+    if (!nodeTableEntry->getStorage().empty() ||
+        nodeTableEntry->getStorageFormat() != StorageFormat::NONE) {
         throw BinderException("CREATE INDEX is only supported on native node tables.");
     }
     // A partitioned parent holds no physical storage, and each partition owns its own
