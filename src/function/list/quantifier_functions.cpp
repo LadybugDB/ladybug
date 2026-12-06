@@ -26,17 +26,21 @@ void execQuantifierFunc(quantifier_handler handler,
     auto& filterVector = *input[1];
     auto& filterSelVector = *inputSelVectors[1];
     DASSERT(filterSelVector.isUnfiltered());
-    bool isConstantTrueExpr = listLambdaBindData->lambdaParamEvaluators.empty() &&
-                              !filterVector.isNull(filterSelVector[0]) &&
-                              filterVector.getValue<bool>(filterSelVector[0]);
+    // A predicate without lambda parameters has the same value for every element.
+    const bool isConstantExpr = listLambdaBindData->lambdaParamEvaluators.empty();
+    const bool isConstantNullExpr = isConstantExpr && filterVector.isNull(filterSelVector[0]);
+    const bool isConstantTrueExpr =
+        isConstantExpr && !isConstantNullExpr && filterVector.getValue<bool>(filterSelVector[0]);
 
-    if (!isConstantTrueExpr && !listLambdaBindData->lambdaParamEvaluators.empty()) {
+    if (!isConstantExpr) {
         // Accumulate per-list counts for this slice. The filter vector is indexed by
         // slice position (unfiltered, size == slice size), not by data offset.
         for (sel_t i = 0; i < sliceInfo->getSliceSize(); ++i) {
-            if (!filterVector.isNull(i) && filterVector.getValue<bool>(i)) {
-                const auto [listEntryPos, dataOffset] = sliceInfo->getPos(i);
-                (void)dataOffset;
+            const auto [listEntryPos, dataOffset] = sliceInfo->getPos(i);
+            (void)dataOffset;
+            if (filterVector.isNull(i)) {
+                sliceInfo->incrementQuantifierNullCount(listEntryPos);
+            } else if (filterVector.getValue<bool>(i)) {
                 sliceInfo->incrementQuantifierCount(listEntryPos);
             }
         }
@@ -50,19 +54,23 @@ void execQuantifierFunc(quantifier_handler handler,
                 result.setNull((*resultSelVector)[i], true);
                 continue;
             }
-            result.setNull((*resultSelVector)[i], false);
             auto srcListEntry = inputVector.getValue<list_entry_t>(pos);
-            uint64_t numSelectedValues = 0;
-            if (isConstantTrueExpr) {
-                numSelectedValues = srcListEntry.size;
-            } else if (listLambdaBindData->lambdaParamEvaluators.empty()) {
-                // Constant false (or null, treated as false here since isConstantTrue
-                // requires non-null true).
-                numSelectedValues = 0;
-            } else {
-                numSelectedValues = sliceInfo->getQuantifierCount(pos);
+            uint64_t numTrue = 0;
+            uint64_t numNull = 0;
+            if (isConstantNullExpr) {
+                numNull = srcListEntry.size;
+            } else if (isConstantTrueExpr) {
+                numTrue = srcListEntry.size;
+            } else if (!isConstantExpr) {
+                numTrue = sliceInfo->getQuantifierCount(pos);
+                numNull = sliceInfo->getQuantifierNullCount(pos);
             }
-            result.setValue((*resultSelVector)[i], handler(numSelectedValues, srcListEntry.size));
+            const auto resultPos = (*resultSelVector)[i];
+            const auto value = handler(numTrue, numNull, srcListEntry.size);
+            result.setNull(resultPos, !value.has_value());
+            if (value.has_value()) {
+                result.setValue(resultPos, *value);
+            }
         }
     }
 }

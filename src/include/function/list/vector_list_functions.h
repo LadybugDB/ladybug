@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "common/vector/value_vector.h"
 #include "function/function.h"
 
@@ -185,7 +187,11 @@ struct ListReduceFunction {
     static function_set getFunctionSet();
 };
 
-using quantifier_handler = std::function<bool(uint64_t numSelectedValues, uint64_t originalSize)>;
+// Decides a quantifier's result from the number of list elements whose predicate was true, the
+// number whose predicate was NULL, and the list size. std::nullopt means the result is NULL
+// (openCypher three-valued logic).
+using quantifier_handler =
+    std::function<std::optional<bool>(uint64_t numTrue, uint64_t numNull, uint64_t originalSize)>;
 
 void execQuantifierFunc(quantifier_handler handler,
     const std::vector<std::shared_ptr<common::ValueVector>>& input,
