@@ -1757,8 +1757,54 @@ TEST_F(WalTest, DamagedLastRecordIsATornTail) {
     const auto offsets = walRecordOffsets(walPath, true);
     ASSERT_FALSE(offsets.empty());
     flipWALByte(walPath, offsets.back() + sizeof(uint64_t));
+    systemConfig->throwOnWalReplayFailure = true;
+    EXPECT_THROW(createDBAndConn(), lbug::common::Exception);
+    systemConfig->throwOnWalReplayFailure = false;
     createDBAndConn();
     EXPECT_EQ(tornTailTableCount(*conn), 2u);
+}
+
+// A frame larger than the torn-tail check's 1 MiB window is checksummed in chunks and decoded from
+// the file. As the only intact frame after a damaged record, it alone makes lenient replay refuse.
+TEST_F(WalTest, IntactFrameLargerThanWindowAfterDamageRefusesToOpen) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0 || !systemConfig->enableChecksums) {
+        GTEST_SKIP();
+    }
+    ASSERT_TRUE(conn->query("CALL force_checkpoint_on_close=false")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL auto_checkpoint=false")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE big(id INT64 PRIMARY KEY, s STRING)")->isSuccess());
+    {
+        auto res = conn->query("CREATE (:big {id: 1, s: repeat('x', 3 * 1024 * 1024)})");
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    }
+    conn.reset();
+    database.reset();
+    const auto walPath = lbug::storage::StorageUtils::getWALFilePath(databasePath);
+    const auto offsets = walRecordOffsets(walPath, true);
+    const auto walSize = std::filesystem::file_size(walPath);
+    auto largest = 0u;
+    for (auto i = 1u; i < offsets.size(); i++) {
+        const auto end = i + 1 < offsets.size() ? offsets[i + 1] : walSize;
+        const auto largestEnd = largest + 1 < offsets.size() ? offsets[largest + 1] : walSize;
+        if (end - offsets[i] > largestEnd - offsets[largest]) {
+            largest = i;
+        }
+    }
+    ASSERT_GT(largest, 0u);
+    ASSERT_LT(largest + 1, offsets.size());
+    ASSERT_GT(offsets[largest + 1] - offsets[largest], 1u << 20);
+    flipWALByte(walPath, offsets[largest - 1] + sizeof(uint64_t));
+    std::filesystem::resize_file(walPath, offsets[largest + 1]);
+    EXPECT_THROW(
+        {
+            try {
+                createDBAndConn();
+            } catch (std::exception& e) {
+                EXPECT_THAT(e.what(), testing::HasSubstr("intact records follow"));
+                throw;
+            }
+        },
+        lbug::common::Exception);
 }
 
 // Running out of buffer pool while replaying says nothing about the WAL: the open fails with that
