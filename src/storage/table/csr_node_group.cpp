@@ -1734,7 +1734,7 @@ void CSRNodeGroup::collectPersistentUpdatesInRegion(CSRRegion& region,
     for (auto i = 0u; i < csrState.columnIDs.size(); i++) {
         auto columnID = csrState.columnIDs[i];
         if (persistentChunkGroup->hasAnyUpdates(txn, columnID, leftCSROffset,
-                rightCSROffset - leftCSROffset + 1)) {
+                rightCSROffset - leftCSROffset)) {
             region.hasUpdates[i] = true;
         }
     }
