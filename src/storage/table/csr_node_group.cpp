@@ -1339,6 +1339,23 @@ void CSRNodeGroup::redistributeCSRRegions(const CSRNodeGroupCheckpointState& csr
     csrState.newHeader->finalizeCSRRegionEndOffsets(rightCSROffsetOfRegions);
 }
 
+// Repacking may move a gap, but no list may change its rows.
+[[maybe_unused]] static bool keepsCSRLists(const InMemChunkedCSRHeader& oldHeader,
+    const InMemChunkedCSRHeader& newHeader, const CSRRegion& region) {
+    for (auto nodeOffset = region.leftNodeOffset; nodeOffset <= region.rightNodeOffset;
+         nodeOffset++) {
+        const auto length = oldHeader.getCSRLength(nodeOffset);
+        if (length != newHeader.getCSRLength(nodeOffset)) {
+            return false;
+        }
+        if (length > 0 &&
+            oldHeader.getStartCSROffset(nodeOffset) != newHeader.getStartCSROffset(nodeOffset)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void CSRNodeGroup::checkpointColumn(const UniqLock& lock, idx_t columnIdx,
     const CSRNodeGroupCheckpointState& csrState, const std::vector<CSRRegion>& regions) const {
     // csrState.columns and CSRRegion::hasUpdates are positional; the persistent group is indexed
@@ -1349,7 +1366,9 @@ void CSRNodeGroup::checkpointColumn(const UniqLock& lock, idx_t columnIdx,
     chunkCheckpointStates.reserve(regions.size());
     for (auto& region : regions) {
         if (!region.needCheckpointColumn(columnIdx)) {
-            // Skip checkpoint for the column if it has no changes in the region.
+            // Skip checkpoint for the column if it has no changes in the region. Its rows stay
+            // where they are, so the region's lists must not have moved.
+            DASSERT(keepsCSRLists(*csrState.oldHeader, *csrState.newHeader, region));
             continue;
         }
         auto regionCheckpointStates =
@@ -1925,6 +1944,14 @@ std::vector<CSRRegion> CSRNodeGroup::mergeRegionsToCheckpoint(
     while (leafRegionIdx < numLeafRegions) {
         auto region = leafRegions[leafRegionIdx];
         if (!region.needCheckpoint()) {
+            leafRegionIdx++;
+            continue;
+        }
+        if (!region.hasDeletionsOrInsertions()) {
+            // Updates don't change the region's size, so it never needs a wider region, and its
+            // lists must keep their rows: checkpointColumn rewrites only its updated columns. A
+            // later region that does grow may still absorb it below, with every column rewritten.
+            mergedRegions.push_back(region);
             leafRegionIdx++;
             continue;
         }
