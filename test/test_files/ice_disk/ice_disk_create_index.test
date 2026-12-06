@@ -1,0 +1,24 @@
+-DATASET CSV empty
+--
+
+-CASE IceDiskCreateIndexFails
+
+# A guard: main already refuses a table with a storage path.
+-LOG CreateIndexWithStoragePathFails
+-STATEMENT CREATE NODE TABLE city(id INT32, name STRING, population INT64, PRIMARY KEY(id)) WITH (storage = '${LBUG_ROOT_DIRECTORY}/dataset/demo-db/icebug-disk', format = 'icebug-disk')
+---- ok
+-STATEMENT CREATE ART INDEX city_name FOR (c:city) ON (c.name)
+---- error
+Binder exception: CREATE INDEX is only supported on native node tables.
+
+-LOG CreateIndexWithFormatOnlyFails
+-STATEMENT CALL file_search_path='${LBUG_ROOT_DIRECTORY}/dataset/demo-db/icebug-disk'
+---- ok
+-STATEMENT CREATE NODE TABLE user(id INT32, name STRING, age INT64, PRIMARY KEY(id)) WITH (format = 'icebug-disk')
+---- ok
+-STATEMENT CREATE ART INDEX user_name FOR (u:user) ON (u.name)
+---- error
+Binder exception: CREATE INDEX is only supported on native node tables.
+-STATEMENT MATCH (u:user) WHERE u.name = 'Karissa' RETURN u.id
+---- 1
+250

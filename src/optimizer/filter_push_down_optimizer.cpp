@@ -785,6 +785,13 @@ static bool isNodeProperty(const Expression& expression, const Expression& nodeI
     return property.getVariableName() == nodeID.constCast<PropertyExpression>().getVariableName();
 }
 
+// Columnar tables (icebug-disk, Arrow, extension formats) keep their rows outside the node groups
+// an index is built from, so an index on one misses those rows. CREATE INDEX refuses these tables,
+// but a database created before that check can still contain such an index.
+static bool isColumnarNodeTable(const NodeTable* table) {
+    return dynamic_cast<const storage::ColumnarNodeTableBase*>(table) != nullptr;
+}
+
 // Returns the name of a secondary ART index on the property, or an empty string if none exists.
 static std::string getSecondaryARTIndexName(const PropertyExpression& property, table_id_t tableID,
     main::ClientContext* context, const std::string& dbName) {
@@ -803,6 +810,9 @@ static std::string getSecondaryARTIndexName(const PropertyExpression& property, 
     }
     const auto propertyID = tableEntry->getPropertyID(property.getPropertyName());
     auto* table = sm->getTable(tableID)->ptrCast<NodeTable>();
+    if (isColumnarNodeTable(table)) {
+        return {};
+    }
     for (auto* indexEntry : cat->getIndexEntries(transaction, tableID)) {
         if (!indexEntry->containsPropertyID(propertyID) ||
             !StringUtils::caseInsensitiveEquals(indexEntry->getIndexType(),
@@ -1115,12 +1125,9 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
     }
     if (primaryKeyEqualityComparison != nullptr) { // Try rewrite index scan
         auto* table = getResolvedTable(tableIDs[0]);
-        // Columnar-backed tables (icebug-disk, Arrow) have no usable primary key index;
-        // keep the scan + filter instead of rewriting to an index lookup that misses.
         auto rhs = primaryKeyEqualityComparison->getChild(1);
-        if (dynamic_cast<storage::ColumnarNodeTableBase*>(table) != nullptr) {
-            predicateSet.addPredicate(primaryKeyEqualityComparison);
-        } else if (table->tryGetPrimaryKeyIndex() != nullptr && isConstantExpression(rhs)) {
+        if (!isColumnarNodeTable(table) && table->tryGetPrimaryKeyIndex() != nullptr &&
+            isConstantExpression(rhs)) {
             auto extraInfo = std::make_unique<PrimaryKeyScanInfo>(rhs);
             scan.setScanType(LogicalScanNodeTableType::PRIMARY_KEY_SCAN);
             scan.setExtraInfo(std::move(extraInfo));
@@ -1133,7 +1140,7 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         auto* table = getResolvedTable(tableIDs[0]);
         auto* pkIndex = table->tryGetPrimaryKeyIndex();
         std::shared_ptr<Expression> primaryKeyList = nullptr;
-        if (pkIndex != nullptr && dynamic_cast<storage::ColumnarNodeTableBase*>(table) == nullptr) {
+        if (pkIndex != nullptr && !isColumnarNodeTable(table)) {
             const auto isHashIndex = pkIndex->getIndexInfo().indexType !=
                                      storage::ArtPrimaryKeyIndex::getIndexType().typeName;
             primaryKeyList = popInListComparison(predicateSet, *nodeID,
@@ -1157,8 +1164,9 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
             scan.setScanType(LogicalScanNodeTableType::PRIMARY_KEY_SCAN);
             scan.setExtraInfo(PrimaryKeyScanInfo::createKeyList(std::move(primaryKeyList)));
             scan.computeFlatSchema();
-        } else if (pkIndex != nullptr && pkIndex->getIndexInfo().indexType ==
-                                             storage::ArtPrimaryKeyIndex::getIndexType().typeName) {
+        } else if (pkIndex != nullptr && !isColumnarNodeTable(table) &&
+                   pkIndex->getIndexInfo().indexType ==
+                       storage::ArtPrimaryKeyIndex::getIndexType().typeName) {
             auto remainingPredicates = predicateSet.copy();
             auto primaryKeyRangeComparison =
                 remainingPredicates.popNodePKRangeComparison(*nodeID, tableIDs[0]);
