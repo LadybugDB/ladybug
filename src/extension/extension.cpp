@@ -1,8 +1,11 @@
 #include "extension/extension.h"
 
 #include <array>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
+#include <string_view>
 
 #include "common/exception/io.h"
 #include "common/string_utils.h"
@@ -121,6 +124,65 @@ bool noProxyMatches(std::string noProxy, const ParsedURL& target) {
     return false;
 }
 
+bool isWindowsDrivePath(std::string_view path) {
+    return path.size() >= 3 && std::isalpha(static_cast<unsigned char>(path[0])) &&
+           path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+}
+
+int hexDigitValue(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+std::string decodePercentEncoding(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size()) {
+            auto hi = hexDigitValue(input[i + 1]);
+            auto lo = hexDigitValue(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
+std::string ensureTrailingSlash(const std::string& repo) {
+    if (!repo.empty() && repo.back() != '/') {
+        return repo + '/';
+    }
+    return repo;
+}
+
+ExtensionRepoInfo makeLocalRepoInfo(const std::string& localPath) {
+    return {localPath, ExtensionUtils::LOCAL_FILE_URL_SCHEME,
+        localPath.empty() ? "" : std::string{ExtensionUtils::LOCAL_FILE_URL_SCHEME} + localPath};
+}
+
+std::filesystem::path selectFirstExistingLocalFile(
+    std::initializer_list<std::filesystem::path> candidates) {
+    std::error_code ec;
+    for (const auto& candidate : candidates) {
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            return candidate;
+        }
+    }
+    return *candidates.begin();
+}
+
 } // namespace
 
 std::string getOS() {
@@ -181,32 +243,147 @@ std::string ExtensionSourceUtils::toString(ExtensionSource source) {
 
 static ExtensionRepoInfo getExtensionFilePath(const std::string& extensionName,
     const std::string& extensionRepo, const std::string& fileName) {
-    auto extensionURL = std::format(ExtensionUtils::EXTENSION_FILE_REPO_PATH, extensionRepo,
-        LBUG_EXTENSION_VERSION, getPlatform(), extensionName, fileName);
+    auto extensionURL =
+        std::format(ExtensionUtils::EXTENSION_FILE_REPO_PATH, ensureTrailingSlash(extensionRepo),
+            LBUG_EXTENSION_VERSION, getPlatform(), extensionName, fileName);
     return getExtensionRepoInfo(extensionURL);
+}
+
+static ExtensionRepoInfo getLocalAuxExtensionRepoInfo(const std::string& extensionName,
+    const std::string& localRepoPath, const std::string& fileName) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path basePath{localRepoPath};
+    if (!fs::is_directory(basePath, ec)) {
+        return makeLocalRepoInfo("");
+    }
+    auto extLower = common::StringUtils::getLower(extensionName);
+    auto version = std::string{LBUG_EXTENSION_VERSION};
+    auto platform = getPlatform();
+    auto resolved = selectFirstExistingLocalFile({
+        basePath / ("v" + version) / platform / extLower / fileName,
+        basePath / version / platform / extLower / fileName,
+        basePath / extLower / fileName,
+        basePath / fileName,
+    });
+    return makeLocalRepoInfo(resolved.string());
+}
+
+std::optional<std::string> ExtensionUtils::resolveLocalRepoPath(const std::string& extensionRepo,
+    const std::string& homeDirectory) {
+    if (extensionRepo.empty()) {
+        return std::nullopt;
+    }
+    auto schemeEnd = extensionRepo.find("://");
+    if (schemeEnd != std::string::npos) {
+        auto scheme = common::StringUtils::getLower(extensionRepo.substr(0, schemeEnd));
+        if (scheme != "file") {
+            return std::nullopt;
+        }
+        auto rest = decodePercentEncoding(std::string_view{extensionRepo}.substr(schemeEnd + 3));
+        if (rest.size() >= 10 &&
+            common::StringUtils::getLower(rest.substr(0, 10)) == "localhost/") {
+            rest = rest.substr(9);
+        }
+        if (rest.size() >= 4 && rest[0] == '/' &&
+            isWindowsDrivePath(std::string_view{rest}.substr(1))) {
+            rest = rest.substr(1);
+        }
+        return rest;
+    }
+    if (extensionRepo == "~" || extensionRepo.starts_with("~/") ||
+        extensionRepo.starts_with("~\\")) {
+        auto home = homeDirectory.empty() ? main::ClientContext::getUserHomeDir() : homeDirectory;
+        if (!home.empty()) {
+            return home + extensionRepo.substr(1);
+        }
+        return extensionRepo;
+    }
+    if (extensionRepo.starts_with('/') || extensionRepo.starts_with('\\') || extensionRepo == "." ||
+        extensionRepo == ".." || extensionRepo.starts_with("./") ||
+        extensionRepo.starts_with(".\\") || extensionRepo.starts_with("../") ||
+        extensionRepo.starts_with("..\\") || isWindowsDrivePath(extensionRepo)) {
+        return extensionRepo;
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(extensionRepo, ec)) {
+        return extensionRepo;
+    }
+    return std::nullopt;
+}
+
+bool ExtensionUtils::isLocalRepoInfo(const ExtensionRepoInfo& repoInfo) {
+    return repoInfo.hostURL == LOCAL_FILE_URL_SCHEME;
 }
 
 ExtensionRepoInfo ExtensionUtils::getExtensionLibRepoInfo(const std::string& extensionName,
     const std::string& extensionRepo) {
+    if (auto localRepoPath = resolveLocalRepoPath(extensionRepo)) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path basePath{*localRepoPath};
+        if (fs::is_regular_file(basePath, ec)) {
+            return makeLocalRepoInfo(basePath.string());
+        }
+        if (fs::is_directory(basePath, ec)) {
+            auto extLower = common::StringUtils::getLower(extensionName);
+            auto fileName = getExtensionFileName(extensionName);
+            auto flatFileName = std::format("{}.{}", extLower, EXTENSION_FILE_SUFFIX);
+            auto version = std::string{LBUG_EXTENSION_VERSION};
+            auto platform = getPlatform();
+            auto resolved = selectFirstExistingLocalFile({
+                basePath / ("v" + version) / platform / extLower / fileName,
+                basePath / version / platform / extLower / fileName,
+                basePath / extLower / fileName,
+                basePath / fileName,
+                basePath / flatFileName,
+            });
+            return makeLocalRepoInfo(resolved.string());
+        }
+        return makeLocalRepoInfo(basePath.string());
+    }
     return getExtensionFilePath(extensionName, extensionRepo, getExtensionFileName(extensionName));
 }
 
 ExtensionRepoInfo ExtensionUtils::getExtensionLoaderRepoInfo(const std::string& extensionName,
     const std::string& extensionRepo) {
-    return getExtensionFilePath(extensionName, extensionRepo,
-        getExtensionFileName(extensionName + EXTENSION_LOADER_SUFFIX));
+    auto fileName = getExtensionFileName(extensionName + EXTENSION_LOADER_SUFFIX);
+    if (auto localRepoPath = resolveLocalRepoPath(extensionRepo)) {
+        return getLocalAuxExtensionRepoInfo(extensionName, *localRepoPath, fileName);
+    }
+    return getExtensionFilePath(extensionName, extensionRepo, fileName);
 }
 
 ExtensionRepoInfo ExtensionUtils::getExtensionInstallerRepoInfo(const std::string& extensionName,
     const std::string& extensionRepo) {
-    return getExtensionFilePath(extensionName, extensionRepo,
-        getExtensionFileName(extensionName + EXTENSION_INSTALLER_SUFFIX));
+    auto fileName = getExtensionFileName(extensionName + EXTENSION_INSTALLER_SUFFIX);
+    if (auto localRepoPath = resolveLocalRepoPath(extensionRepo)) {
+        return getLocalAuxExtensionRepoInfo(extensionName, *localRepoPath, fileName);
+    }
+    return getExtensionFilePath(extensionName, extensionRepo, fileName);
 }
 
 ExtensionRepoInfo ExtensionUtils::getSharedLibRepoInfo(const std::string& fileName,
     const std::string& extensionRepo) {
-    auto extensionURL = std::format(SHARED_LIB_REPO, extensionRepo, LBUG_EXTENSION_VERSION,
-        getPlatform(), fileName);
+    if (auto localRepoPath = resolveLocalRepoPath(extensionRepo)) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path basePath{*localRepoPath};
+        if (fs::is_directory(basePath, ec)) {
+            auto version = std::string{LBUG_EXTENSION_VERSION};
+            auto platform = getPlatform();
+            auto resolved = selectFirstExistingLocalFile({
+                basePath / ("v" + version) / platform / "common" / fileName,
+                basePath / version / platform / "common" / fileName,
+                basePath / "common" / fileName,
+                basePath / fileName,
+            });
+            return makeLocalRepoInfo(resolved.string());
+        }
+        return makeLocalRepoInfo((basePath / "common" / fileName).string());
+    }
+    auto extensionURL = std::format(SHARED_LIB_REPO, ensureTrailingSlash(extensionRepo),
+        LBUG_EXTENSION_VERSION, getPlatform(), fileName);
     return getExtensionRepoInfo(extensionURL);
 }
 

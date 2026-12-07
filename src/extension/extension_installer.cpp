@@ -1,6 +1,9 @@
 #include "extension/extension_installer.h"
 
+#include <array>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 #include "common/exception/io.h"
@@ -44,10 +47,106 @@ httplib::Client createExtensionDownloadClient(const ExtensionRepoInfo& repoInfo)
     return client;
 }
 
+std::string makeTempExtensionPath(const std::string& localFilePath) {
+    static std::atomic<uint64_t> tempCounter{0};
+    std::hash<std::thread::id> threadHasher;
+    return localFilePath + ".tmp." + std::to_string(threadHasher(std::this_thread::get_id())) +
+           "." + std::to_string(tempCounter.fetch_add(1, std::memory_order_relaxed));
+}
+
 } // namespace
+
+std::string ExtensionInstaller::getResolvedRepo() const {
+    if (auto localPath = ExtensionUtils::resolveLocalRepoPath(info.repo,
+            context.getClientConfig()->homeDirectory)) {
+        return localPath->empty() ? info.repo : *localPath;
+    }
+    return info.repo;
+}
+
+void ExtensionInstaller::validateLocalSourceFile(const ExtensionRepoInfo& repoInfo) const {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto& sourcePath = repoInfo.hostPath;
+    if (!sourcePath.empty() && fs::is_regular_file(sourcePath, ec)) {
+        return;
+    }
+    auto localRoot =
+        ExtensionUtils::resolveLocalRepoPath(info.repo, context.getClientConfig()->homeDirectory);
+    if (localRoot && !fs::exists(*localRoot, ec)) {
+        throw common::IOException(std::format(
+            "Failed to install extension: \"{}\" from local path '{}': path does not exist.",
+            info.name, *localRoot));
+    }
+    if (localRoot && fs::is_directory(*localRoot, ec)) {
+        auto expectedFile = fs::path(sourcePath).filename().string();
+        throw common::IOException(std::format(
+            "Failed to install extension: \"{}\" from local directory '{}': could not find '{}' "
+            "(extension version {}, platform {}).",
+            info.name, *localRoot, expectedFile, LBUG_EXTENSION_VERSION, getPlatform()));
+    }
+    throw common::IOException(std::format(
+        "Failed to install extension: \"{}\" from local path '{}': file does not exist or is "
+        "not a regular file.",
+        info.name, sourcePath.empty() ? info.repo : sourcePath));
+}
+
+void ExtensionInstaller::copyLocalExtensionFile(const ExtensionRepoInfo& repoInfo,
+    const std::string& localFilePath) {
+    validateLocalSourceFile(repoInfo);
+    const auto& sourcePath = repoInfo.hostPath;
+    std::ifstream in(std::filesystem::path(sourcePath), std::ios::binary);
+    if (!in.is_open()) {
+        throw common::IOException(
+            std::format("Failed to open local extension file '{}' for extension: \"{}\".",
+                sourcePath, info.name));
+    }
+
+    // Write to a temp file, then atomically rename into place so that concurrent
+    // readers (e.g. dlopen) never see a truncated or partially-written file.
+    auto vfs = common::VirtualFileSystem::GetUnsafe(context);
+    auto tempPath = makeTempExtensionPath(localFilePath);
+    auto fileInfo = vfs->openFile(tempPath,
+        common::FileOpenFlags(common::FileFlags::WRITE | common::FileFlags::READ_ONLY |
+                              common::FileFlags::CREATE_AND_TRUNCATE_IF_EXISTS));
+    try {
+        std::array<uint8_t, 65536> buffer{};
+        uint64_t offset = 0;
+        while (in) {
+            in.read(reinterpret_cast<char*>(buffer.data()),
+                static_cast<std::streamsize>(buffer.size()));
+            auto bytesRead = in.gcount();
+            if (bytesRead > 0) {
+                fileInfo->writeFile(buffer.data(), static_cast<uint64_t>(bytesRead), offset);
+                offset += static_cast<uint64_t>(bytesRead);
+            }
+        }
+        if (in.bad()) {
+            throw common::IOException(
+                std::format("Failed to read local extension file '{}' for extension: \"{}\".",
+                    sourcePath, info.name));
+        }
+        fileInfo->syncFile();
+    } catch (...) {
+        fileInfo.reset();
+        vfs->removeFileIfExists(tempPath, &context);
+        throw;
+    }
+    fileInfo.reset();
+    try {
+        vfs->renameFile(tempPath, localFilePath);
+    } catch (...) {
+        vfs->removeFileIfExists(tempPath, &context);
+        throw;
+    }
+}
 
 void ExtensionInstaller::tryDownloadExtensionFile(const ExtensionRepoInfo& repoInfo,
     const std::string& localFilePath) {
+    if (ExtensionUtils::isLocalRepoInfo(repoInfo)) {
+        copyLocalExtensionFile(repoInfo, localFilePath);
+        return;
+    }
     auto cli = createExtensionDownloadClient(repoInfo);
     httplib::Headers headers = {{"User-Agent", std::format("lbug/v{}", LBUG_EXTENSION_VERSION)}};
     auto res = cli.Get(repoInfo.hostPath.c_str(), headers);
@@ -68,11 +167,7 @@ void ExtensionInstaller::tryDownloadExtensionFile(const ExtensionRepoInfo& repoI
     // Download to a temp file, then atomically rename into place so that concurrent
     // readers (e.g. dlopen) never see a truncated or partially-written file.
     auto vfs = common::VirtualFileSystem::GetUnsafe(context);
-    static std::atomic<uint64_t> tempCounter{0};
-    std::hash<std::thread::id> threadHasher;
-    auto tempPath = localFilePath + ".tmp." +
-                    std::to_string(threadHasher(std::this_thread::get_id())) + "." +
-                    std::to_string(tempCounter.fetch_add(1, std::memory_order_relaxed));
+    auto tempPath = makeTempExtensionPath(localFilePath);
 
     auto fileInfo = vfs->openFile(tempPath,
         common::FileOpenFlags(common::FileFlags::WRITE | common::FileFlags::READ_ONLY |
@@ -84,7 +179,7 @@ void ExtensionInstaller::tryDownloadExtensionFile(const ExtensionRepoInfo& repoI
     } catch (...) {
         // Clean up the temp file on write failure before rethrowing.
         fileInfo.reset();
-        vfs->removeFileIfExists(tempPath);
+        vfs->removeFileIfExists(tempPath, &context);
         throw;
     }
     fileInfo.reset(); // Ensure the file handle is closed before rename.
@@ -92,7 +187,7 @@ void ExtensionInstaller::tryDownloadExtensionFile(const ExtensionRepoInfo& repoI
         vfs->renameFile(tempPath, localFilePath);
     } catch (...) {
         // Clean up the temp file on rename failure (e.g. cross-filesystem edge case).
-        vfs->removeFileIfExists(tempPath);
+        vfs->removeFileIfExists(tempPath, &context);
         throw;
     }
 }
@@ -106,7 +201,23 @@ bool ExtensionInstaller::install() {
 }
 
 bool ExtensionInstaller::installExtension() {
+    if (info.repo.empty()) {
+        throw common::IOException(std::format(
+            "Failed to install extension: \"{}\": repository path cannot be empty.", info.name));
+    }
     auto vfs = common::VirtualFileSystem::GetUnsafe(context);
+    auto localLibFilePath =
+        extension::ExtensionUtils::getLocalPathForExtensionLib(&context, info.name);
+    if (vfs->fileOrPathExists(localLibFilePath) && !info.forceInstall) {
+        // The extension has been installed, skip downloading from the repo.
+        return false;
+    }
+    auto resolvedRepo = getResolvedRepo();
+    auto libFileRepoInfo =
+        extension::ExtensionUtils::getExtensionLibRepoInfo(info.name, resolvedRepo);
+    if (ExtensionUtils::isLocalRepoInfo(libFileRepoInfo)) {
+        validateLocalSourceFile(libFileRepoInfo);
+    }
     auto localExtensionDir = context.getExtensionDir();
     if (!vfs->fileOrPathExists(localExtensionDir, &context)) {
         vfs->createDir(localExtensionDir);
@@ -115,12 +226,6 @@ bool ExtensionInstaller::installExtension() {
         extension::ExtensionUtils::getLocalDirForExtension(&context, info.name);
     if (!vfs->fileOrPathExists(localDirForExtension)) {
         vfs->createDir(localDirForExtension);
-    }
-    auto localLibFilePath =
-        extension::ExtensionUtils::getLocalPathForExtensionLib(&context, info.name);
-    if (vfs->fileOrPathExists(localLibFilePath) && !info.forceInstall) {
-        // The extension has been installed, skip downloading from the repo.
-        return false;
     }
     auto localDirForSharedLib = extension::ExtensionUtils::getLocalPathForSharedLib(&context);
     if (!vfs->fileOrPathExists(localDirForSharedLib)) {
@@ -132,14 +237,29 @@ bool ExtensionInstaller::installExtension() {
     if (vfs->fileOrPathExists(localLibFilePath) && !info.forceInstall) {
         return false;
     }
-    auto libFileRepoInfo = extension::ExtensionUtils::getExtensionLibRepoInfo(info.name, info.repo);
 
     tryDownloadExtensionFile(libFileRepoInfo, localLibFilePath);
     return true;
 }
 
 void ExtensionInstaller::installDependencies() {
-    auto extensionRepoInfo = ExtensionUtils::getExtensionInstallerRepoInfo(info.name, info.repo);
+    auto resolvedRepo = getResolvedRepo();
+    auto extensionRepoInfo = ExtensionUtils::getExtensionInstallerRepoInfo(info.name, resolvedRepo);
+    if (ExtensionUtils::isLocalRepoInfo(extensionRepoInfo)) {
+        std::error_code ec;
+        if (extensionRepoInfo.hostPath.empty() ||
+            !std::filesystem::is_regular_file(extensionRepoInfo.hostPath, ec)) {
+            // The extension doesn't have an installer in the local source.
+            return;
+        }
+        auto extensionInstallerPath =
+            ExtensionUtils::getLocalPathForExtensionInstaller(&context, info.name);
+        tryDownloadExtensionFile(extensionRepoInfo, extensionInstallerPath);
+        auto libLoader = ExtensionLibLoader(info.name, extensionInstallerPath.c_str());
+        auto install = libLoader.getInstallFunc();
+        (*install)(resolvedRepo, context);
+        return;
+    }
     auto cli = createExtensionDownloadClient(extensionRepoInfo);
     httplib::Headers headers = {{"User-Agent", std::format("lbug/v{}", LBUG_EXTENSION_VERSION)}};
     auto res = cli.Get(extensionRepoInfo.hostPath.c_str(), headers);

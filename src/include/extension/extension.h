@@ -73,6 +73,7 @@ void addFunc(main::Database& database, std::string name, catalog::CatalogEntryTy
 
 struct LBUG_API ExtensionUtils {
     static constexpr const char* OFFICIAL_EXTENSION_REPO = "https://extension.ladybugdb.com/";
+    static constexpr const char* LOCAL_FILE_URL_SCHEME = "file://";
     static constexpr const char* EXTENSION_FILE_SUFFIX = "lbug_extension";
 
     static constexpr const char* EXTENSION_FILE_REPO_PATH = "{}v{}/{}/{}/{}";
@@ -100,6 +101,11 @@ struct LBUG_API ExtensionUtils {
 
     static ExtensionRepoInfo getSharedLibRepoInfo(const std::string& fileName,
         const std::string& extensionRepo);
+
+    static std::optional<std::string> resolveLocalRepoPath(const std::string& extensionRepo,
+        const std::string& homeDirectory = "");
+
+    static bool isLocalRepoInfo(const ExtensionRepoInfo& repoInfo);
 
     static std::optional<ExtensionProxyConfig> getProxyConfigForURL(const std::string& url);
 
