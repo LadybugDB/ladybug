@@ -79,6 +79,8 @@ online installs:
 
 ```cypher
 -- Install from a single local extension file (supports both lib<name>.lbug_extension and <name>.lbug_extension)
+-- Note: multi-file extensions (e.g. duckdb, postgres) should be installed from a local directory
+-- so their _installer, _loader, and common/ shared library dependencies are also copied.
 INSTALL fts FROM '/path/to/libfts.lbug_extension';
 
 -- Install from a local repository or packaged extension tree (also supports file:// URIs)

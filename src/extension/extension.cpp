@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "common/exception/io.h"
+#include "common/path_utils.h"
 #include "common/string_utils.h"
 #include "common/system_message.h"
 #include "main/client_context.h"
@@ -146,11 +147,19 @@ std::string decodePercentEncoding(std::string_view input) {
     std::string out;
     out.reserve(input.size());
     for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '\0') {
+            throw common::IOException("Invalid file:// URI: embedded NUL byte is not allowed.");
+        }
         if (input[i] == '%' && i + 2 < input.size()) {
             auto hi = hexDigitValue(input[i + 1]);
             auto lo = hexDigitValue(input[i + 2]);
             if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
+                auto decoded = static_cast<char>((hi << 4) | lo);
+                if (decoded == '\0') {
+                    throw common::IOException(
+                        "Invalid file:// URI: percent-encoded NUL byte (%00) is not allowed.");
+                }
+                out.push_back(decoded);
                 i += 2;
                 continue;
             }
@@ -253,7 +262,7 @@ static ExtensionRepoInfo getLocalAuxExtensionRepoInfo(const std::string& extensi
     const std::string& localRepoPath, const std::string& fileName) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path basePath{localRepoPath};
+    fs::path basePath = common::PathUtils::toNativePath(localRepoPath);
     if (!fs::is_directory(basePath, ec)) {
         return makeLocalRepoInfo("");
     }
@@ -266,7 +275,7 @@ static ExtensionRepoInfo getLocalAuxExtensionRepoInfo(const std::string& extensi
         basePath / extLower / fileName,
         basePath / fileName,
     });
-    return makeLocalRepoInfo(resolved.string());
+    return makeLocalRepoInfo(common::PathUtils::toGenericUTF8String(resolved));
 }
 
 std::optional<std::string> ExtensionUtils::resolveLocalRepoPath(const std::string& extensionRepo,
@@ -280,11 +289,26 @@ std::optional<std::string> ExtensionUtils::resolveLocalRepoPath(const std::strin
         if (scheme != "file") {
             return std::nullopt;
         }
-        auto rest = decodePercentEncoding(std::string_view{extensionRepo}.substr(schemeEnd + 3));
-        if (rest.size() >= 10 &&
-            common::StringUtils::getLower(rest.substr(0, 10)) == "localhost/") {
-            rest = rest.substr(9);
+        auto afterScheme = std::string_view{extensionRepo}.substr(schemeEnd + 3);
+        if (afterScheme.empty()) {
+            return std::string{};
         }
+        std::string_view pathPart;
+        if (afterScheme.front() == '/') {
+            pathPart = afterScheme;
+        } else {
+            auto slashPos = afterScheme.find('/');
+            auto authority =
+                common::StringUtils::getLower(std::string{afterScheme.substr(0, slashPos)});
+            if (authority != "localhost" || slashPos == std::string_view::npos) {
+                throw common::IOException(std::format(
+                    "Invalid file:// URI '{}': only empty or 'localhost' authority with an "
+                    "absolute path is supported.",
+                    extensionRepo));
+            }
+            pathPart = afterScheme.substr(slashPos);
+        }
+        auto rest = decodePercentEncoding(pathPart);
         if (rest.size() >= 4 && rest[0] == '/' &&
             isWindowsDrivePath(std::string_view{rest}.substr(1))) {
             rest = rest.substr(1);
@@ -295,7 +319,22 @@ std::optional<std::string> ExtensionUtils::resolveLocalRepoPath(const std::strin
         extensionRepo.starts_with("~\\")) {
         auto home = homeDirectory.empty() ? main::ClientContext::getUserHomeDir() : homeDirectory;
         if (!home.empty()) {
-            return home + extensionRepo.substr(1);
+            while (home.size() > 1 && (home.back() == '/' || home.back() == '\\')) {
+                home.pop_back();
+            }
+            // Preserve local-path classification on subsequent resolution passes when
+            // home_directory is set to a bare relative path (e.g. "my_home").
+            if (!home.starts_with('/') && !home.starts_with('\\') && home != "." && home != ".." &&
+                !home.starts_with("./") && !home.starts_with(".\\") && !home.starts_with("../") &&
+                !home.starts_with("..\\") && !isWindowsDrivePath(home)) {
+                home = "./" + home;
+            }
+            auto suffix = extensionRepo.substr(1);
+            if ((home.back() == '/' || home.back() == '\\') && !suffix.empty() &&
+                (suffix.front() == '/' || suffix.front() == '\\')) {
+                suffix = suffix.substr(1);
+            }
+            return home + suffix;
         }
         return extensionRepo;
     }
@@ -306,7 +345,7 @@ std::optional<std::string> ExtensionUtils::resolveLocalRepoPath(const std::strin
         return extensionRepo;
     }
     std::error_code ec;
-    if (std::filesystem::exists(extensionRepo, ec)) {
+    if (std::filesystem::exists(common::PathUtils::toNativePath(extensionRepo), ec)) {
         return extensionRepo;
     }
     return std::nullopt;
@@ -321,9 +360,9 @@ ExtensionRepoInfo ExtensionUtils::getExtensionLibRepoInfo(const std::string& ext
     if (auto localRepoPath = resolveLocalRepoPath(extensionRepo)) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        fs::path basePath{*localRepoPath};
+        fs::path basePath = common::PathUtils::toNativePath(*localRepoPath);
         if (fs::is_regular_file(basePath, ec)) {
-            return makeLocalRepoInfo(basePath.string());
+            return makeLocalRepoInfo(common::PathUtils::toGenericUTF8String(basePath));
         }
         if (fs::is_directory(basePath, ec)) {
             auto extLower = common::StringUtils::getLower(extensionName);
@@ -338,9 +377,9 @@ ExtensionRepoInfo ExtensionUtils::getExtensionLibRepoInfo(const std::string& ext
                 basePath / fileName,
                 basePath / flatFileName,
             });
-            return makeLocalRepoInfo(resolved.string());
+            return makeLocalRepoInfo(common::PathUtils::toGenericUTF8String(resolved));
         }
-        return makeLocalRepoInfo(basePath.string());
+        return makeLocalRepoInfo(common::PathUtils::toGenericUTF8String(basePath));
     }
     return getExtensionFilePath(extensionName, extensionRepo, getExtensionFileName(extensionName));
 }
@@ -368,7 +407,7 @@ ExtensionRepoInfo ExtensionUtils::getSharedLibRepoInfo(const std::string& fileNa
     if (auto localRepoPath = resolveLocalRepoPath(extensionRepo)) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        fs::path basePath{*localRepoPath};
+        fs::path basePath = common::PathUtils::toNativePath(*localRepoPath);
         if (fs::is_directory(basePath, ec)) {
             auto version = std::string{LBUG_EXTENSION_VERSION};
             auto platform = getPlatform();
@@ -378,9 +417,10 @@ ExtensionRepoInfo ExtensionUtils::getSharedLibRepoInfo(const std::string& fileNa
                 basePath / "common" / fileName,
                 basePath / fileName,
             });
-            return makeLocalRepoInfo(resolved.string());
+            return makeLocalRepoInfo(common::PathUtils::toGenericUTF8String(resolved));
         }
-        return makeLocalRepoInfo((basePath / "common" / fileName).string());
+        return makeLocalRepoInfo(
+            common::PathUtils::toGenericUTF8String(basePath / "common" / fileName));
     }
     auto extensionURL = std::format(SHARED_LIB_REPO, ensureTrailingSlash(extensionRepo),
         LBUG_EXTENSION_VERSION, getPlatform(), fileName);
