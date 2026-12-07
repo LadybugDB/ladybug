@@ -117,6 +117,13 @@ TEST(ExtensionLocalInstallAPITest, InstallFromSingleLocalFileForceUpdateAndUnins
     ASSERT_TRUE(forceRes->isSuccess()) << forceRes->toString();
     EXPECT_EQ(readBinaryFile(installedPath), "extension-payload-v2");
 
+    // FORCE INSTALL self-copy from the managed directory succeeds (closes source stream before
+    // rename).
+    auto selfForceRes =
+        conn->query(std::format("FORCE INSTALL fts FROM '{}';", installedPath.generic_string()));
+    ASSERT_TRUE(selfForceRes->isSuccess()) << selfForceRes->toString();
+    EXPECT_EQ(readBinaryFile(installedPath), "extension-payload-v2");
+
     // UNINSTALL removes the managed copy and leaves the source file untouched.
     auto uninstallRes = conn->query("UNINSTALL fts;");
     ASSERT_TRUE(uninstallRes->isSuccess()) << uninstallRes->toString();
@@ -205,6 +212,24 @@ TEST(ExtensionLocalInstallAPITest, LocalInstallErrorsAreClearAndLeaveNoManagedDi
     ASSERT_FALSE(res4->isSuccess());
     EXPECT_NE(res4->getErrorMessage().find("local path"), std::string::npos)
         << res4->getErrorMessage();
+
+    // 4. Invalid file:// URI authority and %00 fail locally without attempting HTTP.
+    auto res5 =
+        conn->query("INSTALL fts FROM 'file://somehost/nonexistent/libfts.lbug_extension';");
+    ASSERT_FALSE(res5->isSuccess());
+    EXPECT_NE(res5->getErrorMessage().find("Invalid file:// URI"), std::string::npos)
+        << res5->getErrorMessage();
+
+    auto res6 = conn->query("INSTALL fts FROM 'file:///tmp/bad%00path/libfts.lbug_extension';");
+    ASSERT_FALSE(res6->isSuccess());
+    EXPECT_NE(res6->getErrorMessage().find("%00"), std::string::npos) << res6->getErrorMessage();
+
+    // 5. Bare relative home_directory with ~/ fails locally rather than falling back to HTTP.
+    auto relConn = createConnectionWithHome(db, "lbug_nonexistent_rel_home_dir");
+    auto res7 = relConn->query("INSTALL fts FROM '~/bundle/libfts.lbug_extension';");
+    ASSERT_FALSE(res7->isSuccess());
+    EXPECT_NE(res7->getErrorMessage().find("path does not exist"), std::string::npos)
+        << res7->getErrorMessage();
 
     // None of the failed installs should have left a managed extension directory behind.
     EXPECT_FALSE(fs::exists(conn->getClientContext()->getExtensionDir()));

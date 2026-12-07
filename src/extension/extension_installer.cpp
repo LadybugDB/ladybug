@@ -5,9 +5,15 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "common/exception/io.h"
 #include "common/file_system/virtual_file_system.h"
+#include "common/path_utils.h"
 #include "httplib.h"
 #include "main/client_context.h"
 #include <format>
@@ -50,8 +56,14 @@ httplib::Client createExtensionDownloadClient(const ExtensionRepoInfo& repoInfo)
 std::string makeTempExtensionPath(const std::string& localFilePath) {
     static std::atomic<uint64_t> tempCounter{0};
     std::hash<std::thread::id> threadHasher;
-    return localFilePath + ".tmp." + std::to_string(threadHasher(std::this_thread::get_id())) +
-           "." + std::to_string(tempCounter.fetch_add(1, std::memory_order_relaxed));
+#ifdef _WIN32
+    auto pid = _getpid();
+#else
+    auto pid = getpid();
+#endif
+    return localFilePath + ".tmp." + std::to_string(pid) + "." +
+           std::to_string(threadHasher(std::this_thread::get_id())) + "." +
+           std::to_string(tempCounter.fetch_add(1, std::memory_order_relaxed));
 }
 
 } // namespace
@@ -68,18 +80,20 @@ void ExtensionInstaller::validateLocalSourceFile(const ExtensionRepoInfo& repoIn
     namespace fs = std::filesystem;
     std::error_code ec;
     const auto& sourcePath = repoInfo.hostPath;
-    if (!sourcePath.empty() && fs::is_regular_file(sourcePath, ec)) {
+    if (!sourcePath.empty() &&
+        fs::is_regular_file(common::PathUtils::toNativePath(sourcePath), ec)) {
         return;
     }
     auto localRoot =
         ExtensionUtils::resolveLocalRepoPath(info.repo, context.getClientConfig()->homeDirectory);
-    if (localRoot && !fs::exists(*localRoot, ec)) {
+    if (localRoot && !fs::exists(common::PathUtils::toNativePath(*localRoot), ec)) {
         throw common::IOException(std::format(
             "Failed to install extension: \"{}\" from local path '{}': path does not exist.",
             info.name, *localRoot));
     }
-    if (localRoot && fs::is_directory(*localRoot, ec)) {
-        auto expectedFile = fs::path(sourcePath).filename().string();
+    if (localRoot && fs::is_directory(common::PathUtils::toNativePath(*localRoot), ec)) {
+        auto expectedFile = common::PathUtils::toGenericUTF8String(
+            common::PathUtils::toNativePath(sourcePath).filename());
         throw common::IOException(std::format(
             "Failed to install extension: \"{}\" from local directory '{}': could not find '{}' "
             "(extension version {}, platform {}).",
@@ -95,7 +109,7 @@ void ExtensionInstaller::copyLocalExtensionFile(const ExtensionRepoInfo& repoInf
     const std::string& localFilePath) {
     validateLocalSourceFile(repoInfo);
     const auto& sourcePath = repoInfo.hostPath;
-    std::ifstream in(std::filesystem::path(sourcePath), std::ios::binary);
+    std::ifstream in(common::PathUtils::toNativePath(sourcePath), std::ios::binary);
     if (!in.is_open()) {
         throw common::IOException(
             std::format("Failed to open local extension file '{}' for extension: \"{}\".",
@@ -133,6 +147,9 @@ void ExtensionInstaller::copyLocalExtensionFile(const ExtensionRepoInfo& repoInf
         throw;
     }
     fileInfo.reset();
+    // Close the source stream before rename so self-copy (e.g. FORCE INSTALL from the managed
+    // extension directory) does not fail with ERROR_SHARING_VIOLATION on Windows.
+    in.close();
     try {
         vfs->renameFile(tempPath, localFilePath);
     } catch (...) {
@@ -248,7 +265,8 @@ void ExtensionInstaller::installDependencies() {
     if (ExtensionUtils::isLocalRepoInfo(extensionRepoInfo)) {
         std::error_code ec;
         if (extensionRepoInfo.hostPath.empty() ||
-            !std::filesystem::is_regular_file(extensionRepoInfo.hostPath, ec)) {
+            !std::filesystem::is_regular_file(
+                common::PathUtils::toNativePath(extensionRepoInfo.hostPath), ec)) {
             // The extension doesn't have an installer in the local source.
             return;
         }

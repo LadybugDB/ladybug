@@ -2,6 +2,7 @@
 #include <fstream>
 #include <string>
 
+#include "common/exception/io.h"
 #include "extension/extension.h"
 #include "gtest/gtest.h"
 
@@ -53,6 +54,18 @@ TEST(ExtensionLocalInstallUtilsTest, ClassifiesRemoteAndLocalRepoPaths) {
     EXPECT_EQ(ExtensionUtils::resolveLocalRepoPath("C:/ladybug/repo"), "C:/ladybug/repo");
     EXPECT_EQ(ExtensionUtils::resolveLocalRepoPath("~/ext/repo", "/tmp/home"),
         "/tmp/home/ext/repo");
+    EXPECT_EQ(ExtensionUtils::resolveLocalRepoPath("~/ext/repo", "/tmp/home/"),
+        "/tmp/home/ext/repo");
+    EXPECT_EQ(ExtensionUtils::resolveLocalRepoPath("~/ext/repo", "/"), "/ext/repo");
+    EXPECT_EQ(ExtensionUtils::resolveLocalRepoPath("~", "/"), "/");
+
+    // Bare relative home_directory preserves local classification on subsequent passes.
+    auto relHomeResolved =
+        ExtensionUtils::resolveLocalRepoPath("~/ext/repo", "nonexistent_rel_home");
+    ASSERT_TRUE(relHomeResolved.has_value());
+    EXPECT_EQ(*relHomeResolved, "./nonexistent_rel_home/ext/repo");
+    auto relHomeRepoInfo = ExtensionUtils::getExtensionLibRepoInfo("fts", *relHomeResolved);
+    EXPECT_TRUE(ExtensionUtils::isLocalRepoInfo(relHomeRepoInfo));
 }
 
 TEST(ExtensionLocalInstallUtilsTest, ResolvesFileURIs) {
@@ -68,6 +81,17 @@ TEST(ExtensionLocalInstallUtilsTest, ResolvesFileURIs) {
     auto emptyFileURI = ExtensionUtils::resolveLocalRepoPath("file://");
     ASSERT_TRUE(emptyFileURI.has_value());
     EXPECT_TRUE(emptyFileURI->empty());
+
+    // Reject non-localhost authorities and percent-encoded NUL bytes.
+    EXPECT_THROW(ExtensionUtils::resolveLocalRepoPath("file://somehost/opt/ladybug/repo"),
+        lbug::common::IOException);
+    EXPECT_THROW(ExtensionUtils::resolveLocalRepoPath("file://nonexistent/libfts.lbug_extension"),
+        lbug::common::IOException);
+    EXPECT_THROW(ExtensionUtils::resolveLocalRepoPath("file://localhost"),
+        lbug::common::IOException);
+    EXPECT_THROW(
+        ExtensionUtils::resolveLocalRepoPath("file:///opt/bad%00path/libfts.lbug_extension"),
+        lbug::common::IOException);
 }
 
 TEST(ExtensionLocalInstallUtilsTest, NormalizesHTTPWithoutTrailingSlash) {
