@@ -35,6 +35,13 @@ using namespace lbug::storage;
 namespace lbug {
 namespace testing {
 
+// Cypher single-quoted string literals treat backslash as an escape character, so Windows
+// native paths (e.g. C:\...\file.csv) fail to parse. generic_string() always uses '/'
+// separators, matching the convention in TestHelper::getTempDir/getTempDBPathStr.
+static std::string toCypherPath(const std::filesystem::path& path) {
+    return path.generic_string();
+}
+
 TEST(UniqueConstraintArtUnitTest, CompositeKeyEncodingAndArtOperations) {
     auto art = ArtPrimaryKeyIndex::createUniqueConstraintIndex("c_test", 1);
     EXPECT_TRUE(art->isEmpty());
@@ -277,13 +284,13 @@ TEST_F(UniqueConstraintArtDBTest, CopyFromNodeAndMultiPairRelConstraints) {
         f << "from,to,tag\n1,100,t3\n2,200,t4\n";
     }
 
-    auto res = conn->query(std::format("COPY A FROM '{}';", aGood.string()));
+    auto res = conn->query(std::format("COPY A FROM '{}';", toCypherPath(aGood)));
     ASSERT_TRUE(res->isSuccess()) << res->toString();
-    ASSERT_TRUE(conn->query(std::format("COPY B FROM '{}';", bCsv.string()))->isSuccess());
-    ASSERT_TRUE(conn->query(std::format("COPY C FROM '{}';", cCsv.string()))->isSuccess());
+    ASSERT_TRUE(conn->query(std::format("COPY B FROM '{}';", toCypherPath(bCsv)))->isSuccess());
+    ASSERT_TRUE(conn->query(std::format("COPY C FROM '{}';", toCypherPath(cCsv)))->isSuccess());
 
     // Duplicate against pre-existing node row aborts entire COPY cleanly.
-    res = conn->query(std::format("COPY A FROM '{}';", aDup.string()));
+    res = conn->query(std::format("COPY A FROM '{}';", toCypherPath(aDup)));
     ASSERT_FALSE(res->isSuccess());
     EXPECT_NE(res->getErrorMessage().find("Unique constraint a_email violated: duplicate key."),
         std::string::npos);
@@ -292,17 +299,17 @@ TEST_F(UniqueConstraintArtDBTest, CopyFromNodeAndMultiPairRelConstraints) {
     ASSERT_TRUE(res->isSuccess()) << res->toString();
 
     // Rel COPY into (A->B) succeeds.
-    res = conn->query(std::format("COPY R FROM '{}' (from='A', to='B');", rabGood.string()));
+    res = conn->query(std::format("COPY R FROM '{}' (from='A', to='B');", toCypherPath(rabGood)));
     ASSERT_TRUE(res->isSuccess()) << res->toString();
 
     // Cross-pair duplicate COPY into (A->C) fails and rolls back cleanly.
-    res = conn->query(std::format("COPY R FROM '{}' (from='A', to='C');", racDupTag.string()));
+    res = conn->query(std::format("COPY R FROM '{}' (from='A', to='C');", toCypherPath(racDupTag)));
     ASSERT_FALSE(res->isSuccess());
     EXPECT_NE(res->getErrorMessage().find("Unique constraint r_tag violated: duplicate key."),
         std::string::npos);
 
     // Distinct COPY into (A->C) succeeds.
-    res = conn->query(std::format("COPY R FROM '{}' (from='A', to='C');", racGood.string()));
+    res = conn->query(std::format("COPY R FROM '{}' (from='A', to='C');", toCypherPath(racGood)));
     ASSERT_TRUE(res->isSuccess()) << res->toString();
 
     // Single-row duplicate endpoint insert fails immediately via ART.
@@ -374,7 +381,8 @@ TEST(UniqueConstraintPerfTest, LargeScaleSingleCreateAndCreateConstraint) {
                 f << i << "," << i << "\n";
             }
         }
-        ASSERT_TRUE(conn.query(std::format("COPY N FROM '{}';", tmpCsv.string()))->isSuccess());
+        ASSERT_TRUE(
+            conn.query(std::format("COPY N FROM '{}';", toCypherPath(tmpCsv)))->isSuccess());
         std::filesystem::remove(tmpCsv);
 
         createConstraintMs = 0.0;
@@ -509,15 +517,16 @@ TEST(UniqueConstraintArtRegressionTest, CopyIgnoreErrorsDuplicatePKAndGeneral) {
 
         auto badCopy =
             conn.query(std::format("COPY U FROM '{}' (IGNORE_ERRORS=true (DUPLICATE_PK_ONLY));",
-                csvDupAndConflict.string()));
+                toCypherPath(csvDupAndConflict)));
         ASSERT_FALSE(badCopy->isSuccess());
         EXPECT_NE(
             badCopy->getErrorMessage().find("Unique constraint u_email violated: duplicate key."),
             std::string::npos);
 
         // Reloading only the already-present row (2,'b') must skip it and keep 'b' enforced.
-        auto okDupOnly = conn.query(std::format(
-            "COPY U FROM '{}' (IGNORE_ERRORS=true (DUPLICATE_PK_ONLY));", csvDupOnly.string()));
+        auto okDupOnly =
+            conn.query(std::format("COPY U FROM '{}' (IGNORE_ERRORS=true (DUPLICATE_PK_ONLY));",
+                toCypherPath(csvDupOnly)));
         ASSERT_TRUE(okDupOnly->isSuccess()) << okDupOnly->toString();
         auto dupAfter = conn.query("CREATE (:U {id: 11, email: 'b'});");
         ASSERT_FALSE(dupAfter->isSuccess());
@@ -527,8 +536,8 @@ TEST(UniqueConstraintArtRegressionTest, CopyIgnoreErrorsDuplicatePKAndGeneral) {
 
         // General IGNORE_ERRORS=true reloading (2,'b') must also skip the duplicate-PK row
         // without failing on its own constrained value, and keep 'b' enforced.
-        auto okGeneral =
-            conn.query(std::format("COPY U FROM '{}' (IGNORE_ERRORS=true);", csvDupOnly.string()));
+        auto okGeneral = conn.query(
+            std::format("COPY U FROM '{}' (IGNORE_ERRORS=true);", toCypherPath(csvDupOnly)));
         ASSERT_TRUE(okGeneral->isSuccess()) << okGeneral->toString();
         auto dupAfterGeneral = conn.query("CREATE (:U {id: 12, email: 'b'});");
         ASSERT_FALSE(dupAfterGeneral->isSuccess());
@@ -578,7 +587,7 @@ TEST(UniqueConstraintArtRegressionTest, OpenWithoutPersistedConstraintIndexesSup
         SystemConfig cfg;
         auto db = std::make_unique<Database>(dbPath, cfg);
         Connection conn(db.get());
-        auto copyRes = conn.query(std::format("COPY T FROM '{}';", csvPath.string()));
+        auto copyRes = conn.query(std::format("COPY T FROM '{}';", toCypherPath(csvPath)));
         ASSERT_TRUE(copyRes->isSuccess()) << copyRes->toString();
         EXPECT_FALSE(conn.query("CREATE (:T {id: 4, k: 10});")->isSuccess());
         EXPECT_FALSE(conn.query("CREATE (:T {id: 4, k: 20});")->isSuccess());
