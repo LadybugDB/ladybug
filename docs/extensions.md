@@ -48,6 +48,73 @@ Standard `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy` variables are 
 with their uppercase variants. Proxy values may include basic auth, for example
 `http://user:pass@proxy.example.com:8080`.
 
+## Offline and Pre-Installed Extensions
+
+Official extensions loaded by name (`LOAD EXTENSION fts` / `LOAD fts`) are always resolved from a
+single managed directory under `home_directory`:
+
+```text
+{home_directory}/.lbdb/extension/{LBUG_EXTENSION_VERSION}/{platform}/{name}/lib{name}.lbug_extension
+```
+
+Shared dependency libraries (for extensions such as `duckdb` and `postgres`) live alongside them in:
+
+```text
+{home_directory}/.lbdb/extension/{LBUG_EXTENSION_VERSION}/{platform}/common/
+```
+
+Where `{LBUG_EXTENSION_VERSION}` is the engine's build-time extension ABI version (which may differ
+from the engine's patch version) and `{platform}` is e.g. `linux_amd64`, `osx_arm64`, or
+`win_amd64`. If `LOAD <name>` fails because the extension is not installed, the error message prints
+the exact expected path, extension version, and platform.
+
+For air-gapped environments, pre-baked container images, or package managers, there are two offline
+workflows:
+
+### 1. Managed Offline Install (`INSTALL ... FROM '<local-path>'`)
+
+Copy an official extension from a local file, local directory, or `file://` URI into the managed
+extension directory so subsequent `LOAD <name>` and `UNINSTALL <name>` commands work identically to
+online installs:
+
+```cypher
+-- Install from a single local extension file (supports both lib<name>.lbug_extension and <name>.lbug_extension)
+INSTALL fts FROM '/path/to/libfts.lbug_extension';
+
+-- Install from a local repository or packaged extension tree (also supports file:// URIs)
+INSTALL duckdb FROM '/opt/ladybug/extension-repo';
+INSTALL json FROM 'file:///opt/local/lib/ladybug/extension';
+
+-- Overwrite an already-installed copy
+FORCE INSTALL fts FROM '/path/to/libfts.lbug_extension';
+```
+
+When given a directory, `INSTALL ... FROM` checks the following layouts in order:
+
+1. Standard mirror layout: `<dir>/v{version}/{platform}/{name}/lib{name}.lbug_extension` (and `common/`)
+2. Installed/packaged layout: `<dir>/{version}/{platform}/{name}/lib{name}.lbug_extension` (and `common/`)
+3. Platform directory: `<dir>/{name}/lib{name}.lbug_extension` (and `common/`)
+4. Flat directory: `<dir>/lib{name}.lbug_extension` or `<dir>/{name}.lbug_extension`
+
+To store or read the managed extension tree under a different root directory (for example, a shared
+directory in a container image), set `home_directory` before installing or loading:
+
+```cypher
+CALL home_directory = '/opt/ladybug-home';
+```
+
+### 2. Unmanaged Explicit-Path Load (`LOAD EXTENSION '<path>'`)
+
+Any `.lbug_extension` binary can also be loaded directly by absolute or relative path without
+running `INSTALL`:
+
+```cypher
+LOAD EXTENSION '/opt/local/lib/ladybug/extension/0.23.0/osx_arm64/json/libjson.lbug_extension';
+```
+
+Extensions loaded by explicit path are recorded as `USER` extensions and are not modified or removed
+by `UNINSTALL`.
+
 ## Testing Extensions
 
 ```bash

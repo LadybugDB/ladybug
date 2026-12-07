@@ -8,6 +8,7 @@ add_lbug_test(types_test
         enum_to_string_test.cpp
         extension_proxy_test.cpp
         extension_ca_cert_test.cpp
+        extension_local_install_test.cpp
         interval_test.cpp
         null_mask_test.cpp
         value_vector_test.cpp

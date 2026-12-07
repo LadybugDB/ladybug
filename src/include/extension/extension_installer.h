@@ -35,6 +35,10 @@ protected:
 private:
     bool installExtension();
     void installDependencies();
+    std::string getResolvedRepo() const;
+    void validateLocalSourceFile(const ExtensionRepoInfo& repoInfo) const;
+    void copyLocalExtensionFile(const ExtensionRepoInfo& repoInfo,
+        const std::string& localFilePath);
 
 protected:
     const InstallExtensionInfo& info;

@@ -25,12 +25,15 @@ static void bindLoadExtension(main::ClientContext* context, const ExtensionAuxIn
     auto localFileSystem = common::LocalFileSystem("");
     if (ExtensionUtils::isOfficialExtension(auxInfo.path)) {
         auto extensionName = common::StringUtils::getLower(auxInfo.path);
-        if (!localFileSystem.fileOrPathExists(
-                ExtensionUtils::getLocalPathForExtensionLib(context, extensionName))) {
-            throw common::BinderException(
-                std::format("Extension: {} is an official extension and has not been "
-                            "installed.\nYou can install it by: install {}.",
-                    extensionName, extensionName));
+        auto expectedPath = ExtensionUtils::getLocalPathForExtensionLib(context, extensionName);
+        if (!localFileSystem.fileOrPathExists(expectedPath)) {
+            throw common::BinderException(std::format(
+                "Extension: {} is an official extension and has not been installed.\n"
+                "Looked for: '{}' (extension version {}, platform {}).\n"
+                "You can install it by: install {} (or INSTALL {} FROM '<local-path>'), "
+                "or load directly by path: LOAD EXTENSION '<path>'.",
+                extensionName, expectedPath, LBUG_EXTENSION_VERSION, getPlatform(), extensionName,
+                extensionName));
         }
         return;
     }
