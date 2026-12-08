@@ -523,13 +523,19 @@ void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) 
     UniqueConstraintChecker::checkInsert(transaction->getClientContext(), this,
         nodeInsertState.propertyVectors, nullptr, nullptr);
     const auto localTable = transaction->getLocalStorage()->getOrCreateLocalTable(*this);
+    // Checked before anything changes, so that both errors leave no local state behind.
+    const auto& localNodeTable = localTable->cast<LocalNodeTable>();
+    localNodeTable.checkPropertyVectors(nodeInsertState.propertyVectors);
+    for (const auto& indexHolder : indexes) {
+        if (indexHolder.isLoaded()) {
+            localNodeTable.checkColumns(indexHolder.getIndex()->getIndexInfo().columnIDs);
+        }
+    }
     validatePkNotExists(transaction, const_cast<ValueVector*>(&nodeInsertState.pkVector));
     localTable->insert(transaction, insertState);
     UniqueConstraintChecker::recordInsert(transaction->getClientContext(), this,
         nodeInsertState.propertyVectors, nullptr, nullptr);
-    // LocalNodeTable::insert appended the property vectors as its columns, in order; it refuses
-    // vectors that don't match its columns, except during recovery.
-    const auto& localNodeTable = localTable->cast<LocalNodeTable>();
+    // The local table appended the property vectors as its columns, in order.
     for (auto i = 0u; i < indexes.size(); i++) {
         // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
         // and index->insert() would segfault. Such a holder has no catalog entry, so no

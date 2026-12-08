@@ -75,16 +75,19 @@ offset_t LocalNodeTable::validateUniquenessConstraint(const Transaction* transac
         [&](offset_t offset_) { return isVisible(transaction, offset_); });
 }
 
-bool LocalNodeTable::insert(Transaction* transaction, TableInsertState& insertState) {
-    auto& nodeInsertState = insertState.constCast<NodeTableInsertState>();
-    // The vectors follow the current table entry, the columns the entry this table was built
-    // from; they differ after a DROP later in the transaction. Recovery skips the check: a build
-    // without it could commit such a transaction.
-    if (!transaction->isRecovery() && insertState.propertyVectors.size() != columnIDs.size()) {
+// The vectors follow the current table entry, the columns the entry this table was built from;
+// they differ after a DROP later in the transaction.
+void LocalNodeTable::checkPropertyVectors(const std::vector<ValueVector*>& propertyVectors) const {
+    if (propertyVectors.size() != columnIDs.size()) {
         throw RuntimeException(std::format("Cannot insert into table {}: its columns changed in "
                                            "this transaction after rows were inserted into it.",
             table.getTableName()));
     }
+}
+
+bool LocalNodeTable::insert(Transaction* transaction, TableInsertState& insertState) {
+    auto& nodeInsertState = insertState.constCast<NodeTableInsertState>();
+    checkPropertyVectors(insertState.propertyVectors);
     const auto nodeOffset = startOffset + nodeGroups.getNumTotalRows();
     DASSERT(nodeInsertState.pkVector.state->getSelVector().getSelSize() == 1);
     if (!hashIndex->insert(nodeInsertState.pkVector, nodeOffset,
@@ -139,6 +142,12 @@ column_id_t LocalNodeTable::getLocalColumnID(column_id_t storageColumnID) const 
                 table.getTableName(), storageColumnID));
     }
     return static_cast<column_id_t>(std::distance(columnIDs.begin(), it));
+}
+
+void LocalNodeTable::checkColumns(const std::vector<column_id_t>& storageColumnIDs) const {
+    for (const auto columnID : storageColumnIDs) {
+        getLocalColumnID(columnID);
+    }
 }
 
 bool LocalNodeTable::addColumn(TableAddColumnState& addColumnState) {
