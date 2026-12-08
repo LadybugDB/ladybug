@@ -118,11 +118,7 @@ void Transaction::publishCommit() {
             dbManager->bumpGraphCatalogVersions(graphCatalogsToBump);
         }
     }
-    for (auto& callback : commitCallbacks) {
-        callback(*this);
-    }
-    commitCallbacks.clear();
-    rollbackCallbacks.clear();
+    runCallbacks(true /* committed */);
 }
 
 void Transaction::rollback(storage::WAL*) {
@@ -135,19 +131,32 @@ void Transaction::rollback(storage::WAL*) {
         std::lock_guard lck{changedCatalogsMutex};
         changedCatalogs.clear();
     }
-    for (auto& callback : rollbackCallbacks) {
-        callback(*this);
-    }
-    commitCallbacks.clear();
-    rollbackCallbacks.clear();
+    runCallbacks(false /* committed */);
 }
 
 void Transaction::pushCommitCallback(std::function<void(Transaction&)> callback) {
+    std::lock_guard lck{callbacksMutex};
     commitCallbacks.push_back(std::move(callback));
 }
 
 void Transaction::pushRollbackCallback(std::function<void(Transaction&)> callback) {
+    std::lock_guard lck{callbacksMutex};
     rollbackCallbacks.push_back(std::move(callback));
+}
+
+// The callbacks run outside the lock: they may take locks held while callbacks are pushed.
+void Transaction::runCallbacks(bool committed) {
+    std::vector<std::function<void(Transaction&)>> callbacks;
+    {
+        std::lock_guard lck{callbacksMutex};
+        callbacks.swap(committed ? commitCallbacks : rollbackCallbacks);
+    }
+    for (auto& callback : callbacks) {
+        callback(*this);
+    }
+    std::lock_guard lck{callbacksMutex};
+    commitCallbacks.clear();
+    rollbackCallbacks.clear();
 }
 
 bool Transaction::isUnCommitted(const storage::Table& table, common::offset_t nodeOffset) const {
