@@ -174,6 +174,7 @@ public:
 private:
     common::offset_t getMinUncommittedNodeOffset(const storage::Table& table) const;
     common::offset_t getMinUncommittedNodeOffset(common::table_id_t tableID) const;
+    void runCallbacks(bool committed);
 
 private:
     TransactionType type;
@@ -190,6 +191,8 @@ private:
     LocalCacheManager localCacheManager;
     std::vector<std::function<void(Transaction&)>> commitCallbacks;
     std::vector<std::function<void(Transaction&)>> rollbackCallbacks;
+    // Guards both callback lists: parallel COPY workers push to them.
+    std::mutex callbacksMutex;
     bool forceCheckpoint;
     std::vector<std::unique_ptr<catalog::Catalog>> retiredGraphCatalogs;
     std::unordered_set<catalog::Catalog*> changedCatalogs;

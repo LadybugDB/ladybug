@@ -236,3 +236,39 @@
 -STATEMENT CREATE (:U {ID: 51, u: 'u6', g: 0});
 ---- error(regex)
 .*Unique constraint uu violated.*
+
+-CASE ParallelCopyIntoTwoArtIndexesRollsBackBoth
+# A TSan guard: only the first rows have a value for a, so the COPY workers whose rows have none
+# register their undo with t_b while another worker registers with t_a. A plain build passes
+# without the callback lock.
+-STATEMENT CALL threads=4;
+---- ok
+-STATEMENT COPY (UNWIND range(0, 599999) AS i RETURN i AS ID, CASE WHEN i < 10 THEN i END AS a, i % 10 AS b)
+           TO "${DATABASE_PATH}/rows.csv" (header=true);
+---- ok
+-STATEMENT CREATE NODE TABLE T (ID INT64, a INT64, b INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT CREATE ART INDEX t_a FOR (t:T) ON (t.a);
+---- ok
+-STATEMENT CREATE ART INDEX t_b FOR (t:T) ON (t.b);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT COPY T FROM "${DATABASE_PATH}/rows.csv" (header=true);
+---- ok
+-STATEMENT MATCH (t:T) WHERE t.a = 3 RETURN t.ID;
+---- 1
+3
+-STATEMENT MATCH (t:T) WHERE t.b = 3 RETURN count(*);
+---- 1
+60000
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT UNWIND range(0, 9) AS i CREATE (:T {ID: i, a: 100 + i, b: 100 + i});
+---- ok
+-STATEMENT MATCH (t:T) WHERE t.a = 3 RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH (t:T) WHERE t.b = 3 RETURN count(*);
+---- 1
+0
