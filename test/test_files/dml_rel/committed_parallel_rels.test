@@ -3,7 +3,8 @@
 --
 
 # These pass without the rel row lookup cache too; they guard its results on lists long enough
-# to be cached. CopyRelsAfterSetInTransaction fails if appends don't reset cached lists.
+# to be cached. CopyRelsAfterSetInTransaction fails if appends don't reset cached lists, and the
+# MainAndNamedGraph cases fail if cached lists are keyed by table ID.
 
 -CASE SetCommittedParallelRelsAsInIssue
 -STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
@@ -303,3 +304,114 @@ Q|2000|-30000000|-29990|-10
 K|1|2|1993|2999963
 K|2|1|2000|-3000000
 KF|1|2|2000|3000000
+
+# Both graphs number their tables from 0, and g's hub rels sit at other rows than main's, so the
+# cache must keep the two hubs' lists apart. The reload makes both tables' append counts equal.
+-CASE SetCommittedRelsInMainAndNamedGraph
+-SKIP_FSM_LEAK_CHECK
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, v INT64);
+---- ok
+-STATEMENT UNWIND range(0, 300) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT MATCH (h:P {id: 0}), (b:P) WHERE b.id > 0 CREATE (h)-[:K {v: b.id}]->(b);
+---- ok
+-STATEMENT CREATE GRAPH g;
+---- ok
+-STATEMENT USE GRAPH g;
+---- ok
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, v INT64);
+---- ok
+-STATEMENT UNWIND range(0, 300) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P) WHERE b.id > 250 CREATE (a)-[:K {v: 0}]->(b);
+---- ok
+-STATEMENT MATCH (h:P {id: 0}), (b:P) WHERE b.id > 0 CREATE (h)-[:K {v: 1000 + b.id}]->(b);
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-RELOADDB
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (:P {id: 0})-[r:K]->(b:P) WHERE b.id <= 200 SET r.v = r.v + 100000;
+---- ok
+-STATEMENT USE GRAPH g;
+---- ok
+-STATEMENT MATCH (:P {id: 0})-[r:K]->(b:P) WHERE b.id <= 200 SET r.v = r.v + 200000;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (:P {id: 0})-[r:K]->(b:P) RETURN r.v > 200000, count(r), min(b.id), max(b.id), sum(r.v) ORDER BY r.v > 200000;
+---- 2
+False|100|201|300|125050
+True|200|1|200|40220100
+-STATEMENT MATCH (:P {id: 1})-[r:K]->(b:P) RETURN count(r), sum(r.v);
+---- 1
+50|0
+-STATEMENT USE GRAPH main;
+---- ok
+-STATEMENT MATCH (:P {id: 0})-[r:K]->(b:P) RETURN r.v > 100000, count(r), min(b.id), max(b.id), sum(r.v) ORDER BY r.v > 100000;
+---- 2
+False|100|201|300|25050
+True|200|1|200|20020100
+
+-CASE DeleteCommittedRelsInMainAndNamedGraphRecovery
+-SKIP_FSM_LEAK_CHECK
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, v INT64);
+---- ok
+-STATEMENT UNWIND range(0, 300) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT MATCH (h:P {id: 0}), (b:P) WHERE b.id > 0 CREATE (h)-[:K {v: b.id}]->(b);
+---- ok
+-STATEMENT CREATE GRAPH g;
+---- ok
+-STATEMENT USE GRAPH g;
+---- ok
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, v INT64);
+---- ok
+-STATEMENT UNWIND range(0, 300) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P) WHERE b.id > 250 CREATE (a)-[:K {v: 0}]->(b);
+---- ok
+-STATEMENT MATCH (h:P {id: 0}), (b:P) WHERE b.id > 0 CREATE (h)-[:K {v: 1000 + b.id}]->(b);
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-RELOADDB
+-STATEMENT CALL force_checkpoint_on_close=false;
+---- ok
+-STATEMENT CALL auto_checkpoint=false;
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (:P {id: 0})-[r:K]->(b:P) WHERE b.id <= 200 DELETE r;
+---- ok
+-STATEMENT USE GRAPH g;
+---- ok
+-STATEMENT MATCH (:P {id: 0})-[r:K]->(b:P) WHERE b.id <= 200 DELETE r;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (a:P)-[r:K]->(b:P) RETURN a.id, count(r), min(b.id), max(b.id), sum(r.v) ORDER BY a.id;
+---- 2
+0|100|201|300|125050
+1|50|251|300|0
+-RELOADDB
+-STATEMENT USE GRAPH g;
+---- ok
+-STATEMENT MATCH (a:P)-[r:K]->(b:P) RETURN a.id, count(r), min(b.id), max(b.id), sum(r.v) ORDER BY a.id;
+---- 2
+0|100|201|300|125050
+1|50|251|300|0
+-STATEMENT USE GRAPH main;
+---- ok
+-STATEMENT MATCH (a:P)-[r:K]->(b:P) RETURN a.id, count(r), min(b.id), max(b.id), sum(r.v) ORDER BY a.id;
+---- 1
+0|100|201|300|25050

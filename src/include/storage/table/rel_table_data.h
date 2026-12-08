@@ -196,6 +196,7 @@ private:
     PersistentVersionRecordHandler persistentVersionRecordHandler;
     InMemoryVersionRecordHandler inMemoryVersionRecordHandler;
 
+    const uint64_t rowLookupCacheID = RelRowLookupCache::newTableDataID();
     // Bumped on every append to committed storage (COPY, commit); see RelRowLookupCache.
     std::atomic<uint64_t> appendVersion{0};
 };

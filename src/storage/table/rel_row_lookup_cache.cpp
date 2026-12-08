@@ -1,6 +1,7 @@
 #include "storage/table/rel_row_lookup_cache.h"
 
 #include <algorithm>
+#include <atomic>
 
 #include "common/assert.h"
 
@@ -18,18 +19,21 @@ const RelRowLookupCache::Row* RelRowLookupCache::Entry::find(offset_t relOffset)
     return &*it;
 }
 
-RelRowLookupCache::Entry& RelRowLookupCache::getEntry(table_id_t tableID,
-    RelDataDirection direction, offset_t boundNodeOffset, uint64_t appendVersion) {
+uint64_t RelRowLookupCache::newTableDataID() {
+    static std::atomic<uint64_t> nextID{1};
+    return nextID.fetch_add(1, std::memory_order_relaxed);
+}
+
+RelRowLookupCache::Entry& RelRowLookupCache::getEntry(uint64_t tableDataID,
+    offset_t boundNodeOffset, uint64_t appendVersion) {
     numUses++;
     Entry* leastRecentlyUsed = &entries[0];
     for (auto& entry : entries) {
-        if (entry.boundNodeOffset == boundNodeOffset && entry.tableID == tableID &&
-            entry.direction == direction) {
+        if (entry.boundNodeOffset == boundNodeOffset && entry.tableDataID == tableDataID) {
             if (entry.appendVersion != appendVersion) {
                 numCachedRows -= entry.rows.size();
                 entry = Entry{};
-                entry.tableID = tableID;
-                entry.direction = direction;
+                entry.tableDataID = tableDataID;
                 entry.boundNodeOffset = boundNodeOffset;
                 entry.appendVersion = appendVersion;
             }
@@ -42,8 +46,7 @@ RelRowLookupCache::Entry& RelRowLookupCache::getEntry(table_id_t tableID,
     }
     numCachedRows -= leastRecentlyUsed->rows.size();
     *leastRecentlyUsed = Entry{};
-    leastRecentlyUsed->tableID = tableID;
-    leastRecentlyUsed->direction = direction;
+    leastRecentlyUsed->tableDataID = tableDataID;
     leastRecentlyUsed->boundNodeOffset = boundNodeOffset;
     leastRecentlyUsed->appendVersion = appendVersion;
     leastRecentlyUsed->lastUse = numUses;
