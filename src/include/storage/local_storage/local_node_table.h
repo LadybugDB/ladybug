@@ -45,6 +45,10 @@ public:
     // columns are packed, while storage column ids keep a gap after a DROP. Property columns
     // only: ROW_IDX_COLUMN_ID throws too.
     common::column_id_t getLocalColumnID(common::column_id_t storageColumnID) const;
+    // Throws as getLocalColumnID does if this table lacks any of the columns.
+    void checkColumns(const std::vector<common::column_id_t>& storageColumnIDs) const;
+    // Throws unless there is one vector per column of this table.
+    void checkPropertyVectors(const std::vector<common::ValueVector*>& propertyVectors) const;
     common::offset_t getStartOffset() const { return startOffset; }
     bool isVisible(const transaction::Transaction* transaction, common::offset_t offset) const;
 
