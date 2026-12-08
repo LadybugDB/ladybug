@@ -7,6 +7,7 @@
 #include <optional>
 #include <unordered_set>
 
+#include "binder/expression/expression_util.h"
 #include "binder/expression/lambda_expression.h"
 #include "binder/expression/literal_expression.h"
 #include "binder/expression/parameter_expression.h"
@@ -861,22 +862,6 @@ static bool isParameter(const Expression& expression) {
     return expression.expressionType == ExpressionType::PARAMETER;
 }
 
-// Number of keys in a constant key list: a literal, a parameter, or a cast of either.
-static uint64_t getNumKeys(const Expression& keys) {
-    if (keys.expressionType == ExpressionType::FUNCTION) {
-        return getNumKeys(*keys.getChild(0));
-    }
-    if (keys.expressionType != ExpressionType::LITERAL &&
-        keys.expressionType != ExpressionType::PARAMETER) {
-        return 1;
-    }
-    const auto value = keys.expressionType == ExpressionType::LITERAL ?
-                           keys.constCast<LiteralExpression>().getValue() :
-                           keys.constCast<ParameterExpression>().getValue();
-    return value.getDataType().getLogicalTypeID() == LogicalTypeID::LIST ? value.getChildrenSize() :
-                                                                           1;
-}
-
 // The index-or-scan choice for a rewritten key list depends on its size, so a plan that took the
 // index can't be reused for other values of a parameter in the list.
 static void markParameterBakedIntoPlan(const Expression& keys) {
@@ -893,7 +878,7 @@ static std::optional<uint64_t> countLiteralKeyEntries(ArtPrimaryKeyIndex& index,
     if (key.expressionType != ExpressionType::LITERAL) {
         return std::nullopt;
     }
-    const auto& value = key.constCast<LiteralExpression>().getValue();
+    const auto& value = key.constCast<LiteralExpression>().getValueRef();
     if (value.getDataType() != keyType) {
         return std::nullopt;
     }
@@ -1062,8 +1047,8 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
             primaryKeyList = popInListComparison(predicateSet, *nodeID,
                 [&](const PropertyExpression& property, const Expression& list) {
                     return property.isPrimaryKey(tableIDs[0]) &&
-                           isPrimaryKeyLookupCheaper(tableIDs[0], isHashIndex, getNumKeys(list),
-                               isParameter(list));
+                           isPrimaryKeyLookupCheaper(tableIDs[0], isHashIndex,
+                               ExpressionUtil::getNumKeys(list), isParameter(list));
                 });
             if (primaryKeyList != nullptr) {
                 markParameterBakedIntoPlan(*primaryKeyList);

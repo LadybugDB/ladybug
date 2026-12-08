@@ -3,6 +3,7 @@
 #include <cmath>
 #include <string_view>
 
+#include "binder/expression/expression_util.h"
 #include "binder/expression/literal_expression.h"
 #include "binder/expression/property_expression.h"
 #include "binder/expression/scalar_function_expression.h"
@@ -179,9 +180,8 @@ uint64_t CardinalityEstimator::estimateScanNode(const LogicalOperator& op) const
         }
         auto dom = atLeastOne(getNodeIDDom(scan.getNodeID()->getUniqueName()));
         auto& keyList = primaryKeyScanInfo.keyList;
-        if (keyList != nullptr && keyList->expressionType == ExpressionType::LITERAL) {
-            auto numKeys = keyList->constCast<LiteralExpression>().getValue().getChildrenSize();
-            return atLeastOne(std::min<uint64_t>(numKeys, dom));
+        if (keyList != nullptr) {
+            return atLeastOne(std::min(ExpressionUtil::getNumKeys(*keyList), dom));
         }
         return dom;
     }

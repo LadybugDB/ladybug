@@ -18,6 +18,7 @@ public:
     void cast(const common::LogicalType& type) override;
 
     common::Value getValue() const { return value; }
+    const common::Value& getValueRef() const { return value; }
 
     std::string toStringInternal() const override { return value.toString(); }
 

@@ -3820,6 +3820,15 @@ TEST_F(OptimizerTest, InListIndexScanTest) {
         conn->query("CREATE NODE TABLE serial_user(id SERIAL, PRIMARY KEY(id));")->isSuccess());
     ASSERT_STREQ(getEncodedPlan("MATCH (u:serial_user) WHERE u.id IN [1, 3] RETURN u.id;").c_str(),
         "IndexScan(u)");
+    // The estimate counts the keys of a cast list, as of any other, rather than taking the table.
+    ASSERT_TRUE(conn->query("UNWIND range(1, 100) AS i CREATE (:serial_user);")->isSuccess());
+    auto serialPlan =
+        getRoot("EXPLAIN LOGICAL MATCH (u:serial_user) WHERE u.id IN [1, 3] RETURN u.id;");
+    std::vector<planner::LogicalOperator*> scans;
+    collectOperators(serialPlan->getLastOperator().get(),
+        planner::LogicalOperatorType::SCAN_NODE_TABLE, scans);
+    ASSERT_EQ(scans.size(), 1u);
+    EXPECT_EQ(scans[0]->getCardinality(), 2u);
 
     auto prepared = conn->prepare("MATCH (a:person) WHERE a.ID IN $ids RETURN count(*);");
     auto idsParam = [](std::vector<int64_t> ids) {

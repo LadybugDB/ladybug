@@ -69,6 +69,9 @@ struct LBUG_API ExpressionUtil {
     // execution-time reads must instead re-read the shared Value per execution (cf.
     // LiteralExpressionEvaluator::resolveResultVector).
     static uint64_t evaluateAsSkipLimit(const Expression& expr);
+    // The number of keys in an IN key list that is a literal, a parameter or a cast of either, read
+    // without copying the list: the list's length, or 1 for a single value.
+    static uint64_t getNumKeys(const Expression& keys);
 
     template<typename T>
     using validate_param_func = void (*)(T);
