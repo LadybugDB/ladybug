@@ -1,6 +1,7 @@
 #include "storage/table/node_table.h"
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 
 #include "catalog/catalog.h"
@@ -1365,19 +1366,30 @@ bool NodeTable::lookupRange(const Transaction* transaction, Index& index,
     index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
         upperBoundPos, upperInclusive, maxResults, results,
         [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
+    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, index);
+    if (localNodeTable == nullptr) {
+        return !results.empty();
+    }
+    // As in the index, a NULL bound, which encodes empty, matches nothing.
     std::optional<ArtKey> lowerBound, upperBound;
     if (lowerBoundVector != nullptr) {
         lowerBound = ArtKey::encodeBound(lowerBoundVector, lowerBoundPos, lowerInclusive, true);
+        if (lowerBound->empty()) {
+            return !results.empty();
+        }
     }
     if (upperBoundVector != nullptr) {
         upperBound = ArtKey::encodeBound(upperBoundVector, upperBoundPos, upperInclusive, false);
+        if (upperBound->empty()) {
+            return !results.empty();
+        }
     }
     lookupUncommittedRows(
-        transaction, index,
+        transaction, *localNodeTable, index,
         [&](const ArtKey& key) {
             return isWithinBounds(key, lowerBound, lowerInclusive, upperBound, upperInclusive);
         },
-        results);
+        maxResults, results);
     return !results.empty();
 }
 
@@ -1389,33 +1401,44 @@ bool NodeTable::lookupIndex(const Transaction* transaction, const std::string& i
     }
     index.value()->lookupAll(transaction, keyVector, keyPos, results,
         [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
+    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, *index.value());
+    if (localNodeTable == nullptr) {
+        return !results.empty();
+    }
     const auto key = ArtKey::encode(keyVector, keyPos);
+    // NULL encodes empty and matches nothing.
+    if (key.empty()) {
+        return !results.empty();
+    }
     const auto otherZero = ArtKey::encodeOtherZero(keyVector, keyPos);
     lookupUncommittedRows(
-        transaction, *index.value(),
+        transaction, *localNodeTable, *index.value(),
         [&](const ArtKey& rowKey) {
             return rowKey.getBytes() == key.getBytes() || rowKey.getBytes() == otherZero.getBytes();
         },
-        results);
+        std::numeric_limits<idx_t>::max(), results);
     return !results.empty();
 }
 
-template<typename MATCHES>
-void NodeTable::lookupUncommittedRows(const Transaction* transaction, const Index& index,
-    MATCHES&& matches, std::vector<offset_t>& results) const {
-    // ART indexes receive this transaction's inserts only at commit, so scan its local rows
-    // instead, matching on the encoded key exactly as the index would.
+LocalNodeTable* NodeTable::getUncommittedRowsForArtIndex(const Transaction* transaction,
+    const Index& index) const {
     if (index.getIndexInfo().indexType != ArtPrimaryKeyIndex::getIndexType().typeName ||
         transaction->getLocalStorage() == nullptr) {
-        return;
+        return nullptr;
     }
     auto* localTable = transaction->getLocalStorage()->getLocalTable(*this);
-    if (localTable == nullptr) {
+    return localTable == nullptr ? nullptr : &localTable->cast<LocalNodeTable>();
+}
+
+template<typename MATCHES>
+void NodeTable::lookupUncommittedRows(const Transaction* transaction,
+    LocalNodeTable& localNodeTable, const Index& index, MATCHES&& matches, idx_t maxResults,
+    std::vector<offset_t>& results) const {
+    if (results.size() >= maxResults) {
         return;
     }
     // An ART index covers one column; CREATE ART INDEX rejects more.
     const auto columnID = index.getIndexInfo().columnIDs[0];
-    auto& localNodeTable = localTable->cast<LocalNodeTable>();
     // Local node groups hold the live columns in order, so a dropped column before the indexed
     // one shifts it; map the storage column to its local position.
     const auto& localColumnIDs = localNodeTable.getColumnIDs();
@@ -1457,6 +1480,9 @@ void NodeTable::lookupUncommittedRows(const Transaction* transaction, const Inde
                         pos);
                 if (isVisibleNoLock(transaction, offset)) {
                     results.push_back(offset);
+                    if (results.size() >= maxResults) {
+                        return;
+                    }
                 }
             }
         }
