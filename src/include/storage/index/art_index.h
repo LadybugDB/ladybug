@@ -5,6 +5,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/type_utils.h"
@@ -241,8 +242,9 @@ private:
     bool eraseInternal(Node& node, const std::vector<uint8_t>& key, uint64_t depth, bool& erased);
     void erase(const ArtKey& key);
     static bool eraseOffsetFromLeaf(Node& node, common::offset_t offset);
-    static void eraseOffsetRangeFromLeaf(Node& node, common::offset_t startOffset,
-        common::offset_t endOffset);
+    // [start, end) pairs, sorted and disjoint.
+    using OffsetRanges = std::vector<std::pair<common::offset_t, common::offset_t>>;
+    static void eraseOffsetRangesFromLeaf(Node& node, const OffsetRanges& ranges);
     // Calls visit(byte, child) on every child of the node and removes the children it reports
     // empty.
     template<typename F>
@@ -261,8 +263,7 @@ private:
     // Removes the offset from the leaf of the key only.
     bool eraseOffsetUnderKey(Node& node, const std::vector<uint8_t>& key, uint64_t depth,
         common::offset_t offset);
-    bool eraseOffsetRangeInternal(Node& node, common::offset_t startOffset,
-        common::offset_t endOffset);
+    bool eraseOffsetRangesInternal(Node& node, const OffsetRanges& ranges);
 
     // A secondary index changes in place within a transaction: SET and DELETE immediately, COPY
     // and commit insert keys. The changes are logged so a rollback can undo them.
@@ -287,7 +288,7 @@ private:
     };
     void logUndo(transaction::Transaction* transaction, UndoEntry entry);
     void endTransaction(common::transaction_t transactionID, bool rolledBack);
-    void rollbackChanges(std::vector<UndoEntry>& undoLog);
+    void rollbackChanges(const std::vector<UndoEntry>& undoLog);
     Node* allocateNode();
     void releaseNode(Node* node);
     void recordKindChange(Node& node, Node::Kind newKind);

@@ -1067,9 +1067,12 @@ bool ArtPrimaryKeyIndex::eraseOffsetFromLeaf(Node& node, offset_t offset) {
     return found;
 }
 
-void ArtPrimaryKeyIndex::eraseOffsetRangeFromLeaf(Node& node, offset_t startOffset,
-    offset_t endOffset) {
-    auto inRange = [&](offset_t offset) { return offset >= startOffset && offset < endOffset; };
+void ArtPrimaryKeyIndex::eraseOffsetRangesFromLeaf(Node& node, const OffsetRanges& ranges) {
+    auto inRange = [&](offset_t offset) {
+        const auto range = std::upper_bound(ranges.begin(), ranges.end(), offset,
+            [](offset_t value, const auto& r) { return value < r.second; });
+        return range != ranges.end() && range->first <= offset;
+    };
     if (node.overflowOffsets) {
         std::erase_if(*node.overflowOffsets, inRange);
     }
@@ -1395,12 +1398,10 @@ bool ArtPrimaryKeyIndex::eraseOffsetUnderKey(Node& node, const std::vector<uint8
     return node.empty();
 }
 
-bool ArtPrimaryKeyIndex::eraseOffsetRangeInternal(Node& node, offset_t startOffset,
-    offset_t endOffset) {
-    eraseOffsetRangeFromLeaf(node, startOffset, endOffset);
-    pruneChildren(node, [&](uint8_t, Node& child) {
-        return eraseOffsetRangeInternal(child, startOffset, endOffset);
-    });
+bool ArtPrimaryKeyIndex::eraseOffsetRangesInternal(Node& node, const OffsetRanges& ranges) {
+    eraseOffsetRangesFromLeaf(node, ranges);
+    pruneChildren(node,
+        [&](uint8_t, Node& child) { return eraseOffsetRangesInternal(child, ranges); });
     return node.empty();
 }
 
@@ -1443,15 +1444,18 @@ void ArtPrimaryKeyIndex::endTransaction(transaction_t transactionID, bool rolled
     undoLogs.erase(it);
 }
 
-void ArtPrimaryKeyIndex::rollbackChanges(std::vector<UndoEntry>& undoLog) {
+void ArtPrimaryKeyIndex::rollbackChanges(const std::vector<UndoEntry>& undoLog) {
     // The changes being undone loaded the tree, and checkpoints wait for write transactions, so
     // this reads nothing from disk.
     materializeDiskTree();
     dirty = true;
+    // Inserted ranges cover only the transaction's new rows, none of which may stay in the tree,
+    // so they are erased after the other entries, all in one walk.
+    OffsetRanges insertedRanges;
     for (auto entry = undoLog.rbegin(); entry != undoLog.rend(); ++entry) {
         switch (entry->kind) {
         case UndoEntry::Kind::INSERTED_RANGE:
-            eraseOffsetRangeInternal(root, entry->startOffset, entry->endOffset);
+            insertedRanges.emplace_back(entry->startOffset, entry->endOffset);
             break;
         case UndoEntry::Kind::INSERTED_KEY:
             eraseOffsetUnderKey(root, entry->key, 0, entry->startOffset);
@@ -1461,6 +1465,19 @@ void ArtPrimaryKeyIndex::rollbackChanges(std::vector<UndoEntry>& undoLog) {
             break;
         }
     }
+    if (insertedRanges.empty()) {
+        return;
+    }
+    std::sort(insertedRanges.begin(), insertedRanges.end());
+    OffsetRanges merged{insertedRanges.front()};
+    for (const auto& range : insertedRanges) {
+        if (range.first <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, range.second);
+        } else {
+            merged.push_back(range);
+        }
+    }
+    eraseOffsetRangesInternal(root, merged);
 }
 
 void ArtPrimaryKeyIndex::commitInsert(transaction::Transaction* transaction,
