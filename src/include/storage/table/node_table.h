@@ -27,6 +27,7 @@ class Transaction;
 namespace storage {
 
 class ArtKey;
+class LocalNodeTable;
 
 struct LBUG_API NodeTableScanState : TableScanState {
     NodeTableScanState(common::ValueVector* nodeIDVector,
@@ -350,11 +351,16 @@ private:
         common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos, bool lowerInclusive,
         common::ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive,
         common::idx_t maxResults, std::vector<common::offset_t>& results) const;
-    // For an ART index, appends the transaction's local rows whose ART-encoded key satisfies
-    // matches(const ArtKey&).
+    // The transaction's local rows if the index is an ART index, which takes them only at commit;
+    // otherwise nullptr.
+    LocalNodeTable* getUncommittedRowsForArtIndex(const transaction::Transaction* transaction,
+        const Index& index) const;
+    // Appends the visible local rows whose ART-encoded key satisfies matches(const ArtKey&) until
+    // results holds maxResults offsets.
     template<typename MATCHES>
-    void lookupUncommittedRows(const transaction::Transaction* transaction, const Index& index,
-        MATCHES&& matches, std::vector<common::offset_t>& results) const;
+    void lookupUncommittedRows(const transaction::Transaction* transaction,
+        LocalNodeTable& localNodeTable, const Index& index, MATCHES&& matches,
+        common::idx_t maxResults, std::vector<common::offset_t>& results) const;
     void scanIndexColumns(main::ClientContext* context, IndexScanHelper& scanHelper,
         const NodeGroupCollection& nodeGroups_,
         std::optional<uint64_t> queryID = std::nullopt) const;
