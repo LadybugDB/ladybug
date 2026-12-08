@@ -1020,10 +1020,9 @@ bool FilterPushDownOptimizer::isPrimaryKeyRangeLookupCheaper(const NodeTable& ta
     // Counting stops at MAX_PROBED_RANGE_ENTRIES and a longer range is scanned, which caps the
     // planning cost.
     const auto probeLimit = std::min<uint64_t>(maxRows, PlannerKnobs::MAX_PROBED_RANGE_ENTRIES);
-    std::vector<offset_t> entries;
-    index.scanPrimaryKeyRange(lowerBound.get(), 0, range.lowerInclusive, upperBound.get(), 0,
-        range.upperInclusive, probeLimit + 1, entries, [](offset_t) { return true; });
-    return entries.size() <= probeLimit;
+    return index.cast<ArtPrimaryKeyIndex>().countPrimaryKeyRange(lowerBound.get(), 0,
+               range.lowerInclusive, upperBound.get(), 0, range.upperInclusive,
+               probeLimit + 1) <= probeLimit;
 }
 
 static std::optional<std::pair<std::shared_ptr<Expression>, std::string>>

@@ -758,9 +758,13 @@ TEST_F(OptimizerTest, IndexScanCostGuardPrimaryKeyRange) {
     // A parameter bound that scans is planned again for each execution, counting the range's
     // entries each time; the estimate counts both, so a parameter keeps the index for a wider range
     // than a literal.
-    ASSERT_STREQ(plan("r.id < 2500").c_str(), "Filter()S(r)");
-    ASSERT_EQ(executedPlan("MATCH (r:ranged) WHERE r.id < $k RETURN r.id;", int64_t{2500}),
+    ASSERT_STREQ(plan("r.id < 1500").c_str(), "Filter()S(r)");
+    ASSERT_EQ(executedPlan("MATCH (r:ranged) WHERE r.id < $k RETURN r.id;", int64_t{1500}),
         "IndexScan(r)");
+    // Counting the entries again on each execution moves the break-even in, so a wider parameter
+    // range scans.
+    ASSERT_EQ(executedPlan("MATCH (r:ranged) WHERE r.id < $k RETURN r.id;", int64_t{2500}),
+        "Filter()S(r)");
     ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
     ASSERT_TRUE(
         conn->query("UNWIND range(100000, 199999) AS i CREATE (:ranged {id: i});")->isSuccess());
@@ -768,6 +772,12 @@ TEST_F(OptimizerTest, IndexScanCostGuardPrimaryKeyRange) {
     ASSERT_STREQ(plan("r.id < 100").c_str(), "Filter()S(r)");
     ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
     ASSERT_STREQ(plan("r.id < 100").c_str(), "IndexScan(r)");
+    // After a reopen the index is read from disk, where ranges are counted from the stored leaves.
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    createDBAndConn();
+    ASSERT_TRUE(conn->query("CALL threads=4;")->isSuccess());
+    ASSERT_STREQ(plan("r.id < 100").c_str(), "IndexScan(r)");
+    ASSERT_STREQ(plan("r.id >= 50000").c_str(), "Filter()S(r)");
 }
 
 TEST_F(OptimizerTest, IndexScanCostGuardPrimaryKeyRangeResults) {
