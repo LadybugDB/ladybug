@@ -192,8 +192,7 @@ std::pair<CSRNodeGroupScanSource, row_idx_t> RelTableData::findMatchingRow(Trans
 
     RelRowLookupCache::Entry* entry = nullptr;
     if (auto* cache = transaction->getRelRowLookupCache()) {
-        entry =
-            &cache->getEntry(table.getTableID(), direction, boundNodeOffset, appendVersion.load());
+        entry = &cache->getEntry(rowLookupCacheID, boundNodeOffset, appendVersion.load());
         if (entry->shouldBuild()) {
             buildRowLookupEntry(transaction, boundNodeIDVector, nodeGroupIdx, *cache, *entry);
         }
