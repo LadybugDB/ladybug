@@ -298,3 +298,45 @@
 ---- ok
 -STATEMENT [conn1] ROLLBACK;
 ---- ok
+
+-CASE RollbackOfACopyWithManyNullKeys
+# Every other key is NULL, so the COPY logs 50,000 inserted ranges that do not merge. Undoing them
+# one walk each took seconds; the case checks only the result.
+-STATEMENT CREATE NODE TABLE C (ID INT64, g INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 10) AS i CREATE (:C {ID: -i, g: i});
+---- ok
+-STATEMENT CREATE ART INDEX c_g FOR (c:C) ON (c.g);
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT COPY C FROM (UNWIND range(1, 100000) AS i RETURN i, CASE WHEN i % 2 = 0 THEN i END);
+---- ok
+-STATEMENT MATCH (c:C) WHERE c.ID = 5 SET c.g = 77;
+---- ok
+-STATEMENT MATCH (c:C) WHERE c.ID = -3 SET c.g = 77;
+---- ok
+-STATEMENT MATCH (c:C) WHERE c.ID = 8 DELETE c;
+---- ok
+-STATEMENT MATCH (c:C) WHERE c.g = 77 RETURN c.ID ORDER BY c.ID;
+---- 2
+-3
+5
+-STATEMENT MATCH (c:C) WHERE c.g = 100000 RETURN c.ID;
+---- 1
+100000
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT UNWIND range(1, 20) AS i CREATE (:C {ID: 1000 + i, g: 100 + i});
+---- ok
+-STATEMENT MATCH (c:C) WHERE c.g = 6 RETURN c.ID;
+---- 1
+-6
+-STATEMENT MATCH (c:C) WHERE c.g = 8 RETURN c.ID;
+---- 1
+-8
+-STATEMENT MATCH (c:C) WHERE c.g = 3 RETURN c.ID;
+---- 1
+-3
+-STATEMENT MATCH (c:C) WHERE c.g = 77 RETURN c.ID;
+---- 0
