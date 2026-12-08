@@ -900,7 +900,8 @@ bool FilterPushDownOptimizer::isSecondaryARTLookupCheaper(table_id_t tableID,
     }
     const auto numRows = static_cast<double>(stats->getTableCard());
     auto* sm = main::DatabaseManager::resolveTableStorage(*context, tableID, dbName).second;
-    auto index = sm->getTable(tableID)->ptrCast<NodeTable>()->getIndex(indexName);
+    auto* table = sm->getTable(tableID)->ptrCast<NodeTable>();
+    auto index = table->getIndex(indexName);
     if (!index.has_value()) {
         return true;
     }
@@ -923,7 +924,7 @@ bool FilterPushDownOptimizer::isSecondaryARTLookupCheaper(table_id_t tableID,
     // transaction's uncommitted rows.
     double numUncommittedRows = 0;
     if (auto* localStorage = transaction::Transaction::Get(*context)->getLocalStorage()) {
-        if (auto* localTable = localStorage->getLocalTable(tableID)) {
+        if (auto* localTable = localStorage->getLocalTable(*table)) {
             numUncommittedRows = static_cast<double>(localTable->getNumTotalRows());
         }
     }
