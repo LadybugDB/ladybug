@@ -81,6 +81,10 @@ class ArtPrimaryKeyIndex final : public Index {
 public:
     struct InsertState final : Index::InsertState {
         visible_func isVisible;
+        // Off while CREATE INDEX builds the index. A rolled-back CREATE INDEX unlinks only the
+        // catalog entry: the index stays in the table's index list, where writes keep it current,
+        // but no query reads it, so the entries from its build need no undo.
+        bool logUndo = true;
 
         explicit InsertState(visible_func isVisible) : isVisible{std::move(isVisible)} {}
     };
@@ -270,8 +274,20 @@ private:
         // Exclusive; INSERTED_RANGE only.
         common::offset_t endOffset;
     };
+    // The transaction's commit and rollback callbacks reach the index through this. The
+    // destructor clears index, so a callback that runs after the index is gone does nothing.
+    // Lock order: logUndo holds the index mutex while it pushes a callback under the
+    // transaction's callback lock; a callback takes this mutex, then the index mutex; the
+    // destructor takes only this mutex.
+    struct UndoTarget {
+        std::mutex mutex;
+        ArtPrimaryKeyIndex* index;
+
+        explicit UndoTarget(ArtPrimaryKeyIndex* index) : index{index} {}
+    };
     void logUndo(transaction::Transaction* transaction, UndoEntry entry);
-    void rollbackChanges(common::transaction_t transactionID);
+    void endTransaction(common::transaction_t transactionID, bool rolledBack);
+    void rollbackChanges(std::vector<UndoEntry>& undoLog);
     Node* allocateNode();
     void releaseNode(Node* node);
     void recordKindChange(Node& node, Node::Kind newKind);
@@ -308,6 +324,7 @@ private:
     mutable std::mutex mutex;
     // One log per write transaction; several can be active at once.
     std::unordered_map<common::transaction_t, std::vector<UndoEntry>> undoLogs;
+    std::shared_ptr<UndoTarget> undoTarget = std::make_shared<UndoTarget>(this);
 };
 
 } // namespace storage
