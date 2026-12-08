@@ -54,17 +54,24 @@ RelRowLookupCache::Entry& RelRowLookupCache::getEntry(uint64_t tableDataID,
 }
 
 void RelRowLookupCache::setRows(Entry& entry, std::vector<Row> rows) {
+    DASSERT(!entry.built && entry.rows.empty());
     DASSERT(rows.size() <= MAX_NUM_CACHED_ROWS);
-    // Evicted lists keep their entry's counters, so the node's next lookup copies it again.
-    for (auto& other : entries) {
-        if (numCachedRows + rows.size() <= MAX_NUM_CACHED_ROWS) {
+    // Evicts the least recently used lists. They keep their entry's counters, so the node's next
+    // lookup copies its list again.
+    while (numCachedRows + rows.size() > MAX_NUM_CACHED_ROWS) {
+        Entry* leastRecentlyUsed = nullptr;
+        for (auto& other : entries) {
+            if (other.built &&
+                (leastRecentlyUsed == nullptr || other.lastUse < leastRecentlyUsed->lastUse)) {
+                leastRecentlyUsed = &other;
+            }
+        }
+        if (leastRecentlyUsed == nullptr) {
             break;
         }
-        if (&other != &entry && other.built) {
-            numCachedRows -= other.rows.size();
-            other.rows = {};
-            other.built = false;
-        }
+        numCachedRows -= leastRecentlyUsed->rows.size();
+        leastRecentlyUsed->rows = {};
+        leastRecentlyUsed->built = false;
     }
     std::sort(rows.begin(), rows.end(),
         [](const Row& a, const Row& b) { return a.relOffset < b.relOffset; });
