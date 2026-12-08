@@ -64,16 +64,50 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $dst = "$env:RUNNER_TEMP\slp_openssl.exe"
+          $ErrorActionPreference = 'Stop'
+          # Resolve the latest OpenSSL 3.5 LTS installer from slproweb's official
+          # manifest because slproweb removes old patch installers on every release.
+          $manifestUrl = "https://raw.githubusercontent.com/slproweb/opensslhashes/master/win32_openssl_hashes.json"
           # Retries connection failures too, which -MaximumRetryCount does not.
           for ($i = 1; $i -le 5; $i++) {
             try {
-              Invoke-WebRequest -Uri "https://slproweb.com/download/Win64OpenSSL_Light-3_5_9.exe" -OutFile $dst
+              $manifest = Invoke-RestMethod -Uri $manifestUrl
               break
             } catch {
               if ($i -eq 5) { throw }
               Start-Sleep -Seconds 10
             }
+          }
+          $pkg = $manifest.files.PSObject.Properties |
+            ForEach-Object { $_.Value } |
+            Where-Object {
+              $_.arch -eq "INTEL" -and
+              $_.bits -eq 64 -and
+              $_.light -eq $true -and
+              $_.installer -eq "exe" -and
+              $_.basever -match '^3\.5\.\d+$'
+            } |
+            Sort-Object { [version]$_.basever } -Descending |
+            Select-Object -First 1
+          if (-not $pkg) {
+            Write-Error "No OpenSSL 3.5 Light exe found in manifest for arch INTEL"
+            exit 1
+          }
+          Write-Host "Installing OpenSSL $($pkg.basever) from $($pkg.url)"
+          $dst = "$env:RUNNER_TEMP\slp_openssl.exe"
+          for ($i = 1; $i -le 5; $i++) {
+            try {
+              Invoke-WebRequest -Uri $pkg.url -OutFile $dst
+              break
+            } catch {
+              if ($i -eq 5) { throw }
+              Start-Sleep -Seconds 10
+            }
+          }
+          $actualHash = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $pkg.sha256.ToLowerInvariant()) {
+            Write-Error "SHA256 mismatch for $($pkg.url): expected $($pkg.sha256), got $actualHash"
+            exit 1
           }
           Start-Process -FilePath $dst -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
           if (-not (Test-Path "$env:SystemRoot\System32\libssl-3-x64.dll")) {
