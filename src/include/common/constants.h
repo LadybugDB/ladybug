@@ -202,9 +202,10 @@ struct PlannerKnobs {
     static constexpr double UNCOMMITTED_ROW_MATCH_COST = 63;
     // Entries counted when costing an ART primary-key range; a range with more entries is scanned.
     static constexpr uint64_t MAX_PROBED_RANGE_ENTRIES = 100000;
-    // Counting one entry of an ART primary-key range while planning, measured as planning time per
-    // counted entry on a 10M-row table; less than fetching its row.
-    static constexpr double RANGE_ENTRY_COUNT_COST = 90;
+    // Counting one entry of an ART primary-key range while planning: between the planning time
+    // per counted entry measured on a 10M-row table with the tree in memory and read from disk,
+    // and less than fetching its row.
+    static constexpr double RANGE_ENTRY_COUNT_COST = 45;
     // Planning a statement again for each execution, as one whose plan holds only for its
     // parameter values is.
     static constexpr double REPLAN_COST = 120000;

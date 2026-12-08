@@ -149,6 +149,10 @@ public:
         bool lowerInclusive, common::ValueVector* upperBoundVector, uint64_t upperBoundPos,
         bool upperInclusive, common::idx_t maxResults, std::vector<common::offset_t>& results,
         visible_func isVisible) override;
+    // Number of entries scanPrimaryKeyRange would visit, ignoring visibility, counted up to limit.
+    uint64_t countPrimaryKeyRange(common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos,
+        bool lowerInclusive, common::ValueVector* upperBoundVector, uint64_t upperBoundPos,
+        bool upperInclusive, uint64_t limit);
     void discardPrimaryKey(common::ValueVector* keyVector) override;
     void discardPrimaryKeyAt(common::ValueVector* keyVector, uint64_t pos) override;
 
@@ -295,10 +299,16 @@ private:
     Node* allocateNode();
     void releaseNode(Node* node);
     void recordKindChange(Node& node, Node::Kind newKind);
+    // Calls visit(byte, child) on the node's children in key order until it returns false.
+    template<typename F>
+    static void forEachChildInKeyOrder(const Node& node, F&& visit);
     void collectRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
         bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive,
         common::idx_t maxResults, std::vector<common::offset_t>& results,
         visible_func isVisible) const;
+    void countRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
+        bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive, uint64_t limit,
+        uint64_t& count) const;
     void collectAllKeys(const Node& node, std::vector<uint8_t>& key,
         const std::function<void(const std::vector<uint8_t>&)>& callback) const;
     void clear();
