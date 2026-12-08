@@ -680,6 +680,10 @@ ArtPrimaryKeyIndex::ArtPrimaryKeyIndex(IndexInfo indexInfo,
 }
 
 ArtPrimaryKeyIndex::~ArtPrimaryKeyIndex() {
+    {
+        std::lock_guard lck{undoTarget->mutex};
+        undoTarget->index = nullptr;
+    }
     if (!shouldPrintDestructorStats()) {
         clear();
         return;
@@ -1401,18 +1405,20 @@ bool ArtPrimaryKeyIndex::eraseOffsetRangeInternal(Node& node, offset_t startOffs
 }
 
 void ArtPrimaryKeyIndex::logUndo(transaction::Transaction* transaction, UndoEntry entry) {
-    if (transaction == nullptr) {
+    if (transaction == nullptr || !transaction->shouldAppendToUndoBuffer()) {
         return;
     }
     const auto transactionID = transaction->getID();
     auto [it, isNewTransaction] = undoLogs.try_emplace(transactionID);
     if (isNewTransaction) {
-        transaction->pushCommitCallback([this, transactionID](transaction::Transaction&) {
-            std::lock_guard lck{mutex};
-            undoLogs.erase(transactionID);
-        });
-        transaction->pushRollbackCallback(
-            [this, transactionID](transaction::Transaction&) { rollbackChanges(transactionID); });
+        auto end = [target = undoTarget, transactionID](bool rolledBack) {
+            std::lock_guard lck{target->mutex};
+            if (target->index != nullptr) {
+                target->index->endTransaction(transactionID, rolledBack);
+            }
+        };
+        transaction->pushCommitCallback([end](transaction::Transaction&) { end(false); });
+        transaction->pushRollbackCallback([end](transaction::Transaction&) { end(true); });
     }
     auto& undoLog = it->second;
     // Adjacent inserted ranges are merged, so a large COPY needs few entries.
@@ -1425,15 +1431,24 @@ void ArtPrimaryKeyIndex::logUndo(transaction::Transaction* transaction, UndoEntr
     undoLog.push_back(std::move(entry));
 }
 
-void ArtPrimaryKeyIndex::rollbackChanges(transaction_t transactionID) {
+void ArtPrimaryKeyIndex::endTransaction(transaction_t transactionID, bool rolledBack) {
     std::lock_guard lck{mutex};
     const auto it = undoLogs.find(transactionID);
     if (it == undoLogs.end()) {
         return;
     }
+    if (rolledBack) {
+        rollbackChanges(it->second);
+    }
+    undoLogs.erase(it);
+}
+
+void ArtPrimaryKeyIndex::rollbackChanges(std::vector<UndoEntry>& undoLog) {
+    // The changes being undone loaded the tree, and checkpoints wait for write transactions, so
+    // this reads nothing from disk.
     materializeDiskTree();
     dirty = true;
-    for (auto entry = it->second.rbegin(); entry != it->second.rend(); ++entry) {
+    for (auto entry = undoLog.rbegin(); entry != undoLog.rend(); ++entry) {
         switch (entry->kind) {
         case UndoEntry::Kind::INSERTED_RANGE:
             eraseOffsetRangeInternal(root, entry->startOffset, entry->endOffset);
@@ -1446,7 +1461,6 @@ void ArtPrimaryKeyIndex::rollbackChanges(transaction_t transactionID) {
             break;
         }
     }
-    undoLogs.erase(it);
 }
 
 void ArtPrimaryKeyIndex::commitInsert(transaction::Transaction* transaction,
@@ -1472,7 +1486,9 @@ void ArtPrimaryKeyIndex::commitInsert(transaction::Transaction* transaction,
         }
         if (!indexInfo.isPrimary) {
             insertSecondaryInternal(key, offset);
-            logUndo(transaction, {UndoEntry::Kind::INSERTED_RANGE, {}, offset, offset + 1});
+            if (artInsertState.logUndo) {
+                logUndo(transaction, {UndoEntry::Kind::INSERTED_RANGE, {}, offset, offset + 1});
+            }
             continue;
         }
         // A FLOAT or DOUBLE zero also clashes with the other zero (see setOtherZeroKey), except in

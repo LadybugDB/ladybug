@@ -272,3 +272,29 @@
 -STATEMENT MATCH (t:T) WHERE t.b = 3 RETURN count(*);
 ---- 1
 0
+
+-CASE RollbackAfterItsGraphIsDropped
+# The dropped graph frees the index before the rollback callback runs. A plain build passes
+# without the guard; only a sanitizer catches the freed index being used.
+-CREATE_CONNECTION conn1
+-CREATE_CONNECTION conn2
+-STATEMENT [conn1] CREATE GRAPH g1;
+---- ok
+-STATEMENT [conn1] USE GRAPH g1;
+---- ok
+-STATEMENT [conn1] CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT [conn1] UNWIND range(1, 20) AS i CREATE (:P {ID: i, name: 'n' + cast(i AS STRING)});
+---- ok
+-STATEMENT [conn1] CREATE ART INDEX p_name FOR (p:P) ON (p.name);
+---- ok
+-STATEMENT [conn1] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn1] MATCH (p:P) WHERE p.ID = 3 DELETE p;
+---- ok
+-STATEMENT [conn1] COPY P FROM (UNWIND range(21, 3000) AS i RETURN i, 'c' + cast(i AS STRING));
+---- ok
+-STATEMENT [conn2] DROP GRAPH g1;
+---- ok
+-STATEMENT [conn1] ROLLBACK;
+---- ok
