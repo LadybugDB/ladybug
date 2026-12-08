@@ -121,16 +121,22 @@ private:
         const std::shared_ptr<planner::LogicalOperator>& op);
 
     // Whether looking up numKeys keys in the primary key is estimated to be cheaper than scanning
-    // the table; isBaked adds planning the statement again for each execution. Without statistics
-    // the index is assumed cheaper.
+    // the table; chargeReplan adds planning the statement again for each execution, which taking
+    // the index costs when a scan plan would be cached. Without statistics the index is assumed
+    // cheaper.
     bool isPrimaryKeyLookupCheaper(common::table_id_t tableID, bool isHashIndex, uint64_t numKeys,
-        bool isBaked) const;
+        bool chargeReplan) const;
+    // Whether a statement with a parameter key list on the table's primary key is planned again
+    // for every execution whichever plan wins (see MAX_REPLAN_SHARE_OF_SCAN).
+    bool alwaysReplansKeyList(common::table_id_t tableID) const;
     // key is the equality operand; a literal key is counted in the index.
     bool isSecondaryARTLookupCheaper(common::table_id_t tableID, const std::string& dbName,
         const binder::PropertyExpression& property, const std::string& indexName,
         const binder::Expression& key) const;
     // A scan that filters each row at rowCost.
     double estimateScanCost(double numRows, double rowCost) const;
+    // A scan that filters each row against an IN list of numKeys keys.
+    double estimateInListScanCost(double numRows, double numKeys) const;
 
 private:
     PredicateSet predicateSet;

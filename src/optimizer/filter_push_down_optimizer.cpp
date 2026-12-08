@@ -834,8 +834,16 @@ static double getARTLookupCost(double numRows) {
     return PlannerKnobs::ART_INDEX_LEVEL_COST * std::log2(std::max(2.0, numRows));
 }
 
+double FilterPushDownOptimizer::estimateInListScanCost(double numRows, double numKeys) const {
+    // The scan sorts the list and binary-searches it for each row.
+    return estimateScanCost(numRows,
+               PlannerKnobs::IN_LIST_SCAN_ROW_COST +
+                   PlannerKnobs::IN_LIST_SCAN_PROBE_COST * std::log2(numKeys + 1)) +
+           numKeys * PlannerKnobs::IN_LIST_SCAN_KEY_COST;
+}
+
 bool FilterPushDownOptimizer::isPrimaryKeyLookupCheaper(table_id_t tableID, bool isHashIndex,
-    uint64_t numKeys, bool isBaked) const {
+    uint64_t numKeys, bool chargeReplan) const {
     auto* stats = getStorageStats(cardinalityEstimator, tableID);
     if (stats == nullptr) {
         return true;
@@ -845,13 +853,18 @@ bool FilterPushDownOptimizer::isPrimaryKeyLookupCheaper(table_id_t tableID, bool
     const auto keyCost =
         isHashIndex ? PlannerKnobs::HASH_INDEX_KEY_LOOKUP_COST : getARTLookupCost(numRows);
     const auto indexCost = keys * (keyCost + PlannerKnobs::INDEX_ROW_FETCH_COST) +
-                           (isBaked ? PlannerKnobs::REPLAN_COST : 0);
-    // The scan sorts the list and binary-searches it for each row.
-    const auto scanCost =
-        estimateScanCost(numRows, PlannerKnobs::IN_LIST_SCAN_ROW_COST +
-                                      PlannerKnobs::IN_LIST_SCAN_PROBE_COST * std::log2(keys + 1)) +
-        keys * PlannerKnobs::IN_LIST_SCAN_KEY_COST;
-    return indexCost < scanCost;
+                           (chargeReplan ? PlannerKnobs::REPLAN_COST : 0);
+    return indexCost < estimateInListScanCost(numRows, keys);
+}
+
+bool FilterPushDownOptimizer::alwaysReplansKeyList(table_id_t tableID) const {
+    auto* stats = getStorageStats(cardinalityEstimator, tableID);
+    if (stats == nullptr) {
+        return false;
+    }
+    const auto numRows = static_cast<double>(stats->getTableCard());
+    return PlannerKnobs::REPLAN_COST <=
+           PlannerKnobs::MAX_REPLAN_SHARE_OF_SCAN * estimateInListScanCost(numRows, 1);
 }
 
 // A parameter, or a cast of one.
@@ -862,8 +875,8 @@ static bool isParameter(const Expression& expression) {
     return expression.expressionType == ExpressionType::PARAMETER;
 }
 
-// The index-or-scan choice for a rewritten key list depends on its size, so a plan that took the
-// index can't be reused for other values of a parameter in the list.
+// The index-or-scan choice for a key list depends on its size, so a plan chosen for a parameter
+// list's size can't be reused for other values of the parameter.
 static void markParameterBakedIntoPlan(const Expression& keys) {
     if (keys.expressionType == ExpressionType::PARAMETER) {
         keys.constCast<ParameterExpression>().markBakedIntoPlan();
@@ -1047,9 +1060,16 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
                                      storage::ArtPrimaryKeyIndex::getIndexType().typeName;
             primaryKeyList = popInListComparison(predicateSet, *nodeID,
                 [&](const PropertyExpression& property, const Expression& list) {
-                    return property.isPrimaryKey(tableIDs[0]) &&
-                           isPrimaryKeyLookupCheaper(tableIDs[0], isHashIndex,
-                               ExpressionUtil::getNumKeys(list), isParameter(list));
+                    if (!property.isPrimaryKey(tableIDs[0])) {
+                        return false;
+                    }
+                    const auto parameterList = isParameter(list);
+                    const auto alwaysReplans = parameterList && alwaysReplansKeyList(tableIDs[0]);
+                    if (alwaysReplans) {
+                        markParameterBakedIntoPlan(list);
+                    }
+                    return isPrimaryKeyLookupCheaper(tableIDs[0], isHashIndex,
+                        ExpressionUtil::getNumKeys(list), parameterList && !alwaysReplans);
                 });
             if (primaryKeyList != nullptr) {
                 markParameterBakedIntoPlan(*primaryKeyList);

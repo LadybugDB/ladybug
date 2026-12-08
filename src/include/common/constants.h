@@ -202,6 +202,10 @@ struct PlannerKnobs {
     // Planning a statement again for each execution, as one whose plan holds only for its
     // parameter values is.
     static constexpr double REPLAN_COST = 120000;
+    // A parameter IN list on the primary key is planned again for every execution, a scan plan
+    // included, where that costs at most this share of scanning for one key: a later short list
+    // then takes the index instead of a scan cached for a longer one.
+    static constexpr double MAX_REPLAN_SHARE_OF_SCAN = 0.1;
     // What a scan costs on top of a lookup's fixed cost.
     static constexpr double SCAN_STARTUP_COST = 28000;
     // Per row and thread, for a scan filtering on an equality or on an IN list; the IN list also

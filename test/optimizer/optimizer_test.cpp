@@ -766,6 +766,27 @@ TEST_F(OptimizerTest, IndexScanCostGuardArtPrimaryKeyList) {
         "Filter()S(a)");
 }
 
+TEST_F(OptimizerTest, IndexScanCostGuardReplansKeyListsOnLargeTables) {
+    // On one thread, planning again costs at most a tenth of scanning for one key from about
+    // 240,000 rows, so a prepared key list is planned for each execution even when it scans.
+    ASSERT_TRUE(conn->query("CALL threads=1;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE big(id INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY big FROM (UNWIND range(0, 299999) AS i RETURN i);")->isSuccess());
+    auto prepared = conn->prepare("MATCH (b:big) WHERE b.id IN $k RETURN b.id;");
+    for (const auto& [numKeys, expectedPlan] : std::vector<std::pair<int64_t, std::string>>{
+             {100000, "Filter()S(b)"}, {1, "IndexScan(b)"}}) {
+        auto result =
+            conn->execute(prepared.get(), std::make_pair(std::string("k"), keyList(numKeys)));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(result->getNumTuples(), static_cast<uint64_t>(numKeys));
+        auto* cached =
+            conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+                prepared->getName());
+        EXPECT_EQ(planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan), expectedPlan);
+        EXPECT_TRUE(cached->hasBakedParameters);
+    }
+}
+
 TEST_F(OptimizerTest, RemoveUnnecessaryJoinTest) {
     auto q1 = "MATCH (a:person)-[e:knows]->(b:person) "
               "HINT (a JOIN e) JOIN b "
