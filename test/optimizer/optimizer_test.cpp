@@ -801,6 +801,30 @@ TEST_F(OptimizerTest, IndexScanCostGuardPrimaryKeyRangeResults) {
         ASSERT_TRUE(plan->isSuccess()) << plan->getErrorMessage();
         ASSERT_EQ(plan->toString().find("PRIMARY_KEY_SCAN") != std::string::npos, usesIndex);
     }
+    // Both parameter bounds are evaluated: a wide pair scans, and as a scanned range is planned
+    // again for each execution, a narrow pair then keeps the index.
+    {
+        auto twoBounds =
+            conn->prepare("MATCH (r:rr) WHERE r.id >= $lo AND r.id < $hi RETURN r.id;");
+        for (const auto& [lo, hi, expectedPlan] :
+            std::vector<std::tuple<int64_t, int64_t, std::string>>{
+                {1000, 90000, "Filter()Filter()S(r)"}, {5000, 5100, "IndexScan(r)"}}) {
+            auto result = conn->execute(twoBounds.get(), std::make_pair(std::string("lo"), lo),
+                std::make_pair(std::string("hi"), hi));
+            ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+            EXPECT_EQ(result->getNumTuples(), static_cast<uint64_t>(hi - lo));
+            auto* cached =
+                conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+                    twoBounds->getName());
+            EXPECT_EQ(planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan), expectedPlan);
+        }
+    }
+    // A NULL bound matches nothing and keeps the index, which returns no rows at once; inverted
+    // bounds count no entries.
+    ASSERT_STREQ(plan("r.id >= CAST(NULL AS INT64)").c_str(), "IndexScan(r)");
+    ASSERT_EQ(count("r.id >= CAST(NULL AS INT64)"), 0);
+    ASSERT_STREQ(plan("r.id >= 6000 AND r.id < 5000").c_str(), "IndexScan(r)");
+    ASSERT_EQ(count("r.id >= 6000 AND r.id < 5000"), 0);
     // A bound on a SERIAL key is a cast of the literal, evaluated for the estimate.
     ASSERT_TRUE(
         conn->query("CREATE NODE TABLE rs(id SERIAL, v INT64, PRIMARY KEY(id));")->isSuccess());
@@ -811,6 +835,11 @@ TEST_F(OptimizerTest, IndexScanCostGuardPrimaryKeyRangeResults) {
     };
     ASSERT_STREQ(serialPlan("r.id < 100").c_str(), "IndexScan(r)");
     ASSERT_STREQ(serialPlan("r.id >= 50000").c_str(), "Filter()S(r)");
+    // A parameter bound on a SERIAL key is a cast of the parameter, evaluated at its value.
+    ASSERT_EQ(executedPlan("MATCH (r:rs) WHERE r.id >= $k RETURN r.v;", int64_t{50000}),
+        "Filter()S(r)");
+    ASSERT_EQ(executedPlan("MATCH (r:rs) WHERE r.id >= $k RETURN r.v;", int64_t{99900}),
+        "IndexScan(r)");
     // A DOUBLE key is costed as other keys are. NaN sorts above every number in the index, as in a
     // filter, so a narrow range at the top returns the NaN row through the index.
     ASSERT_TRUE(conn->query("CREATE NODE TABLE rd(id DOUBLE, PRIMARY KEY(id));")->isSuccess());

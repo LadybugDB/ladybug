@@ -4,6 +4,7 @@
 #include "binder/expression/literal_expression.h"
 #include "common/types/value/nested.h"
 #include "common/types/value/value.h"
+#include "planner/operator/schema.h"
 #include "processor/expression_mapper.h"
 
 using namespace lbug::common;
@@ -123,6 +124,18 @@ Value ExpressionEvaluatorUtils::evaluateConstantExpression(
     std::shared_ptr<binder::Expression> expression, main::ClientContext* clientContext) {
     ResultSet emptyResultSet{0};
     return getConstantValue(*evaluateConstant(expression, clientContext, emptyResultSet));
+}
+
+Value ExpressionEvaluatorUtils::evaluateParameterizedExpression(
+    std::shared_ptr<binder::Expression> expression, main::ClientContext* clientContext) {
+    // Given a schema, the mapper evaluates parameters instead of requiring constants; an empty one
+    // has nothing else in scope.
+    const planner::Schema emptySchema;
+    auto evaluator = ExpressionMapper(&emptySchema).getEvaluator(std::move(expression));
+    ResultSet emptyResultSet{0};
+    evaluator->init(emptyResultSet, clientContext);
+    evaluator->evaluate();
+    return getConstantValue(*evaluator);
 }
 
 } // namespace evaluator
