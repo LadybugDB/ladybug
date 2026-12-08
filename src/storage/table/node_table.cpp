@@ -217,6 +217,9 @@ bool CommittedIndexInserter::processScanOutput(main::ClientContext* context,
     }
     if (!insertState) {
         insertState = index->initInsertState(context, isVisible);
+        if (isSecondaryArtIndex(*index)) {
+            insertState->cast<ArtPrimaryKeyIndex::InsertState>().logUndo = false;
+        }
     }
     index->commitInsert(transaction::Transaction::Get(*context), nodeIDVector, {scannedVectors},
         *insertState);
