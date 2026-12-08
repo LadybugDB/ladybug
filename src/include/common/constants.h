@@ -188,6 +188,33 @@ struct PlannerKnobs {
     // estimator has no skew model, so beyond two chained extends the estimate is no
     // longer a credible probe budget.
     static constexpr uint32_t LOOKUP_JOIN_MAX_OUTER_EXTEND_DEPTH = 2;
+
+    // Estimated costs (nanoseconds) for choosing between index lookups and a node table scan.
+    // Index lookups run on one thread and fetch matching rows one at a time; a scan reads rows on
+    // all threads. Fitted to forced plans on tables of 1,000 to 10M rows with 4 threads on one
+    // x86 desktop (Release build).
+    static constexpr double HASH_INDEX_KEY_LOOKUP_COST = 730;
+    // Per level of an ART lookup, counted as log2 of the table's rows.
+    static constexpr double ART_INDEX_LEVEL_COST = 175;
+    static constexpr double INDEX_ROW_FETCH_COST = 150;
+    // A secondary ART lookup also checks every uncommitted row of the transaction.
+    static constexpr double UNCOMMITTED_ROW_MATCH_COST = 63;
+    // Planning a statement again for each execution, as one whose plan holds only for its
+    // parameter values is.
+    static constexpr double REPLAN_COST = 120000;
+    // A parameter IN list on the primary key is planned again for every execution, a scan plan
+    // included, where that costs at most this share of scanning for one key: a later short list
+    // then takes the index instead of a scan cached for a longer one.
+    static constexpr double MAX_REPLAN_SHARE_OF_SCAN = 0.1;
+    // What a scan costs on top of a lookup's fixed cost.
+    static constexpr double SCAN_STARTUP_COST = 28000;
+    // Per row and thread, for a scan filtering on an equality or on an IN list; the IN list also
+    // pays per row and thread for each halving of its binary search.
+    static constexpr double SCAN_ROW_COST = 1.4;
+    static constexpr double IN_LIST_SCAN_ROW_COST = 4.4;
+    static constexpr double IN_LIST_SCAN_PROBE_COST = 0.5;
+    // Per list element, for sorting the IN list.
+    static constexpr double IN_LIST_SCAN_KEY_COST = 590;
 };
 
 struct OrderByConstants {

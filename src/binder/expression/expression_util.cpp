@@ -6,6 +6,7 @@
 #include "binder/expression/literal_expression.h"
 #include "binder/expression/node_rel_expression.h"
 #include "binder/expression/parameter_expression.h"
+#include "binder/expression/scalar_function_expression.h"
 #include "common/exception/binder.h"
 #include "common/exception/runtime.h"
 #include "common/type_utils.h"
@@ -454,6 +455,22 @@ Value ExpressionUtil::evaluateAsLiteralValue(const Expression& expr) {
         UNREACHABLE_CODE;
     }
     return value;
+}
+
+uint64_t ExpressionUtil::getNumKeys(const Expression& keys) {
+    if (keys.expressionType == ExpressionType::FUNCTION) {
+        const auto& function = keys.constCast<ScalarFunctionExpression>();
+        return function.isCast() ? getNumKeys(*function.getChild(0)) : 1;
+    }
+    if (keys.expressionType != ExpressionType::LITERAL &&
+        keys.expressionType != ExpressionType::PARAMETER) {
+        return 1;
+    }
+    const auto& value = keys.expressionType == ExpressionType::LITERAL ?
+                            keys.constCast<LiteralExpression>().getValueRef() :
+                            keys.constCast<ParameterExpression>().getValueRef();
+    return value.getDataType().getLogicalTypeID() == LogicalTypeID::LIST ? value.getChildrenSize() :
+                                                                           1;
 }
 
 uint64_t ExpressionUtil::evaluateAsSkipLimit(const Expression& expr) {

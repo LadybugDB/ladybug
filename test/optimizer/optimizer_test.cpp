@@ -3,6 +3,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -63,6 +64,27 @@ public:
             conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
                 preparedStatement->getName());
         return std::move(cachedStatement->logicalPlan);
+    }
+    // Executes the query with $k bound to key and returns the plan it ran with.
+    template<typename T>
+    std::string executedPlan(const std::string& query, T key) {
+        auto prepared = conn->prepare(query);
+        auto result = conn->execute(prepared.get(), std::make_pair(std::string("k"), key));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        auto* cached =
+            conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+                prepared->getName());
+        return planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan);
+    }
+
+    // The INT64 list [1, ..., numKeys].
+    static common::Value keyList(int64_t numKeys) {
+        std::vector<std::unique_ptr<common::Value>> keys;
+        for (int64_t i = 1; i <= numKeys; ++i) {
+            keys.push_back(std::make_unique<common::Value>(i));
+        }
+        return common::Value(common::LogicalType::LIST(common::LogicalType::INT64()),
+            std::move(keys));
     }
 
     static planner::LogicalFilter* findFilter(planner::LogicalOperator* op) {
@@ -612,6 +634,157 @@ TEST_F(OptimizerTest, ArithmeticIdentityEnablesIndexScan) {
     // Non-identity arithmetic must keep the filter on top of a full scan.
     auto q6 = "MATCH (a:person) WHERE a.ID + 1 = 1 RETURN a.fName;";
     ASSERT_STREQ(getEncodedPlan(q6).c_str(), "Filter()S(a)");
+}
+
+TEST_F(OptimizerTest, IndexScanCostGuard) {
+    // The scan estimate divides by the thread count, which the test environment sets.
+    ASSERT_TRUE(conn->query("CALL threads=4;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE guard(id INT64, u INT64, flag INT64, skew INT64, "
+                            "st INT64, PRIMARY KEY(id));")
+                    ->isSuccess());
+    // skew: half the rows share key 0, the rest are unique.
+    ASSERT_TRUE(
+        conn->query(
+                "COPY guard FROM (UNWIND range(0, 99999) AS i RETURN i, "
+                "(i * 7919) % 100000, i % 2, CASE WHEN i % 2 = 0 THEN 0 ELSE i END, i + 100000);")
+            ->isSuccess());
+    // st: the distinct-value estimate still counts the values overwritten here.
+    ASSERT_TRUE(conn->query("MATCH (g:guard) SET g.st = 1;")->isSuccess());
+    for (auto column : {"u", "flag", "skew", "st"}) {
+        ASSERT_TRUE(
+            conn->query(std::format("CREATE ART INDEX guard_{0} FOR (g:guard) ON (g.{0});", column))
+                ->isSuccess());
+    }
+    auto plan = [&](const std::string& predicate) {
+        return getEncodedPlan("MATCH (g:guard) WHERE " + predicate + " RETURN g.id;");
+    };
+    ASSERT_STREQ(plan("g.id IN [1, 2, 3]").c_str(), "IndexScan(g)");
+    ASSERT_STREQ(plan("g.u = 5").c_str(), "IndexScan(g)");
+    // Half the table matches: scanning is cheaper.
+    ASSERT_STREQ(plan("g.flag = 1").c_str(), "Filter()S(g)");
+    // A hash lookup costs more than the scan's share of a list, so a long hash list is scanned.
+    ASSERT_STREQ(plan("g.id IN range(1, 100)").c_str(), "IndexScan(g)");
+    ASSERT_STREQ(plan("g.id IN range(1, 5000)").c_str(), "Filter()S(g)");
+    // Literal keys are counted in the index rather than estimated from an average.
+    ASSERT_STREQ(plan("g.skew = 7").c_str(), "IndexScan(g)");
+    ASSERT_STREQ(plan("g.skew = 0").c_str(), "Filter()S(g)");
+    ASSERT_STREQ(plan("g.st = 1").c_str(), "Filter()S(g)");
+    // A parameter key is estimated from the column's distinct-value count.
+    ASSERT_EQ(executedPlan("MATCH (g:guard) WHERE g.u = $k RETURN g.id;", int64_t{5}),
+        "IndexScan(g)");
+    ASSERT_EQ(executedPlan("MATCH (g:guard) WHERE g.flag = $k RETURN g.id;", int64_t{1}),
+        "Filter()S(g)");
+    // The bound value isn't counted: half the rows hold 0, but the average is about two rows.
+    ASSERT_EQ(executedPlan("MATCH (g:guard) WHERE g.skew = $k RETURN g.id;", int64_t{0}),
+        "IndexScan(g)");
+    // A hash key list that takes the index is baked into the plan, as an ART one is, so a longer
+    // list in the same prepared statement is planned again and scans. The statement goes before
+    // the reopen below, which closes the database ahead of the connection.
+    {
+        auto prepared = conn->prepare("MATCH (g:guard) WHERE g.id IN $k RETURN g.id;");
+        for (const auto& [numKeys, expectedPlan] : std::vector<std::pair<int64_t, std::string>>{
+                 {100, "IndexScan(g)"}, {5000, "Filter()S(g)"}}) {
+            auto result =
+                conn->execute(prepared.get(), std::make_pair(std::string("k"), keyList(numKeys)));
+            ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+            auto* cached =
+                conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+                    prepared->getName());
+            EXPECT_EQ(planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan), expectedPlan);
+        }
+    }
+    // After a reopen the indexes are read from disk, where keys are counted from the stored leaves.
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    createDBAndConn();
+    ASSERT_STREQ(plan("g.skew = 7").c_str(), "IndexScan(g)");
+    ASSERT_STREQ(plan("g.skew = 0").c_str(), "Filter()S(g)");
+}
+
+TEST_F(OptimizerTest, IndexScanCostGuardFloatingPointEqualities) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE fp(id INT64, flag INT64, d DOUBLE, PRIMARY KEY(id));")
+            ->isSuccess());
+    ASSERT_TRUE(conn->query("COPY fp FROM (UNWIND range(0, 99999) AS i RETURN i, i % 2, "
+                            "CASE WHEN i % 2 = 1 THEN 1.0 ELSE -0.0 END);")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX fp_d FOR (f:fp) ON (f.d);")->isSuccess());
+    auto plan = [&](const std::string& predicate) {
+        return getEncodedPlan("MATCH (f:fp) WHERE " + predicate + " RETURN f.id;");
+    };
+    // A DOUBLE key is costed like any other: half the table holds 1.0, none holds 2.0, and the
+    // other half holds -0.0, which a lookup of 0.0 also fetches.
+    ASSERT_STREQ(plan("f.d = 1.0").c_str(), "Filter()S(f)");
+    ASSERT_STREQ(plan("f.d = 2.0").c_str(), "IndexScan(f)");
+    ASSERT_STREQ(plan("f.d = 0.0").c_str(), "Filter()S(f)");
+    ASSERT_EQ(getCount(*conn->query("MATCH (f:fp) WHERE f.d = 0.0 RETURN count(*);")), 50000);
+}
+
+TEST_F(OptimizerTest, IndexScanCostGuardCountsUncommittedRows) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE pending(id INT64, u INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX pending_u FOR (p:pending) ON (p.u);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:pending {id: 0, u: 0});")->isSuccess());
+    auto equality = "MATCH (p:pending) WHERE p.u = 5 RETURN p.id;";
+    ASSERT_STREQ(getEncodedPlan(equality).c_str(), "IndexScan(p)");
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(1, 100000) AS i CREATE (:pending {id: i, u: i});")->isSuccess());
+    // Each ART lookup would also check all 100000 uncommitted rows.
+    ASSERT_STREQ(getEncodedPlan(equality).c_str(), "Filter()S(p)");
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+    ASSERT_STREQ(getEncodedPlan(equality).c_str(), "IndexScan(p)");
+}
+
+TEST_F(OptimizerTest, IndexScanCostGuardArtPrimaryKeyList) {
+    // The scan estimate divides by the thread count, which the test environment sets.
+    ASSERT_TRUE(conn->query("CALL threads=4;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE artpk(id INT64, v INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY artpk FROM (UNWIND range(0, 99999) AS i RETURN i, i % 10);")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX artpk_id FOR (a:artpk) ON (a.id);")->isSuccess());
+    // An ART lookup per key costs several times the scan's share of the list.
+    ASSERT_STREQ(getEncodedPlan("MATCH (a:artpk) WHERE a.id IN range(1, 20) RETURN a.v;").c_str(),
+        "IndexScan(a)");
+    ASSERT_STREQ(getEncodedPlan("MATCH (a:artpk) WHERE a.id IN range(1, 800) RETURN a.v;").c_str(),
+        "Filter()S(a)");
+    // Whether the index wins depends on the list's size, so a parameter list is baked into the
+    // plan and the statement is planned again for each list.
+    auto prepared = conn->prepare("MATCH (a:artpk) WHERE a.id IN $k RETURN a.v;");
+    auto result = conn->execute(prepared.get(), std::make_pair(std::string("k"), keyList(10)));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    auto* cached = conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+        prepared->getName());
+    EXPECT_EQ(planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan), "IndexScan(a)");
+    EXPECT_TRUE(cached->hasBakedParameters);
+    // The estimate counts that planning, so 50 keys take the index as a literal list and the scan
+    // as a parameter.
+    ASSERT_STREQ(getEncodedPlan("MATCH (a:artpk) WHERE a.id IN range(1, 50) RETURN a.v;").c_str(),
+        "IndexScan(a)");
+    ASSERT_EQ(executedPlan("MATCH (a:artpk) WHERE a.id IN $k RETURN a.id;", keyList(50)),
+        "Filter()S(a)");
+}
+
+TEST_F(OptimizerTest, IndexScanCostGuardReplansKeyListsOnLargeTables) {
+    // On one thread, planning again costs at most a tenth of scanning for one key from about
+    // 240,000 rows, so a prepared key list is planned for each execution even when it scans.
+    ASSERT_TRUE(conn->query("CALL threads=1;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE big(id INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY big FROM (UNWIND range(0, 299999) AS i RETURN i);")->isSuccess());
+    auto prepared = conn->prepare("MATCH (b:big) WHERE b.id IN $k RETURN b.id;");
+    for (const auto& [numKeys, expectedPlan] : std::vector<std::pair<int64_t, std::string>>{
+             {100000, "Filter()S(b)"}, {1, "IndexScan(b)"}}) {
+        auto result =
+            conn->execute(prepared.get(), std::make_pair(std::string("k"), keyList(numKeys)));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(result->getNumTuples(), static_cast<uint64_t>(numKeys));
+        auto* cached =
+            conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+                prepared->getName());
+        EXPECT_EQ(planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan), expectedPlan);
+        EXPECT_TRUE(cached->hasBakedParameters);
+    }
 }
 
 TEST_F(OptimizerTest, RemoveUnnecessaryJoinTest) {
@@ -3408,7 +3581,8 @@ TEST_F(OptimizerTest, FilterPushDownGroupKeyFunctionCastAndInPredicates) {
         memConn->query("CREATE NODE TABLE Person(id INT64, PRIMARY KEY(id));")->isSuccess());
     ASSERT_TRUE(memConn->query("UNWIND range(1, 500) AS i CREATE (:Person {id: i});")->isSuccess());
 
-    // 1) IN over literals pushes all the way below AGGREGATE into the p1 scan branch.
+    // 1) IN over literals pushes all the way below AGGREGATE into the p1 scan branch, where it
+    // becomes a primary-key lookup.
     {
         const std::string q = "MATCH (p0:Person) WITH p0.id AS entity_id, COUNT(p0.id) AS m0 "
                               "MATCH (p1:Person) WITH entity_id, m0, p1.id AS e1, AVG(p1.id) AS m1 "
@@ -3417,8 +3591,13 @@ TEST_F(OptimizerTest, FilterPushDownGroupKeyFunctionCastAndInPredicates) {
         auto* agg =
             findOperator(plan->getLastOperator().get(), planner::LogicalOperatorType::AGGREGATE);
         ASSERT_NE(agg, nullptr);
-        EXPECT_TRUE(hasOperatorType(agg->getChild(0).get(), planner::LogicalOperatorType::FILTER))
-            << plan->getLastOperator()->toString();
+        std::vector<planner::LogicalOperator*> scans;
+        collectOperators(agg->getChild(0).get(), planner::LogicalOperatorType::SCAN_NODE_TABLE,
+            scans);
+        EXPECT_TRUE(std::any_of(scans.begin(), scans.end(), [](planner::LogicalOperator* op) {
+            return op->constCast<planner::LogicalScanNodeTable>().getScanType() ==
+                   planner::LogicalScanNodeTableType::PRIMARY_KEY_SCAN;
+        })) << plan->getLastOperator()->toString();
         auto res = memConn->query(q);
         ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
         EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 1500);
@@ -3639,6 +3818,104 @@ TEST_F(OptimizerTest, FilterPushDownMarkCountInnerBuildAndPackedExtend) {
         ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
         EXPECT_EQ(res->getNumTuples(), 3u);
     }
+}
+
+TEST_F(OptimizerTest, InListIndexScanTest) {
+    ASSERT_STREQ(getEncodedPlan("MATCH (a:person) WHERE a.ID IN [0, 2] RETURN a.fName;").c_str(),
+        "IndexScan(a)");
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (a:person) WHERE a.ID IN [0, 2] OR a.age = 1 RETURN a.fName;")
+            .c_str(),
+        "Filter()S(a)");
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (a:person) WHERE a.fName IN ['Alice', 'Bob'] RETURN a.ID;").c_str(),
+        "Filter()S(a)");
+    // Not through a secondary ART index, whose lookups see other connections' uncommitted changes
+    // (#1318).
+    ASSERT_TRUE(
+        conn->query("CREATE ART INDEX person_fname FOR (a:person) ON (a.fName);")->isSuccess());
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (a:person) WHERE a.fName IN ['Alice', 'Bob'] RETURN a.ID;").c_str(),
+        "Filter()S(a)");
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE serial_user(id SERIAL, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_STREQ(getEncodedPlan("MATCH (u:serial_user) WHERE u.id IN [1, 3] RETURN u.id;").c_str(),
+        "IndexScan(u)");
+    // The estimate counts the keys of a cast list, as of any other, rather than taking the table.
+    ASSERT_TRUE(conn->query("UNWIND range(1, 100) AS i CREATE (:serial_user);")->isSuccess());
+    auto serialPlan =
+        getRoot("EXPLAIN LOGICAL MATCH (u:serial_user) WHERE u.id IN [1, 3] RETURN u.id;");
+    std::vector<planner::LogicalOperator*> scans;
+    collectOperators(serialPlan->getLastOperator().get(),
+        planner::LogicalOperatorType::SCAN_NODE_TABLE, scans);
+    ASSERT_EQ(scans.size(), 1u);
+    EXPECT_EQ(scans[0]->getCardinality(), 2u);
+
+    auto prepared = conn->prepare("MATCH (a:person) WHERE a.ID IN $ids RETURN count(*);");
+    auto idsParam = [](std::vector<int64_t> ids) {
+        std::vector<std::unique_ptr<common::Value>> children;
+        for (auto id : ids) {
+            children.push_back(std::make_unique<common::Value>(id));
+        }
+        return common::Value(common::LogicalType::LIST(common::LogicalType::INT64()),
+            std::move(children));
+    };
+    auto result = conn->execute(prepared.get(),
+        std::make_pair(std::string("ids"), idsParam({0, 2, 3, 1000})));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 3);
+    // On eight rows planning the list again would cost more than its lookups save, so it stays a
+    // scan, which isn't baked and serves every later list.
+    EXPECT_FALSE(conn->getClientContext()
+                     ->getCachedPreparedStatementManager()
+                     .getCachedStatement(prepared->getName())
+                     ->hasBakedParameters);
+    result = conn->execute(prepared.get(), std::make_pair(std::string("ids"), idsParam({5})));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 1);
+
+    // DOUBLE keys take the primary-key index as other keys do, hash or ART.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE hash_double(id DOUBLE, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (d:hash_double) WHERE d.id IN [0.0, 2.5] RETURN d.id;").c_str(),
+        "IndexScan(d)");
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE art_double(id DOUBLE, v DOUBLE, PRIMARY KEY(id));")
+                    ->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE ART INDEX art_double_pk FOR (d:art_double) ON (d.id);")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE ART INDEX art_double_v FOR (d:art_double) ON (d.v);")->isSuccess());
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (d:art_double) WHERE d.id IN [0.0, 2.5] RETURN d.v;").c_str(),
+        "IndexScan(d)");
+    ASSERT_STREQ(
+        getEncodedPlan("MATCH (d:art_double) WHERE d.v IN [0.0, 2.5] RETURN d.id;").c_str(),
+        "Filter()S(d)");
+}
+
+TEST_F(OptimizerTest, InListIndexScanFollowsDroppedIndexes) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE indexed_in(id INT64, u INT64, PRIMARY KEY(id));")
+                    ->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(1, 10) AS i CREATE (:indexed_in {id: i, u: i});")->isSuccess());
+    const auto byKey = "MATCH (n:indexed_in) WHERE n.id IN [2, 3, 99] RETURN n.u;";
+    auto preparedByKey = conn->prepare(byKey);
+    // Executes the statement and returns the plan it ran with.
+    auto execute = [&](main::PreparedStatement& prepared) {
+        auto result = conn->execute(&prepared);
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(result->getNumTuples(), 2u);
+        auto* cached =
+            conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+                prepared.getName());
+        return planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan);
+    };
+    ASSERT_EQ(execute(*preparedByKey), "IndexScan(n)");
+    // The cached plan names the dropped index; executing it again re-plans as a scan.
+    ASSERT_TRUE(conn->query("DROP INDEX indexed_in._PK;")->isSuccess());
+    ASSERT_EQ(execute(*preparedByKey), "Filter()S(n)");
 }
 
 } // namespace testing

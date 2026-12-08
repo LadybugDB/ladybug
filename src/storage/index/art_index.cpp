@@ -934,23 +934,32 @@ bool ArtPrimaryKeyIndex::lookup(const ArtKey& key, offset_t& result,
     return false;
 }
 
-// The offsets stored under the key in the serialized tree, or nullopt if the key is absent.
-static std::optional<std::vector<offset_t>> findDiskOffsets(ArtPageRangeReader& reader,
+// Descends the serialized tree to the node stored under the key and returns its number of offsets,
+// leaving the reader at the first of them, or nullopt if the key is absent. An empty key is not
+// looked up.
+static std::optional<uint64_t> seekDiskLeaf(ArtPageRangeReader& reader,
     const std::vector<uint8_t>& bytes) {
+    if (bytes.empty()) {
+        return std::nullopt;
+    }
     auto depth = 0u;
     while (true) {
-        auto header = readArtDiskNodeHeader(reader);
-        const auto prefixMatch = matchPrefix(header.prefix, bytes, depth);
-        if (prefixMatch != header.prefix.size()) {
+        const auto [prefix, numOffsets] = readArtDiskNodePrefix(reader);
+        const auto prefixMatch = matchPrefix(prefix, bytes, depth);
+        if (prefixMatch != prefix.size()) {
             return std::nullopt;
         }
-        depth += header.prefix.size();
+        depth += prefix.size();
         if (depth == bytes.size()) {
-            return std::move(header.offsets);
+            return numOffsets;
         }
+        for (uint64_t i = 0; i < numOffsets; ++i) {
+            readArtVarUint(reader);
+        }
+        const auto numChildren = readArtVarUint(reader);
         const auto edge = bytes[depth++];
         auto found = false;
-        for (uint64_t i = 0; i < header.numChildren; ++i) {
+        for (uint64_t i = 0; i < numChildren; ++i) {
             uint8_t byte = 0;
             reader.read(&byte, 1);
             uint64_t childSize = 0;
@@ -965,6 +974,21 @@ static std::optional<std::vector<offset_t>> findDiskOffsets(ArtPageRangeReader& 
             return std::nullopt;
         }
     }
+}
+
+// The offsets stored under the key in the serialized tree, or nullopt if the key is absent.
+static std::optional<std::vector<offset_t>> findDiskOffsets(ArtPageRangeReader& reader,
+    const std::vector<uint8_t>& bytes) {
+    const auto numOffsets = seekDiskLeaf(reader, bytes);
+    if (!numOffsets.has_value()) {
+        return std::nullopt;
+    }
+    std::vector<offset_t> offsets;
+    offsets.reserve(*numOffsets);
+    for (uint64_t i = 0; i < *numOffsets; ++i) {
+        offsets.push_back(readArtVarUint(reader));
+    }
+    return offsets;
 }
 
 bool ArtPrimaryKeyIndex::lookupPrimaryKey(const transaction::Transaction* transaction,
@@ -1129,7 +1153,7 @@ bool ArtPrimaryKeyIndex::containsKey(const std::vector<uint8_t>& key) const {
     }
     std::lock_guard lck{mutex};
     if (diskBacked) {
-        if (diskFileHandle == nullptr || diskTreeSize == 0) {
+        if (!hasDiskTree()) {
             return false;
         }
         ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
@@ -1173,7 +1197,7 @@ bool ArtPrimaryKeyIndex::eraseUniqueKey(const std::vector<uint8_t>& key) {
 bool ArtPrimaryKeyIndex::isEmpty() const {
     std::lock_guard lck{mutex};
     if (diskBacked) {
-        if (diskFileHandle == nullptr || diskTreeSize == 0) {
+        if (!hasDiskTree()) {
             return true;
         }
         ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
@@ -1592,6 +1616,38 @@ bool ArtPrimaryKeyIndex::lookupAll(const transaction::Transaction*, ValueVector*
     appendKeyOffsets(ArtKey::encode(keyVector, vectorPos));
     appendKeyOffsets(otherKey);
     return !results.empty();
+}
+
+bool ArtPrimaryKeyIndex::hasDiskTree() const {
+    if (diskTreeSize == 0) {
+        return false;
+    }
+    DASSERT(diskFileHandle != nullptr);
+    return diskFileHandle != nullptr;
+}
+
+uint64_t ArtPrimaryKeyIndex::countKey(ValueVector* keyVector, uint64_t vectorPos) {
+    std::lock_guard lck{mutex};
+    auto countKeyEntries = [&](const ArtKey& key) -> uint64_t {
+        if (key.empty()) {
+            return 0;
+        }
+        if (diskBacked) {
+            if (!hasDiskTree()) {
+                return 0;
+            }
+            ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
+            return seekDiskLeaf(reader, key.getBytes()).value_or(0);
+        }
+        const auto* node = findLeaf(key);
+        if (node == nullptr) {
+            return 0;
+        }
+        return (node->offset.has_value() ? 1 : 0) +
+               (node->overflowOffsets ? node->overflowOffsets->size() : 0);
+    };
+    return countKeyEntries(ArtKey::encode(keyVector, vectorPos)) +
+           countKeyEntries(ArtKey::encodeOtherZero(keyVector, vectorPos));
 }
 
 static int compareKeys(const std::vector<uint8_t>& left, const std::vector<uint8_t>& right) {

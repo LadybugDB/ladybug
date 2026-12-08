@@ -3,6 +3,7 @@
 #include <cmath>
 #include <string_view>
 
+#include "binder/expression/expression_util.h"
 #include "binder/expression/literal_expression.h"
 #include "binder/expression/property_expression.h"
 #include "binder/expression/scalar_function_expression.h"
@@ -174,9 +175,15 @@ uint64_t CardinalityEstimator::estimateScanNode(const LogicalOperator& op) const
     switch (scan.getScanType()) {
     case LogicalScanNodeTableType::PRIMARY_KEY_SCAN: {
         auto& primaryKeyScanInfo = scan.getExtraInfo()->constCast<PrimaryKeyScanInfo>();
-        return primaryKeyScanInfo.isRange ?
-                   atLeastOne(getNodeIDDom(scan.getNodeID()->getUniqueName())) :
-                   1;
+        if (primaryKeyScanInfo.isSingleKey()) {
+            return 1;
+        }
+        auto dom = atLeastOne(getNodeIDDom(scan.getNodeID()->getUniqueName()));
+        auto& keyList = primaryKeyScanInfo.keyList;
+        if (keyList != nullptr) {
+            return atLeastOne(std::min(ExpressionUtil::getNumKeys(*keyList), dom));
+        }
+        return dom;
     }
     case LogicalScanNodeTableType::SECONDARY_INDEX_SCAN:
         return atLeastOne(getNodeIDDom(scan.getNodeID()->getUniqueName()));

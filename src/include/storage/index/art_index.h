@@ -142,6 +142,9 @@ public:
     bool lookupAll(const transaction::Transaction* transaction, common::ValueVector* keyVector,
         uint64_t vectorPos, std::vector<common::offset_t>& results,
         visible_func isVisible) override;
+    // Number of entries lookupAll would visit for the key, ignoring visibility: a floating-point
+    // zero is also counted under its other sign.
+    uint64_t countKey(common::ValueVector* keyVector, uint64_t vectorPos);
     bool scanPrimaryKeyRange(common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos,
         bool lowerInclusive, common::ValueVector* upperBoundVector, uint64_t upperBoundPos,
         bool upperInclusive, common::idx_t maxResults, std::vector<common::offset_t>& results,
@@ -305,6 +308,8 @@ private:
     void loadTree(READER& reader, Node& node);
     void loadEntries(const ArtPrimaryKeyIndexStorageInfo& storageInfo);
     void materializeDiskTree();
+    // Whether a disk-backed index has a tree to read; its file handle is set whenever it does.
+    bool hasDiskTree() const;
 
 private:
     Node root;
