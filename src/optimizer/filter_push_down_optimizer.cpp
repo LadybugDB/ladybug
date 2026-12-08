@@ -18,6 +18,7 @@
 #include "catalog/catalog_entry/index_catalog_entry.h"
 #include "catalog/catalog_entry/table_catalog_entry.h"
 #include "common/data_chunk/data_chunk_state.h"
+#include "common/exception/internal.h"
 #include "common/string_utils.h"
 #include "common/vector/value_vector.h"
 #include "expression_evaluator/expression_evaluator_utils.h"
@@ -951,21 +952,20 @@ double FilterPushDownOptimizer::getNumUncommittedRows(const Table& table) const 
     return localTable == nullptr ? 0 : static_cast<double>(localTable->getNumTotalRows());
 }
 
-// A constant range bound (a literal, a parameter, or a cast of a literal, as the binder writes a
-// bound on a SERIAL key) as a single-value vector, or nullptr if its value isn't known while
-// planning or is NULL (a NULL bound matches no rows, and the index returns none at once).
+// A range bound (a literal, a parameter, or a cast of either, as the binder writes a bound on a
+// SERIAL key) as a single-value vector, or nullptr if it can't be evaluated while planning or is
+// NULL (a NULL bound matches no rows, and the index returns none at once).
 static std::unique_ptr<ValueVector> evaluateRangeBound(const std::shared_ptr<Expression>& bound,
     main::ClientContext* context, MemoryManager* memoryManager) {
     std::optional<Value> value;
-    if (bound->expressionType == ExpressionType::PARAMETER) {
-        value = bound->constCast<ParameterExpression>().getValue();
-    } else {
-        // The constant evaluator has no parameter values, so a cast of a parameter stays unknown.
-        try {
-            value = evaluator::ExpressionEvaluatorUtils::evaluateConstantExpression(bound, context);
-        } catch (const Exception&) {
-            return nullptr;
-        }
+    try {
+        value =
+            evaluator::ExpressionEvaluatorUtils::evaluateParameterizedExpression(bound, context);
+    } catch (const InternalException&) {
+        throw;
+    } catch (const Exception&) {
+        // Such as a cast that overflows; execution reports it.
+        return nullptr;
     }
     if (value->isNull() || value->getDataType() != bound->getDataType()) {
         return nullptr;

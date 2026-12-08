@@ -20,6 +20,11 @@ struct ExpressionEvaluatorUtils {
 
     static LBUG_API common::Value evaluateConstantExpression(
         std::shared_ptr<binder::Expression> expression, main::ClientContext* clientContext);
+
+    // Evaluates an expression of literals and parameters, such as a cast of a parameter, at the
+    // parameters' current values. evaluateConstantExpression rejects parameters.
+    static common::Value evaluateParameterizedExpression(
+        std::shared_ptr<binder::Expression> expression, main::ClientContext* clientContext);
 };
 
 } // namespace evaluator
