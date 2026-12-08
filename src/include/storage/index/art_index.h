@@ -308,6 +308,8 @@ private:
     void loadTree(READER& reader, Node& node);
     void loadEntries(const ArtPrimaryKeyIndexStorageInfo& storageInfo);
     void materializeDiskTree();
+    // Whether a disk-backed index has a tree to read; its file handle is set whenever it does.
+    bool hasDiskTree() const;
 
 private:
     Node root;

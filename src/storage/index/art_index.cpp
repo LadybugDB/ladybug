@@ -1153,7 +1153,7 @@ bool ArtPrimaryKeyIndex::containsKey(const std::vector<uint8_t>& key) const {
     }
     std::lock_guard lck{mutex};
     if (diskBacked) {
-        if (diskFileHandle == nullptr || diskTreeSize == 0) {
+        if (!hasDiskTree()) {
             return false;
         }
         ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
@@ -1197,7 +1197,7 @@ bool ArtPrimaryKeyIndex::eraseUniqueKey(const std::vector<uint8_t>& key) {
 bool ArtPrimaryKeyIndex::isEmpty() const {
     std::lock_guard lck{mutex};
     if (diskBacked) {
-        if (diskFileHandle == nullptr || diskTreeSize == 0) {
+        if (!hasDiskTree()) {
             return true;
         }
         ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
@@ -1618,6 +1618,14 @@ bool ArtPrimaryKeyIndex::lookupAll(const transaction::Transaction*, ValueVector*
     return !results.empty();
 }
 
+bool ArtPrimaryKeyIndex::hasDiskTree() const {
+    if (diskTreeSize == 0) {
+        return false;
+    }
+    DASSERT(diskFileHandle != nullptr);
+    return diskFileHandle != nullptr;
+}
+
 uint64_t ArtPrimaryKeyIndex::countKey(ValueVector* keyVector, uint64_t vectorPos) {
     std::lock_guard lck{mutex};
     auto countKeyEntries = [&](const ArtKey& key) -> uint64_t {
@@ -1625,7 +1633,7 @@ uint64_t ArtPrimaryKeyIndex::countKey(ValueVector* keyVector, uint64_t vectorPos
             return 0;
         }
         if (diskBacked) {
-            if (diskFileHandle == nullptr || diskTreeSize == 0) {
+            if (!hasDiskTree()) {
                 return 0;
             }
             ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
