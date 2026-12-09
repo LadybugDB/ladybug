@@ -1,7 +1,6 @@
 #include "planner/join_order/cardinality_estimator.h"
 
 #include <cmath>
-#include <string_view>
 
 #include "binder/expression/expression_util.h"
 #include "binder/expression/literal_expression.h"
@@ -13,7 +12,6 @@
 #include "catalog/catalog_entry/table_catalog_entry.h"
 #include "common/enums/extend_direction_util.h"
 #include "common/types/interval_t.h"
-#include "function/cast/cast_function_bind_data.h"
 #include "function/list/vector_list_functions.h"
 #include "main/client_context.h"
 #include "main/database_manager.h"
@@ -504,16 +502,6 @@ static std::optional<CastGrid> getTypeGrid(const LogicalType& type, double unitN
     return {};
 }
 
-// A cast to a built-in type. A user function named CAST_*, or any CAST() to a CREATE TYPE type
-// (which may call a user CAST_TO_<name>), may do anything to the values.
-static bool isBuiltInCast(const Expression& cast) {
-    static constexpr std::string_view prefix = "CAST_TO_";
-    const auto& funcExpr = cast.constCast<ScalarFunctionExpression>();
-    const auto& name = funcExpr.getFunction().name;
-    return dynamic_cast<const function::CastFunctionBindData*>(funcExpr.getBindData()) != nullptr &&
-           name.starts_with(prefix) && LogicalType::isBuiltInType(name.substr(prefix.size()));
-}
-
 // The coarsest grid among the casts above the property. Empty when the property's own values
 // already lie on it (no cast, widening, integer narrowing), or when the chain holds a cast that is
 // not built in. A DECIMAL cast below an integer cast rounds first, which the grid ignores: a value
@@ -521,7 +509,7 @@ static bool isBuiltInCast(const Expression& cast) {
 static std::optional<CastGrid> getCastGrid(const Expression* expr, double unitNanos) {
     std::optional<CastGrid> grid;
     for (; isCast(*expr); expr = expr->getChild(0).get()) {
-        if (!isBuiltInCast(*expr)) {
+        if (!expr->constCast<ScalarFunctionExpression>().isBuiltInCast()) {
             return {};
         }
         const auto castGrid = getTypeGrid(expr->getDataType(), unitNanos);

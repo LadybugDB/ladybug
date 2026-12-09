@@ -1,5 +1,7 @@
 #include "binder/expression/scalar_function_expression.h"
 
+#include <string_view>
+
 #include "binder/expression/expression_util.h"
 #include "function/cast/cast_function_bind_data.h"
 #include <format>
@@ -17,6 +19,12 @@ bool ScalarFunctionExpression::isCast() const {
         return false;
     }
     return dynamic_cast<const function::CastFunctionBindData*>(bindData.get()) != nullptr;
+}
+
+bool ScalarFunctionExpression::isBuiltInCast() const {
+    static constexpr std::string_view prefix = "CAST_TO_";
+    return isCast() && function->name.starts_with(prefix) &&
+           LogicalType::isBuiltInType(function->name.substr(prefix.size()));
 }
 
 std::string ScalarFunctionExpression::toStringInternal() const {
