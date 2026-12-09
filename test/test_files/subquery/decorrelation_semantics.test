@@ -1,0 +1,844 @@
+-DATASET CSV empty
+
+--
+
+# Every OPTIONAL MATCH, EXISTS, NOT EXISTS, COUNT and pattern-predicate leg below must give the same
+# rows whichever decorrelation shape the planner picks, so each case runs once with the plan
+# optimizer on and once with it off. The keys cover NULL outer values, duplicate outer rows and
+# misses, on a primary key and on a plain property.
+#
+# A.val: 1->10, 2->NULL, 3->10, 4->20.  B.val: 10->10, 11->NULL, 12->20.
+# E: 1->2 (w 10), 2->3 (w NULL), 3->4 (w 20).  R: 1->10, 1->11, 3->11.
+-DEFINE_STATEMENT_BLOCK GRAPH [
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, val INT64, flag INT64);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, val INT64, name STRING);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO A, w INT64);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM A TO B);
+---- ok
+-STATEMENT CREATE (:A {id: 1, val: 10, flag: 1}), (:A {id: 2, val: NULL, flag: 0}), (:A {id: 3, val: 10, flag: 0}), (:A {id: 4, val: 20, flag: 1});
+---- ok
+-STATEMENT CREATE (:B {id: 10, val: 10, name: 'x'}), (:B {id: 11, val: NULL, name: 'y'}), (:B {id: 12, val: 20, name: 'z'});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:A {id: 2}) CREATE (a)-[:E {w: 10}]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 2}), (b:A {id: 3}) CREATE (a)-[:E]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 3}), (b:A {id: 4}) CREATE (a)-[:E {w: 20}]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 10}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 11}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 3}), (b:B {id: 11}) CREATE (a)-[:R]->(b);
+---- ok
+]
+
+-DEFINE_STATEMENT_BLOCK NON_KEY_PROPERTY [
+-LOG OptionalUnwindNonKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 20] AS k OPTIONAL MATCH (b:B) WHERE b.val = k RETURN k, b.id;
+---- 5
+10|10
+10|10
+|
+99|
+20|12
+-LOG ExistsUnwindNonKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 20] AS k RETURN k, EXISTS { MATCH (b:B) WHERE b.val = k } AS e;
+---- 5
+10|True
+10|True
+|False
+99|False
+20|True
+-LOG NotExistsUnwindNonKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 20] AS k WITH k WHERE NOT EXISTS { MATCH (b:B) WHERE b.val = k } RETURN k, k IS NULL;
+---- 2
+|True
+99|False
+-LOG PatternPredicateUnwindNonKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 20] AS k WITH k WHERE (:A)-[:R]->(:B {val: k}) RETURN k;
+---- 2
+10
+10
+-LOG OptionalNodeNonKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.val = a.val RETURN a.id, b.id;
+---- 4
+1|10
+2|
+3|10
+4|12
+-LOG ExistsNodeNonKey
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (b:B) WHERE b.val = a.val } AS e;
+---- 4
+1|True
+2|False
+3|True
+4|True
+-LOG NotExistsNodeNonKey
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE b.val = a.val } RETURN a.id ORDER BY a.id;
+---- 1
+2
+-LOG PatternPredicateNodeNonKey
+-STATEMENT MATCH (a:A) WHERE (a)-[:R]->(:B {val: a.val}) RETURN a.id;
+---- 1
+1
+-LOG NotPatternPredicateNodeNonKey
+-STATEMENT MATCH (a:A) WHERE NOT (a)-[:R]->(:B {val: a.val}) RETURN a.id;
+---- 3
+2
+3
+4
+-LOG CountUnwindRangeNonKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 20] AS k RETURN k, COUNT { MATCH (b:B) WHERE b.val > k - 1 AND b.val < k + 1 } AS c;
+---- 5
+10|1
+10|1
+|0
+99|0
+20|1
+# A.val holds 10 twice and a NULL, so these legs build two rows under one key.
+-LOG OptionalDuplicateBuildKeysNonKey
+-STATEMENT MATCH (b:B) OPTIONAL MATCH (a:A) WHERE a.val = b.val RETURN b.id, a.id;
+---- 4
+10|1
+10|3
+11|
+12|4
+-LOG OptionalUnwindDuplicateKeysBothSidesNonKey
+-STATEMENT UNWIND [10, 10, NULL] AS k OPTIONAL MATCH (a:A) WHERE a.val = k RETURN k, a.id;
+---- 5
+10|1
+10|1
+10|3
+10|3
+|
+-LOG ExistsDuplicateBuildKeysNonKey
+-STATEMENT MATCH (b:B) RETURN b.id, EXISTS { MATCH (a:A) WHERE a.val = b.val } AS e;
+---- 3
+10|True
+11|False
+12|True
+-LOG NotExistsDuplicateBuildKeysNonKey
+-STATEMENT MATCH (b:B) WHERE NOT EXISTS { MATCH (a:A) WHERE a.val = b.val } RETURN b.id;
+---- 1
+11
+-LOG NotExistsUnwindDuplicateBuildKeysNonKey
+-STATEMENT UNWIND [10, NULL, 20, 99] AS k WITH k WHERE NOT EXISTS { MATCH (a:A) WHERE a.val = k } RETURN k, k IS NULL;
+---- 2
+|True
+99|False
+-LOG PatternPredicateDuplicateBuildKeysNonKey
+-STATEMENT MATCH (b:B) WHERE (:A {val: b.val})-[:E]->(:A) RETURN b.id;
+---- 1
+10
+-LOG CountUnwindRangeDuplicateBuildRowsNonKey
+-STATEMENT UNWIND [10, NULL, 20] AS k RETURN k, COUNT { MATCH (a:A) WHERE a.val > k - 1 AND a.val < k + 1 } AS c;
+---- 3
+10|2
+|0
+20|1
+]
+
+-DEFINE_STATEMENT_BLOCK PRIMARY_KEY [
+-LOG OptionalUnwindKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 12] AS k OPTIONAL MATCH (b:B) WHERE b.id = k RETURN k, b.name;
+---- 5
+10|x
+10|x
+|
+99|
+12|z
+-LOG OptionalUnwindInlineKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 12] AS k OPTIONAL MATCH (b:B {id: k}) RETURN k, b.name;
+---- 5
+10|x
+10|x
+|
+99|
+12|z
+-LOG ExistsUnwindKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 12] AS k RETURN k, EXISTS { MATCH (b:B) WHERE b.id = k } AS e;
+---- 5
+10|True
+10|True
+|False
+99|False
+12|True
+-LOG NotExistsUnwindKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 12] AS k WITH k WHERE NOT EXISTS { MATCH (b:B) WHERE b.id = k } RETURN k, k IS NULL;
+---- 2
+|True
+99|False
+-LOG PatternPredicateUnwindKey
+-STATEMENT UNWIND [10, 10, NULL, 99, 12] AS k WITH k WHERE (:A)-[:R]->(:B {id: k}) RETURN k;
+---- 2
+10
+10
+-LOG OptionalNodeKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.id = a.val RETURN a.id, b.name;
+---- 4
+1|x
+2|
+3|x
+4|
+-LOG OptionalNodeInlineKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B {id: a.val}) RETURN a.id, b.name;
+---- 4
+1|x
+2|
+3|x
+4|
+-LOG ExistsNodeKey
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (b:B) WHERE b.id = a.val } AS e;
+---- 4
+1|True
+2|False
+3|True
+4|False
+-LOG NotExistsNodeKey
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE b.id = a.val } RETURN a.id;
+---- 2
+2
+4
+-LOG PatternPredicateNodeKey
+-STATEMENT MATCH (a:A) WHERE (a)-[:R]->(:B {id: a.val}) RETURN a.id;
+---- 1
+1
+-LOG NotPatternPredicateNodeKey
+-STATEMENT MATCH (a:A) WHERE NOT (a)-[:R]->(:B {id: a.val}) RETURN a.id;
+---- 3
+2
+3
+4
+-LOG OptionalNodeComputedKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B {id: a.id + 9}) RETURN a.id, b.id;
+---- 4
+1|10
+2|11
+3|12
+4|
+-LOG ExistsNodeComputedKey
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (b:B) WHERE b.id = a.id + 9 } AS e;
+---- 4
+1|True
+2|True
+3|True
+4|False
+-LOG NotExistsNodeComputedKey
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE b.id = a.id + 9 } RETURN a.id;
+---- 1
+4
+-LOG CountNodeComputedKey
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (b:B) WHERE b.id = a.id + 9 } AS c;
+---- 4
+1|1
+2|1
+3|1
+4|0
+-LOG PatternPredicateNodeComputedKey
+-STATEMENT MATCH (a:A) WHERE (a)-[:R]->(:B {id: a.id + 9}) RETURN a.id;
+---- 1
+1
+-LOG CountUnwindComputedKey
+-STATEMENT UNWIND [1, 1, NULL, 99, 3] AS k RETURN k, COUNT { MATCH (b:B) WHERE b.id = k + 9 } AS c;
+---- 5
+1|1
+1|1
+|0
+99|0
+3|1
+]
+
+# Legs without an outer reference: a non-empty inner and an empty one (NULL row, False, 0, and
+# NOT EXISTS true) for each clause kind.
+-DEFINE_STATEMENT_BLOCK UNCORRELATED [
+-LOG OptionalUncorrelatedNonKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.val = 20 RETURN a.id, b.id;
+---- 4
+1|12
+2|12
+3|12
+4|12
+-LOG OptionalUncorrelatedEmptyNonKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.val = 99 RETURN a.id, b.id;
+---- 4
+1|
+2|
+3|
+4|
+-LOG OptionalUncorrelatedKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B {id: 12}) RETURN a.id, b.name;
+---- 4
+1|z
+2|z
+3|z
+4|z
+-LOG OptionalUncorrelatedEmptyKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B {id: 99}) RETURN a.id, b.name;
+---- 4
+1|
+2|
+3|
+4|
+-LOG OptionalUncorrelatedSeveralRows
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (x:A)-[:R]->(b:B) WHERE b.val IS NULL RETURN a.id, x.id;
+---- 8
+1|1
+1|3
+2|1
+2|3
+3|1
+3|3
+4|1
+4|3
+-LOG OptionalUncorrelatedEmptyFromUnwind
+-STATEMENT UNWIND [1, NULL] AS k OPTIONAL MATCH (b:B) WHERE b.val = 99 RETURN k, b.id;
+---- 2
+1|
+|
+-LOG ExistsUncorrelatedNonKey
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (b:B) WHERE b.val = 20 } AS e, EXISTS { MATCH (b:B) WHERE b.val = 99 } AS f;
+---- 4
+1|True|False
+2|True|False
+3|True|False
+4|True|False
+-LOG ExistsUncorrelatedKey
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (b:B) WHERE b.id = 12 } AS e, EXISTS { MATCH (b:B) WHERE b.id = 99 } AS f;
+---- 4
+1|True|False
+2|True|False
+3|True|False
+4|True|False
+-LOG CountUncorrelatedNonKey
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (b:B) WHERE b.val = 10 } AS c, COUNT { MATCH (x:A) WHERE x.val = 10 } AS d,
+           COUNT { MATCH (b:B) WHERE b.val = 99 } AS z;
+---- 4
+1|1|2|0
+2|1|2|0
+3|1|2|0
+4|1|2|0
+-LOG CountUncorrelatedKey
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (b:B) WHERE b.id = 12 } AS c, COUNT { MATCH (b:B) WHERE b.id = 99 } AS z;
+---- 4
+1|1|0
+2|1|0
+3|1|0
+4|1|0
+-LOG ExistsAndCountUncorrelatedFromUnwind
+-STATEMENT UNWIND [1, NULL] AS k RETURN k, EXISTS { MATCH (b:B) WHERE b.val = 20 } AS e, COUNT { MATCH (b:B) WHERE b.val = 99 } AS c;
+---- 2
+1|True|0
+|True|0
+-LOG NotExistsUncorrelatedEmptyNonKey
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE b.val = 99 } RETURN a.id;
+---- 4
+1
+2
+3
+4
+-LOG NotExistsUncorrelatedNonKey
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE b.val = 20 } RETURN a.id;
+---- 0
+-LOG NotExistsUncorrelatedEmptyKey
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE b.id = 99 } RETURN a.id;
+---- 4
+1
+2
+3
+4
+-LOG NotExistsUncorrelatedKey
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE b.id = 12 } RETURN a.id;
+---- 0
+-LOG PatternPredicateUncorrelatedNonKey
+-STATEMENT MATCH (a:A) WHERE (:A)-[:R]->(:B {val: 10}) RETURN a.id;
+---- 4
+1
+2
+3
+4
+-LOG PatternPredicateUncorrelatedEmptyNonKey
+-STATEMENT MATCH (a:A) WHERE (:A)-[:R]->(:B {val: 20}) RETURN a.id;
+---- 0
+-LOG PatternPredicateUncorrelatedKey
+-STATEMENT MATCH (a:A) WHERE (:A)-[:R]->(:B {id: 11}) RETURN a.id;
+---- 4
+1
+2
+3
+4
+-LOG PatternPredicateUncorrelatedEmptyKey
+-STATEMENT MATCH (a:A) WHERE (:A)-[:R]->(:B {id: 12}) RETURN a.id;
+---- 0
+-LOG NotPatternPredicateUncorrelatedEmptyKey
+-STATEMENT MATCH (a:A) WHERE NOT (:A)-[:R]->(:B {id: 12}) RETURN a.id;
+---- 4
+1
+2
+3
+4
+]
+
+# Replayed legs whose inner side matches a NULL outer key: the join back to the replay has to treat
+# NULL keys as equal, otherwise the rows that depend on the NULL key lose their match.
+-DEFINE_STATEMENT_BLOCK NULL_KEY_REPLAY [
+-LOG ExistsAndCountNullKeyMatchesKey
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (b:B) WHERE b.id = coalesce(a.val, 11) } AS e,
+           COUNT { MATCH (b:B) WHERE b.id = coalesce(a.val, 11) } AS c;
+---- 4
+1|True|1
+2|True|1
+3|True|1
+4|False|0
+-LOG NotExistsNullKeyMatchesKey
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE b.id = coalesce(a.val, 11) } RETURN a.id;
+---- 1
+4
+-LOG PatternPredicateNullKeyMatchesKey
+-STATEMENT MATCH (a:A) WHERE (:A)-[:R]->(:B {id: coalesce(a.val, 11)}) RETURN a.id;
+---- 3
+1
+2
+3
+-LOG ExistsAndCountUnwindNullKeyMatchesKey
+-STATEMENT UNWIND [10, NULL, 99] AS k RETURN k, EXISTS { MATCH (b:B) WHERE b.id = coalesce(k, 11) } AS e,
+           COUNT { MATCH (b:B) WHERE b.id = coalesce(k, 11) } AS c;
+---- 3
+10|True|1
+|True|1
+99|False|0
+-LOG NotExistsUnwindNullKeyMatchesKey
+-STATEMENT UNWIND [10, NULL, 99] AS k WITH k WHERE NOT EXISTS { MATCH (b:B) WHERE b.id = coalesce(k, 11) } RETURN k;
+---- 1
+99
+-LOG PatternPredicateUnwindNullKeyMatchesKey
+-STATEMENT UNWIND [10, NULL, 99] AS k WITH k WHERE (:A)-[:R]->(:B {id: coalesce(k, 11)}) RETURN k, k IS NULL;
+---- 2
+10|False
+|True
+-LOG ExistsAndCountUnwindNullKeyMatchesNonKey
+-STATEMENT UNWIND [10, NULL, 99] AS k RETURN k, EXISTS { MATCH (b:B) WHERE b.val = k OR (k IS NULL AND b.val IS NULL) } AS e,
+           COUNT { MATCH (b:B) WHERE b.val = k OR (k IS NULL AND b.val IS NULL) } AS c;
+---- 3
+10|True|1
+|True|1
+99|False|0
+-LOG NotExistsNullKeyMatchesNonKey
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (b:B) WHERE b.val = a.val OR (a.val IS NULL AND b.val IS NULL) } RETURN a.id;
+---- 0
+-LOG NotExistsUnwindNullKeyMatchesNonKey
+-STATEMENT UNWIND [10, NULL, 99] AS k WITH k WHERE NOT EXISTS { MATCH (b:B) WHERE b.val = k OR (k IS NULL AND b.val IS NULL) } RETURN k;
+---- 1
+99
+-LOG PatternPredicateUnwindNullKeyMatchesNonKey
+-STATEMENT UNWIND [20, NULL] AS k WITH k WHERE (:A)-[:R]->(:B {val: coalesce(k, 10)}) RETURN k, k IS NULL;
+---- 1
+|True
+-LOG ExistsAndCountNullOptionalNodeKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B)
+           RETURN a.id, b.id, EXISTS { MATCH (c:B) WHERE c.id = coalesce(b.id - 1, 12) } AS e,
+           COUNT { MATCH (c:B) WHERE c.id = coalesce(b.id - 1, 12) } AS c;
+---- 5
+1|10|False|0
+1|11|True|1
+2||True|1
+3|11|True|1
+4||True|1
+-LOG NotExistsNullOptionalNodeKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) WITH a, b WHERE NOT EXISTS { MATCH (c:B) WHERE c.id = coalesce(b.id - 1, 12) }
+           RETURN a.id, b.id;
+---- 1
+1|10
+-LOG PatternPredicateNullOptionalNodeKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) WITH a, b WHERE (:A)-[:R]->(:B {id: coalesce(b.id - 1, 11)})
+           RETURN a.id, b.id;
+---- 4
+1|11
+2|
+3|11
+4|
+]
+
+-DEFINE_STATEMENT_BLOCK NULL_OUTER_NODE [
+-LOG ExistsOnNullOptionalNode
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) RETURN a.id, b.id, EXISTS { MATCH (b)<-[:R]-(:A) } AS e;
+---- 5
+1|10|True
+1|11|True
+2||False
+3|11|True
+4||False
+-LOG CountOnNullOptionalNode
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) RETURN a.id, b.id, COUNT { MATCH (b)<-[:R]-(:A) } AS c;
+---- 5
+1|10|1
+1|11|2
+2||0
+3|11|2
+4||0
+-LOG ExistsAndCountOnNullOptionalNode
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B)
+           RETURN a.id, b.id, EXISTS { MATCH (b)<-[:R]-(:A) } AS e, COUNT { MATCH (b)<-[:R]-(:A) } AS c;
+---- 5
+1|10|True|1
+1|11|True|2
+2||False|0
+3|11|True|2
+4||False|0
+-LOG NotExistsOnNullOptionalNode
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) WITH a, b WHERE NOT EXISTS { MATCH (b)<-[:R]-(:A) } RETURN a.id, b.id;
+---- 2
+2|
+4|
+-LOG PatternPredicateOnNullOptionalNode
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) WITH a, b WHERE (b)<-[:R]-(:A) RETURN a.id, b.id;
+---- 3
+1|10
+1|11
+3|11
+-LOG CountKeyedOnNullOptionalNodeProperty
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(n:A) RETURN a.id, n.id, COUNT { MATCH (b:B) WHERE b.id = n.id + 9 } AS c;
+---- 4
+1|2|1
+2|3|1
+3|4|0
+4||0
+]
+
+-DEFINE_STATEMENT_BLOCK SCENARIOS [
+-LOG DuplicateOuterRowsExistsAndCount
+-STATEMENT MATCH (a:A)-[:R]->(x:B) RETURN a.id, x.id, COUNT { MATCH (a)-[:E]->(:A) } AS c, EXISTS { MATCH (a)<-[:E]-(:A) } AS e;
+---- 3
+1|10|1|False
+1|11|1|False
+3|11|1|True
+-LOG DuplicateOuterRowsOptional
+-STATEMENT MATCH (a:A)-[:R]->(x:B) OPTIONAL MATCH (a)-[:E]->(n:A) RETURN a.id, x.id, n.id;
+---- 3
+1|10|2
+1|11|2
+3|11|4
+-LOG SecondOptionalFiresBecauseFirstIsNull
+-STATEMENT MATCH (a:A) WHERE a.id IN [2, 3] OPTIONAL MATCH (a)-[:R]->(b:B)
+           OPTIONAL MATCH (c:B) WHERE b IS NULL AND c.id = a.id + 10 RETURN a.id, b.id, c.id;
+---- 2
+2||12
+3|11|
+-LOG CoalesceOfFirstOptionalAsSecondKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) OPTIONAL MATCH (c:B) WHERE c.val = coalesce(b.val, a.val)
+           RETURN a.id, b.id, c.id;
+---- 5
+1|10|10
+1|11|10
+2||
+3|11|10
+4||12
+-LOG ExistsUnderOrWithNullTest
+-STATEMENT MATCH (a:A) WHERE a.val IS NULL OR EXISTS { MATCH (a)-[:R]->(b:B) WHERE b.val = a.val } RETURN a.id;
+---- 2
+1
+2
+-LOG OuterOnlyPredicateInOptional
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(n:A) WHERE a.flag = 1 RETURN a.id, n.id;
+---- 4
+1|2
+2|
+3|
+4|
+-LOG OptionalPathAll
+-STATEMENT MATCH (a:A) OPTIONAL MATCH p = (a)-[:E*1..2]->(n:A) WHERE all(x IN nodes(p) WHERE x.val IS NOT NULL)
+           RETURN a.id, n.id, length(p);
+---- 4
+1||
+2||
+3|4|1
+4||
+-LOG OptionalPathAny
+-STATEMENT MATCH (a:A) OPTIONAL MATCH p = (a)-[:E*1..2]->(n:A) WHERE any(x IN nodes(p) WHERE x.id = 3)
+           RETURN a.id, n.id, length(p);
+---- 5
+1|3|2
+2|3|1
+2|4|2
+3|4|1
+4||
+-LOG NotExistsInsideOptionalWhere
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(n:A) WHERE NOT EXISTS { MATCH (n)-[:R]->(b:B) } RETURN a.id, n.id;
+---- 4
+1|2
+2|
+3|4
+4|
+-LOG CountOverMultiLabelNodes
+-STATEMENT MATCH (n:A:B) RETURN label(n), n.id, COUNT { MATCH (n)-[:E|:R]-(m) } AS c;
+---- 7
+A|1|3
+A|2|2
+A|3|3
+A|4|1
+B|10|1
+B|11|2
+B|12|0
+-LOG ExistsOverMultiLabelNodes
+-STATEMENT MATCH (n:A:B) WHERE EXISTS { MATCH (m:A:B) WHERE m.val = n.val AND m.id <> n.id } RETURN n.id;
+---- 5
+1
+3
+4
+10
+12
+-LOG CountInsideCase
+-STATEMENT MATCH (a:A) RETURN a.id, CASE WHEN a.val IS NULL THEN -1 ELSE COUNT { MATCH (a)-[:R]->(:B) } END AS c;
+---- 4
+1|2
+2|-1
+3|1
+4|0
+-LOG CaseAsOptionalKey
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.val = CASE WHEN a.flag = 1 THEN a.val ELSE NULL END RETURN a.id, b.id;
+---- 4
+1|10
+2|
+3|
+4|12
+-LOG UnionAllArmsWithExistsAndOptional
+-STATEMENT MATCH (a:A) WHERE EXISTS { MATCH (a)-[:R]->(:B) } RETURN a.id AS id
+           UNION ALL MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) WITH a, b WHERE b IS NULL RETURN a.id AS id;
+---- 4
+1
+2
+3
+4
+-LOG UnionArmsWithCount
+-STATEMENT MATCH (a:A) RETURN COUNT { MATCH (a)-[:R]->(:B) } AS c UNION MATCH (b:B) RETURN COUNT { MATCH (b)<-[:R]-(:A) } AS c;
+---- 3
+0
+1
+2
+-LOG PrimaryKeyFromNullableOptional
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) OPTIONAL MATCH (c:A {id: b.id - 9}) RETURN a.id, b.id, c.id;
+---- 5
+1|10|1
+1|11|2
+2||
+3|11|2
+4||
+-LOG OptionalAfterUnwindWithNullAndDuplicates
+-STATEMENT UNWIND [1, NULL, 99, 1] AS x OPTIONAL MATCH (a:A {id: x}) RETURN x, a.id;
+---- 4
+1|1
+|
+99|
+1|1
+-LOG WholeOptionalPatternFromUnwind
+-STATEMENT UNWIND [1, NULL, 4] AS x OPTIONAL MATCH (a:A {id: x})-[:E]->(n:A) RETURN x, a.id, n.id;
+---- 3
+1|1|2
+||
+4||
+-LOG EmptyOuter
+-STATEMENT MATCH (a:A) WHERE a.id > 100 OPTIONAL MATCH (a)-[:E]->(n) RETURN count(*);
+---- 1
+0
+-LOG OptionalOverNullOptional
+-STATEMENT OPTIONAL MATCH (a:A) WHERE a.id > 100 OPTIONAL MATCH (a)-[:E]->(n:A) RETURN a.id, n.id;
+---- 1
+|
+-LOG SubqueriesOverNullOptional
+-STATEMENT OPTIONAL MATCH (a:A) WHERE a.id > 100 RETURN a.id, COUNT { MATCH (a)-[:E]->() } AS c, EXISTS { MATCH (a)-[:E]->() } AS e;
+---- 1
+|0|False
+-LOG ExistsAsGroupingKey
+-STATEMENT MATCH (a:A) RETURN EXISTS { MATCH (a)-[:R]->(:B) } AS e, count(*) AS n ORDER BY e;
+---- 2
+False|2
+True|2
+-LOG NonEquiOptionalWithNullOuter
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.val > a.val RETURN a.id, b.id;
+---- 4
+1|12
+2|
+3|12
+4|
+-LOG RelPropertyAsOptionalKey
+-STATEMENT MATCH (a:A)-[e:E]->(n:A) OPTIONAL MATCH (b:B) WHERE b.val = e.w RETURN a.id, b.id;
+---- 3
+1|10
+2|
+3|12
+-LOG NotOverAndWithExists
+-STATEMENT MATCH (a:A) WHERE NOT (a.val = 10 AND EXISTS { MATCH (a)-[:R]->(:B) }) RETURN a.id;
+---- 2
+2
+4
+-LOG NotOverAndWithNotExists
+-STATEMENT MATCH (a:A) WHERE NOT (a.val = 10 AND NOT EXISTS { MATCH (a)-[:R]->(:B) }) RETURN a.id;
+---- 3
+1
+3
+4
+-LOG IsNullOnOptionalSideInsideOptional
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) WHERE b.val IS NULL RETURN a.id, b.id;
+---- 4
+1|11
+2|
+3|11
+4|
+-LOG TwoOuterSourcesInOneLeg
+-STATEMENT UNWIND [10, 20] AS v MATCH (a:A) WHERE a.flag = 1 OPTIONAL MATCH (a)-[:R]->(b:B) WHERE b.val = v
+           RETURN v, a.id, b.id;
+---- 4
+10|1|10
+20|1|
+10|4|
+20|4|
+-LOG CountFilterInWithThenOptional
+-STATEMENT MATCH (a:A) WITH a, COUNT { MATCH (a)-[:R]->(:B) } AS c WHERE c = 0 OPTIONAL MATCH (a)-[:E]->(n:A)
+           RETURN a.id, n.id;
+---- 2
+2|3
+4|
+-LOG OptionalKeyedOnAggregate
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) WITH a, list_sort(collect(b.id)) AS bs, count(b) AS nb
+           OPTIONAL MATCH (a)-[:E]->(n:A) WHERE nb = 0 RETURN a.id, bs, n.id;
+---- 4
+1|[10,11]|
+2|[]|3
+3|[11]|
+4|[]|
+-LOG ChainedOptionalsWithOrOverBothLevels
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(n:A) OPTIONAL MATCH (n)-[:E]->(m:A) WHERE m.val = a.val OR n.val IS NULL
+           RETURN a.id, n.id, m.id;
+---- 4
+1|2|3
+2|3|
+3|4|
+4||
+-LOG CountNestedInExists
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (a)-[:E]->(n:A) WHERE COUNT { MATCH (n)-[:R]->(:B) } = 0 } AS e;
+---- 4
+1|True
+2|False
+3|True
+4|False
+-LOG PatternPredicatesWithOuterPropertyUnderOrAndNot
+-STATEMENT MATCH (a:A) WHERE (a)-[:E]->(:A {val: a.val}) OR NOT (a)-[:R]->() RETURN a.id;
+---- 2
+2
+4
+-LOG ExistsAfterAggregation
+-STATEMENT MATCH (a:A) WITH a.val AS v, max(a.id) AS mid RETURN v, EXISTS { MATCH (x:A {id: mid})-[:E]->() } AS e;
+---- 3
+10|True
+20|False
+|True
+-LOG NullKeysAcrossVectorsNonKey
+-STATEMENT UNWIND range(0, 5000) AS i WITH CASE WHEN i % 1000 = 0 THEN NULL ELSE i % 3 * 10 + 10 END AS x
+           OPTIONAL MATCH (b:B) WHERE b.val = x RETURN count(*), count(b);
+---- 1
+5001|3330
+-LOG NotExistsNullKeysAcrossVectorsNonKey
+-STATEMENT UNWIND range(0, 5000) AS i WITH CASE WHEN i % 1000 = 0 THEN NULL ELSE i % 3 * 10 + 10 END AS x
+           WITH x WHERE NOT EXISTS { MATCH (b:B) WHERE b.val = x } RETURN count(*);
+---- 1
+1671
+-LOG NullKeysAcrossVectorsKey
+-STATEMENT UNWIND range(0, 5000) AS i WITH CASE WHEN i IN [0, 2047, 2048] THEN NULL ELSE i % 4 + 1 END AS x
+           OPTIONAL MATCH (a:A {id: x}) RETURN count(*), count(a);
+---- 1
+5001|4998
+# Replayed legs over several vectors of outer rows, with NULL keys on both sides of the 2,048-row
+# vector boundary. x = 13 (1,249 rows) has no match; the NULL rows match through coalesce.
+-LOG ExistsNullKeysAcrossVectorsReplay
+-STATEMENT UNWIND range(0, 5000) AS i WITH CASE WHEN i IN [0, 2047, 2048] THEN NULL ELSE i % 4 + 10 END AS x
+           WITH x WHERE EXISTS { MATCH (b:B) WHERE b.id = coalesce(x, 11) } RETURN count(*);
+---- 1
+3752
+-LOG NotExistsNullKeysAcrossVectorsReplay
+-STATEMENT UNWIND range(0, 5000) AS i WITH CASE WHEN i IN [0, 2047, 2048] THEN NULL ELSE i % 4 + 10 END AS x
+           WITH x WHERE NOT EXISTS { MATCH (b:B) WHERE b.id = coalesce(x, 11) } RETURN count(*);
+---- 1
+1249
+-LOG CountNullKeysAcrossVectorsReplay
+-STATEMENT UNWIND range(0, 5000) AS i WITH CASE WHEN i IN [0, 2047, 2048] THEN NULL ELSE i % 4 + 10 END AS x
+           WITH x, COUNT { MATCH (b:B) WHERE b.id = coalesce(x, 11) } AS c RETURN c, count(*) ORDER BY c;
+---- 2
+0|1249
+1|3752
+-LOG OptionalNullKeysAcrossVectorsKeyReplay
+-STATEMENT UNWIND range(0, 5000) AS i WITH CASE WHEN i IN [0, 2047, 2048] THEN NULL ELSE i % 4 + 10 END AS x
+           OPTIONAL MATCH (b:B) WHERE b.id = coalesce(x, 11) RETURN count(*), count(b);
+---- 1
+5001|3752
+-LOG OptionalNullKeysAcrossVectorsNonKeyReplay
+-STATEMENT UNWIND range(0, 5000) AS i WITH CASE WHEN i IN [0, 2047, 2048] THEN NULL ELSE i % 4 + 10 END AS x
+           OPTIONAL MATCH (b:B) WHERE b.val = coalesce(x, 10) RETURN count(*), count(b);
+---- 1
+5001|1252
+]
+
+-DEFINE_STATEMENT_BLOCK WRITES [
+-LOG UncommittedRowsSeenBySubqueries
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:B {id: 13, val: 10});
+---- ok
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (b:B) WHERE b.val = a.val AND b.id = 13 } AS e;
+---- 4
+1|True
+2|False
+3|True
+4|False
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.val = a.val AND b.id = 13 RETURN a.id, b.id;
+---- 4
+1|13
+2|
+3|13
+4|
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (b:B) RETURN count(*);
+---- 1
+3
+-LOG NotExistsDrivingSet
+-STATEMENT MATCH (a:A) WHERE NOT EXISTS { MATCH (a)-[:R]->(:B) } SET a.flag = 7 RETURN a.id, a.flag;
+---- 2
+2|7
+4|7
+-LOG MergeAfterNullableOptional
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b:B) MERGE (a)-[:E]->(x:A {id: 100 + a.id}) RETURN a.id, b.id, x.id;
+---- 5
+1|10|101
+1|11|101
+2||102
+3|11|103
+4||104
+-STATEMENT MATCH (x:A) WHERE x.id > 100 RETURN count(*);
+---- 1
+4
+]
+
+-CASE DecorrelationSemantics
+-INSERT_STATEMENT_BLOCK GRAPH
+-INSERT_STATEMENT_BLOCK NON_KEY_PROPERTY
+-INSERT_STATEMENT_BLOCK PRIMARY_KEY
+-INSERT_STATEMENT_BLOCK UNCORRELATED
+-INSERT_STATEMENT_BLOCK NULL_KEY_REPLAY
+-INSERT_STATEMENT_BLOCK NULL_OUTER_NODE
+-INSERT_STATEMENT_BLOCK SCENARIOS
+-INSERT_STATEMENT_BLOCK WRITES
+
+-CASE DecorrelationSemanticsOptimizerOff
+-INSERT_STATEMENT_BLOCK GRAPH
+-STATEMENT CALL enable_plan_optimizer=false;
+---- ok
+-INSERT_STATEMENT_BLOCK NON_KEY_PROPERTY
+-INSERT_STATEMENT_BLOCK PRIMARY_KEY
+-INSERT_STATEMENT_BLOCK UNCORRELATED
+-INSERT_STATEMENT_BLOCK NULL_KEY_REPLAY
+-INSERT_STATEMENT_BLOCK NULL_OUTER_NODE
+-INSERT_STATEMENT_BLOCK SCENARIOS
+-INSERT_STATEMENT_BLOCK WRITES
