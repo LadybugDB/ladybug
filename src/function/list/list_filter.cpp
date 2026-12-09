@@ -33,8 +33,9 @@ static void constEvaluateFilterResult(const common::ValueVector& inputVector,
     const common::SelectionVector& filterSelVector, evaluator::ListSliceInfo* sliceInfo) {
     auto srcDataVector = ListVector::getDataVector(&inputVector);
     auto dstDataVector = ListVector::getDataVector(&result);
-    DASSERT(!filterVector.isNull(filterSelVector[0]));
-    auto filterResult = filterVector.getValue<bool>(filterSelVector[0]);
+    const auto filterPos = filterSelVector[0];
+    const bool filterResult =
+        !filterVector.isNull(filterPos) && filterVector.getValue<bool>(filterPos);
 
     // resolve data vector
     if (filterResult) {
@@ -75,7 +76,7 @@ static void evaluateFilterResult(const common::ValueVector& inputVector,
         if (dataOffset == listEntry.offset) {
             result.setValue(listEntryPos, list_entry_t{resultDataOffset, 0});
         }
-        if (filterVector.getValue<bool>(i) && !filterVector.isNull(i)) {
+        if (!filterVector.isNull(i) && filterVector.getValue<bool>(i)) {
             // TODO(Royi) make the output pos respect resultSelVector
             auto& resultListEntry = result.getValue<list_entry_t>(listEntryPos);
             dstDataVector->copyFromVectorData(resultDataOffset, srcDataVector, dataOffset);
