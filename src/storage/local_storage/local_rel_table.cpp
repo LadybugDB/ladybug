@@ -150,20 +150,18 @@ bool LocalRelTable::delete_(Transaction*, TableDeleteState& state) {
     const auto& deleteState = state.cast<RelTableDeleteState>();
 
     std::vector<LocalRelRows*> rowIndicesToDeleteFrom;
-    auto& directedIndex =
-        directedIndices[RelDirectionUtils::relDirectionToKeyIdx(deleteState.detachDeleteDirection)];
-    auto& reverseDirectedIndex = directedIndices[RelDirectionUtils::relDirectionToKeyIdx(
-        RelDirectionUtils::getOppositeDirection(deleteState.detachDeleteDirection))];
     std::vector<std::pair<DirectedCSRIndex&, ValueVector&>> directedIndicesAndNodeIDVectors;
+    // A forward-only table has only the FWD index, so the BWD position is past the end.
     auto directedIndexPos =
         RelDirectionUtils::relDirectionToKeyIdx(deleteState.detachDeleteDirection);
     if (directedIndexPos < directedIndices.size()) {
-        directedIndicesAndNodeIDVectors.emplace_back(directedIndex, deleteState.srcNodeIDVector);
+        directedIndicesAndNodeIDVectors.emplace_back(directedIndices[directedIndexPos],
+            deleteState.srcNodeIDVector);
     }
     auto reverseDirectedIndexPos = RelDirectionUtils::relDirectionToKeyIdx(
         RelDirectionUtils::getOppositeDirection(deleteState.detachDeleteDirection));
     if (reverseDirectedIndexPos < directedIndices.size()) {
-        directedIndicesAndNodeIDVectors.emplace_back(reverseDirectedIndex,
+        directedIndicesAndNodeIDVectors.emplace_back(directedIndices[reverseDirectedIndexPos],
             deleteState.dstNodeIDVector);
     }
     for (auto& [csrIndex, nodeIDVector] : directedIndicesAndNodeIDVectors) {
@@ -241,8 +239,9 @@ bool LocalRelTable::checkIfNodeHasRels(ValueVector* srcNodeIDVector,
     DASSERT(srcNodeIDVector->state->isFlat());
     const auto nodeIDPos = srcNodeIDVector->state->getSelVector()[0];
     const auto nodeOffset = srcNodeIDVector->getValue<nodeID_t>(nodeIDPos).offset;
+    // RelTable::checkIfNodeHasRels throws for BWD on a forward-only table before asking here.
     const auto& directedIndex =
-        directedIndices[RelDirectionUtils::relDirectionToKeyIdx(direction)].index;
+        directedIndices.at(RelDirectionUtils::relDirectionToKeyIdx(direction)).index;
     return (directedIndex.contains(nodeOffset) && !directedIndex.at(nodeOffset).empty());
 }
 
