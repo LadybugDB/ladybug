@@ -102,6 +102,11 @@ private:
 
     bool compareBoundaryValue(const std::vector<common::ValueVector*>& keyVectors);
 
+    bool isBoundaryNull(common::idx_t keyIdx) const;
+
+    // ORDER BY sorts NULL after every value, so NULL keys come first only in descending order.
+    bool nullsFirst(common::idx_t keyIdx) const { return !orderByDataInfo->isAscOrder[keyIdx]; }
+
     bool compareFlatKeys(common::idx_t vectorIdxToCompare,
         const std::vector<common::ValueVector*> keyVectors);
 
