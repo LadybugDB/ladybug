@@ -1,6 +1,7 @@
 #pragma once
 
 #include "processor/operator/hash_join/hash_join_build.h"
+#include "processor/operator/intersect/intersect_kernels.h"
 #include "processor/operator/physical_operator.h"
 
 namespace lbug {
@@ -58,10 +59,16 @@ public:
 private:
     // For each build side, probe its HT and return a vector of matched flat tuples.
     void probeHTs();
-    // Left is always the one with less num of values.
-    static void twoWayIntersect(common::nodeID_t* leftNodeIDs, common::SelectionVector& lSelVector,
-        common::nodeID_t* rightNodeIDs, common::SelectionVector& rSelVector);
-    void intersectLists();
+    // Left is always the one with less num of values. leftList is the left list as it was before
+    // the kernel compacted it, or nullptr when it holds no repeated node IDs. Returns false when a
+    // match is one of several copies of its node ID on either list, which the kernels pair one to
+    // one; the lists then go through RepeatedKeyIntersect.
+    static bool twoWayIntersect(common::nodeID_t* leftNodeIDs, common::SelectionVector& lSelVector,
+        const uint8_t* leftList, common::nodeID_t* rightNodeIDs,
+        common::SelectionVector& rSelVector);
+    bool intersectLists();
+    void startRepeatedKeyIntersect();
+    void emitRepeatedKeyRows();
     void populatePayloads();
     bool hasNextTuplesToIntersect();
 
@@ -92,6 +99,10 @@ private:
     std::vector<uint32_t> listIdxes;
     std::vector<common::SelectionVector*> selVectorsForIntersectedLists;
     common::SelectionVector leftSelVector;
+    // Used only when a matched node ID repeats; rows of one tuple combination can span calls.
+    RepeatedKeyIntersect repeatedKeyIntersect;
+    std::vector<std::vector<common::nodeID_t>> alignedLists;
+    std::vector<common::sel_t*> repeatedKeyPositions;
 };
 
 } // namespace processor

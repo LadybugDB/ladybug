@@ -59,6 +59,76 @@ std::vector<common::nodeID_t> makeSortedIDs(uint64_t count, uint64_t domain,
     return result;
 }
 
+using Row = std::vector<uint64_t>;
+
+// Rows (key offset, position on list 0, position on list 1, ...) of a nested-loop join.
+std::vector<Row> joinByNestedLoops(const std::vector<std::vector<common::nodeID_t>>& lists) {
+    std::vector<Row> rows;
+    std::vector<common::sel_t> positions(lists.size(), 0);
+    while (true) {
+        bool isMatch = true;
+        for (auto i = 1u; i < lists.size(); ++i) {
+            isMatch = isMatch && lists[i][positions[i]] == lists[0][positions[0]];
+        }
+        if (isMatch) {
+            Row row{lists[0][positions[0]].offset};
+            row.insert(row.end(), positions.begin(), positions.end());
+            rows.push_back(std::move(row));
+        }
+        auto i = lists.size();
+        while (i > 0 && ++positions[i - 1] == lists[i - 1].size()) {
+            positions[--i] = 0;
+        }
+        if (i == 0) {
+            break;
+        }
+    }
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+// Emits every row in batches of at most maxRows and returns them sorted.
+std::vector<Row> emitAllRows(const std::vector<std::vector<common::nodeID_t>>& lists,
+    common::sel_t maxRows) {
+    processor::RepeatedKeyIntersect intersect;
+    intersect.init(lists);
+    std::vector<common::nodeID_t> keys(maxRows);
+    std::vector<std::vector<common::sel_t>> positions(lists.size(),
+        std::vector<common::sel_t>(maxRows));
+    std::vector<common::sel_t*> positionPointers;
+    for (auto& listPositions : positions) {
+        positionPointers.push_back(listPositions.data());
+    }
+    std::vector<Row> rows;
+    while (intersect.hasMoreRows()) {
+        const auto numRows = intersect.emitRows(keys.data(), positionPointers, maxRows);
+        EXPECT_GT(numRows, 0u);
+        EXPECT_LE(numRows, maxRows);
+        for (auto row = 0u; row < numRows; ++row) {
+            Row result{keys[row].offset};
+            for (auto i = 0u; i < lists.size(); ++i) {
+                EXPECT_EQ(lists[i][positions[i][row]], keys[row]);
+                result.push_back(positions[i][row]);
+            }
+            rows.push_back(std::move(result));
+        }
+    }
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+// Sorted IDs over a small domain, so many of them repeat.
+std::vector<common::nodeID_t> makeSortedIDsWithRepeats(uint64_t count, uint64_t domain,
+    uint64_t seed) {
+    std::mt19937_64 random{seed};
+    std::vector<common::nodeID_t> result;
+    for (auto i = 0u; i < count; ++i) {
+        result.emplace_back(random() % domain, random() % 2);
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
 } // namespace
 
 TEST(IntersectKernelsTest, MatchesScalarAcrossSizesAndSkews) {
@@ -86,6 +156,79 @@ TEST(IntersectKernelsTest, PreservesDuplicatePairing) {
     right[127] = {128, 7};
     std::sort(right.begin(), right.end());
     verifyMatchesScalar(left, right);
+}
+
+TEST(IntersectKernelsTest, StartsEachMatchAtTheFirstCopies) {
+    // Intersect relies on this to detect repeated matches from the next value on each list.
+    std::vector<common::nodeID_t> left = {{1, 7}, {1, 7}, {2, 7}, {8, 7}, {8, 7}, {8, 7}, {64, 7},
+        {128, 7}};
+    std::vector<common::nodeID_t> right(128, common::nodeID_t{3, 7});
+    right[0] = {1, 7};
+    right[1] = {1, 7};
+    right[2] = {1, 7};
+    right[60] = {8, 7};
+    right[61] = {8, 7};
+    right[126] = {128, 7};
+    right[127] = {128, 7};
+    std::sort(right.begin(), right.end());
+    using Kernel = common::sel_t (*)(common::nodeID_t*, common::sel_t, const common::nodeID_t*,
+        common::sel_t, common::sel_t*, common::sel_t*);
+    for (Kernel kernel : {&processor::intersectNodeIDsScalar, &processor::intersectNodeIDs,
+             &processor::intersectNodeIDsBatched}) {
+        auto work = left;
+        std::vector<common::sel_t> leftPositions(left.size()), rightPositions(left.size());
+        const auto numMatches = kernel(work.data(), work.size(), right.data(), right.size(),
+            leftPositions.data(), rightPositions.data());
+        for (auto i = 0u; i < numMatches; ++i) {
+            if (i > 0 && work[i - 1] == work[i]) {
+                continue;
+            }
+            const auto firstLeft = std::lower_bound(left.begin(), left.end(), work[i]);
+            const auto firstRight = std::lower_bound(right.begin(), right.end(), work[i]);
+            EXPECT_EQ(leftPositions[i], firstLeft - left.begin());
+            EXPECT_EQ(rightPositions[i], firstRight - right.begin());
+        }
+    }
+}
+
+TEST(IntersectKernelsTest, RepeatedKeyIntersectPairsEveryCopy) {
+    // Two copies of 5 on each list are 2 * 2 rows; 9 is one row.
+    const std::vector<std::vector<common::nodeID_t>> lists = {{{3, 7}, {5, 7}, {5, 7}, {9, 7}},
+        {{5, 7}, {5, 7}, {8, 7}, {9, 7}}};
+    const std::vector<Row> expected = {{5, 1, 0}, {5, 1, 1}, {5, 2, 0}, {5, 2, 1}, {9, 3, 3}};
+    EXPECT_EQ(emitAllRows(lists, 2048), expected);
+    EXPECT_EQ(emitAllRows(lists, 1), expected);
+}
+
+TEST(IntersectKernelsTest, RepeatedKeyIntersectMatchesNestedLoops) {
+    for (auto numLists = 2u; numLists <= 4; ++numLists) {
+        for (auto seed = 0u; seed < 30; ++seed) {
+            std::vector<std::vector<common::nodeID_t>> lists;
+            for (auto i = 0u; i < numLists; ++i) {
+                lists.push_back(makeSortedIDsWithRepeats(5 + (seed + i) % 20, 8, seed * 10 + i));
+            }
+            const auto expected = joinByNestedLoops(lists);
+            for (common::sel_t maxRows : {1u, 7u, 2048u}) {
+                EXPECT_EQ(emitAllRows(lists, maxRows), expected)
+                    << numLists << " lists, seed " << seed << ", maxRows " << maxRows;
+            }
+        }
+    }
+}
+
+TEST(IntersectKernelsTest, RepeatedKeyIntersectSpansBatches) {
+    // 50 * 50 rows of one key are more than one vector holds.
+    const std::vector<std::vector<common::nodeID_t>> lists(2,
+        std::vector<common::nodeID_t>(50, common::nodeID_t{5, 7}));
+    processor::RepeatedKeyIntersect intersect;
+    intersect.init(lists);
+    std::vector<common::nodeID_t> keys(2048);
+    std::vector<common::sel_t> left(2048), right(2048);
+    std::vector<common::sel_t*> positions = {left.data(), right.data()};
+    EXPECT_EQ(intersect.emitRows(keys.data(), positions, 2048), 2048u);
+    EXPECT_TRUE(intersect.hasMoreRows());
+    EXPECT_EQ(intersect.emitRows(keys.data(), positions, 2048), 452u);
+    EXPECT_FALSE(intersect.hasMoreRows());
 }
 
 TEST(IntersectKernelsTest, FallsBackForMixedTableIDs) {
