@@ -56,8 +56,8 @@ RelRowLookupCache::Entry& RelRowLookupCache::getEntry(uint64_t tableDataID,
 void RelRowLookupCache::setRows(Entry& entry, std::vector<Row> rows) {
     DASSERT(!entry.built && entry.rows.empty());
     DASSERT(rows.size() <= MAX_NUM_CACHED_ROWS);
-    // Evicts the least recently used lists. They keep their entry's counters, so the node's next
-    // lookup copies its list again.
+    // Evicts the least recently used lists. Their counters restart too, or two large nodes taking
+    // turns would each copy and sort its list on every lookup.
     while (numCachedRows + rows.size() > MAX_NUM_CACHED_ROWS) {
         Entry* leastRecentlyUsed = nullptr;
         for (auto& other : entries) {
@@ -72,6 +72,8 @@ void RelRowLookupCache::setRows(Entry& entry, std::vector<Row> rows) {
         numCachedRows -= leastRecentlyUsed->rows.size();
         leastRecentlyUsed->rows = {};
         leastRecentlyUsed->built = false;
+        leastRecentlyUsed->numLookups = 0;
+        leastRecentlyUsed->numRowsScanned = 0;
     }
     std::sort(rows.begin(), rows.end(),
         [](const Row& a, const Row& b) { return a.relOffset < b.relOffset; });
