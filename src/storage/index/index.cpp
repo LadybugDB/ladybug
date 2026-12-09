@@ -88,10 +88,18 @@ void IndexHolder::serialize(common::Serializer& ser) const {
         }
     }
     const auto ranges = loaded ? index->getOwnedPageRanges() : ownedPageRanges;
-    ser.write<uint64_t>(ranges.size());
-    for (const auto& range : ranges) {
-        ser.write<common::page_idx_t>(range.startPageIdx);
-        ser.write<common::page_idx_t>(range.numPages);
+    if (ranges.empty()) {
+        ser.write<uint64_t>(0);
+    } else {
+        auto trailerWriter = std::make_shared<common::BufferWriter>();
+        common::Serializer trailerSer(trailerWriter);
+        trailerSer.write<uint64_t>(ranges.size());
+        for (const auto& range : ranges) {
+            trailerSer.write<common::page_idx_t>(range.startPageIdx);
+            trailerSer.write<common::page_idx_t>(range.numPages);
+        }
+        ser.write<uint64_t>(trailerWriter->getSize());
+        ser.write(trailerWriter->getData().data.get(), trailerWriter->getSize());
     }
 }
 
