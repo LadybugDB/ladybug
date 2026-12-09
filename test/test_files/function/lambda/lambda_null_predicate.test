@@ -1,0 +1,148 @@
+-DATASET CSV empty
+
+--
+
+-CASE ListFilterNullOuterPredicate
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 1, flag: 1}), (:A {id: 2, flag: NULL}), (:A {id: 3, flag: 0}), (:A {id: 4, flag: NULL});
+---- ok
+# A NULL predicate keeps nothing, whatever the previous row's predicate was.
+-STATEMENT MATCH (a:A) RETURN a.id, list_filter([1, 2], x -> a.flag = 1) ORDER BY a.id;
+---- 4
+1|[1,2]
+2|[]
+3|[]
+4|[]
+-STATEMENT MATCH (a:A) RETURN a.id, list_filter([1, 2], x -> a.flag = 0) ORDER BY a.id;
+---- 4
+1|[]
+2|[]
+3|[1,2]
+4|[]
+-STATEMENT RETURN list_filter([1, 2], x -> CAST(NULL AS BOOL));
+---- 1
+[]
+-STATEMENT MATCH (a:A) RETURN a.id, size(list_filter(range(1, 3000), x -> a.flag = 1)) ORDER BY a.id;
+---- 4
+1|3000
+2|0
+3|0
+4|0
+-STATEMENT MATCH (a:A) RETURN a.id, list_filter(CAST(NULL AS INT64[]), x -> a.flag = 1) ORDER BY a.id;
+---- 4
+1|
+2|
+3|
+4|
+
+# Guard: passes without this change; pins the NULL outer-column predicate path.
+-CASE QuantifierNullOuterPredicate
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 1, flag: 1}), (:A {id: 2, flag: NULL}), (:A {id: 3, flag: 0}), (:A {id: 4, flag: NULL});
+---- ok
+-STATEMENT MATCH (a:A) RETURN a.id, any(x IN [1, 2] WHERE a.flag = 1), all(x IN [1, 2] WHERE a.flag = 1), none(x IN [1, 2] WHERE a.flag = 1), single(x IN [1] WHERE a.flag = 1) ORDER BY a.id;
+---- 4
+1|True|True|False|True
+2||||
+3|False|False|True|False
+4||||
+-STATEMENT MATCH (a:A) WHERE none(x IN [1, 2] WHERE a.flag = 1) RETURN a.id;
+---- 1
+3
+-STATEMENT MATCH (a:A) WHERE any(x IN [1, 2] WHERE a.flag = 1) OR all(x IN [1, 2] WHERE a.flag = 0) OR single(x IN [1] WHERE a.flag = 1) RETURN a.id ORDER BY a.id;
+---- 2
+1
+3
+
+-CASE OuterPropertyPredicate
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, b BOOL, s STRING);
+---- ok
+-STATEMENT CREATE (:A {id: 1, b: true, s: NULL}), (:A {id: 2, b: false, s: NULL}), (:A {id: 3, b: NULL, s: 'x'}), (:A {id: 4, b: true, s: NULL});
+---- ok
+# The predicate is a bare outer column, read at the current row of a filtered vector.
+-STATEMENT MATCH (a:A) RETURN a.id, any(x IN [1] WHERE a.b), none(x IN [1, 2] WHERE a.b), list_filter([1], x -> a.b) ORDER BY a.id;
+---- 4
+1|True|False|[1]
+2|False|True|[]
+3|||[]
+4|True|False|[1]
+-STATEMENT MATCH (a:A) WHERE a.id IN [2, 3] RETURN a.id, all(x IN [1] WHERE a.b) ORDER BY a.id;
+---- 2
+2|False
+3|
+-STATEMENT MATCH (a:A) WHERE a.s IS NULL RETURN count(*), sum(CASE WHEN any(x IN [1] WHERE a.s) IS NULL THEN 1 ELSE 0 END);
+---- 1
+3|3
+-STATEMENT MATCH (a:A) RETURN any(x IN [1] WHERE a.s);
+---- error
+Runtime exception: A list quantifier predicate must be BOOL, but it returned STRING.
+
+-CASE QuantifierNonBoolPredicate
+-STATEMENT RETURN any(x IN [0, 2] WHERE x);
+---- error
+Runtime exception: A list quantifier predicate must be BOOL, but it returned INT64.
+-STATEMENT RETURN all(x IN ['a'] WHERE x);
+---- error
+Runtime exception: A list quantifier predicate must be BOOL, but it returned STRING.
+-STATEMENT RETURN none(x IN [1.5] WHERE x);
+---- error
+Runtime exception: A list quantifier predicate must be BOOL, but it returned DOUBLE.
+-STATEMENT RETURN single(x IN [1] WHERE 'abc');
+---- error
+Runtime exception: A list quantifier predicate must be BOOL, but it returned STRING.
+-STATEMENT WITH list_transform(range(1, 3000), v -> CASE WHEN v = 2500 THEN 1 ELSE NULL END) AS l RETURN any(v IN l WHERE v);
+---- error
+Runtime exception: A list quantifier predicate must be BOOL, but it returned INT64.
+-STATEMENT UNWIND [[0, 2]] AS l WITH l WHERE any(x IN l WHERE x) RETURN l;
+---- error
+Runtime exception: A list quantifier predicate must be BOOL, but it returned INT64.
+-STATEMENT UNWIND [[], [NULL], [1]] AS l RETURN any(x IN l WHERE x);
+---- error
+Runtime exception: A list quantifier predicate must be BOOL, but it returned INT64.
+-STATEMENT RETURN any(x IN [1] WHERE CAST(NULL AS STRING)), any(x IN [] WHERE 5);
+---- 1
+|False
+-STATEMENT RETURN any(x IN [true, false] WHERE x), all(x IN [true, NULL] WHERE x);
+---- 1
+True|
+# Guard: a predicate that never yields a value is not tested, as in the openCypher TCK's empty-list
+# scenarios.
+-STATEMENT RETURN any(x IN [] WHERE true), any(x IN [] WHERE false), any(x IN [] WHERE x);
+---- 1
+False|False|False
+-STATEMENT RETURN all(x IN [] WHERE true), all(x IN [] WHERE false), all(x IN [] WHERE x);
+---- 1
+True|True|True
+-STATEMENT RETURN none(x IN [] WHERE true), none(x IN [] WHERE false), none(x IN [] WHERE x);
+---- 1
+True|True|True
+-STATEMENT RETURN single(x IN [] WHERE true), single(x IN [] WHERE false), single(x IN [] WHERE x);
+---- 1
+False|False|False
+-STATEMENT RETURN any(x IN [NULL] WHERE x), any(x IN [] WHERE 'abc');
+---- 1
+|False
+-STATEMENT UNWIND [[], [NULL, NULL]] AS l RETURN size(l), any(x IN l WHERE x), none(x IN l WHERE x);
+---- 2
+0|False|True
+2||
+
+# Guard: passes without this change; pins NULL counts carried across slices.
+-CASE QuantifierNullInLaterSlice
+-STATEMENT WITH list_transform(range(1, 3000), v -> CASE WHEN v = 2500 THEN NULL ELSE v END) AS l RETURN any(v IN l WHERE v = 0), all(v IN l WHERE v > 0), none(v IN l WHERE v > 5000), single(v IN l WHERE v = 1), any(v IN l WHERE v = 3000), all(v IN l WHERE v < 100);
+---- 1
+||||True|False
+-STATEMENT UNWIND [CAST(NULL AS INT64[]), [], list_transform(range(1, 3000), v -> CASE WHEN v = 2500 THEN NULL ELSE v END), [1]] AS l RETURN size(l), any(v IN l WHERE v = 0), none(v IN l WHERE v = 0);
+---- 4
+||
+0|False|True
+3000||
+1|False|True
+
+# Guard: passes without this change.
+-CASE QuantifierNullStringAndListElements
+-STATEMENT RETURN any(s IN ['a', NULL] WHERE s = 'b'), all(s IN ['a', NULL] WHERE s = 'a'), none(l IN [[1], NULL] WHERE size(l) = 2), single(l IN [[1], NULL] WHERE size(l) = 1);
+---- 1
+|||
