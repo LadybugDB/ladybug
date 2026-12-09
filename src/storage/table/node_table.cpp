@@ -1636,8 +1636,8 @@ void NodeTable::dropIndex(const std::string& name) {
             // "Index ... not loaded yet" and trapping the cross-set residue state.
             // Retain the holder so its page range is known; the pages are reclaimed at the
             // next checkpoint (reclaimDroppedIndexes), not here, since freeing them within the
-            // dropping transaction would be unsafe on rollback. (An unloaded holder owns no
-            // holder-level pages — see IndexHolder::reclaimStorage.)
+            // dropping transaction would be unsafe on rollback. Unloaded holders reclaim any
+            // persisted ownedPageRanges — see IndexHolder::reclaimStorage.
             droppedIndexes.push_back(std::move(*it));
             indexes.erase(it);
             setHasChanges();
@@ -1700,12 +1700,14 @@ void NodeTable::deserialize(main::ClientContext* context, StorageManager* storag
     std::vector<IndexInfo> indexInfos;
     std::vector<length_t> storageInfoBufferSizes;
     std::vector<std::unique_ptr<uint8_t[]>> storageInfoBuffers;
+    std::vector<std::vector<PageRange>> ownedPageRangesList;
     uint64_t numIndexes = 0u;
     deSer.deserializeValue<uint64_t>(numIndexes);
     deSer.validateLength(numIndexes);
     indexInfos.reserve(numIndexes);
     storageInfoBufferSizes.reserve(numIndexes);
     storageInfoBuffers.reserve(numIndexes);
+    ownedPageRangesList.reserve(numIndexes);
     for (uint64_t i = 0; i < numIndexes; ++i) {
         IndexInfo indexInfo = IndexInfo::deserialize(deSer);
         indexInfos.push_back(indexInfo);
@@ -1716,12 +1718,27 @@ void NodeTable::deserialize(main::ClientContext* context, StorageManager* storag
         auto storageInfoBuffer = std::make_unique<uint8_t[]>(storageInfoSize);
         deSer.read(storageInfoBuffer.get(), storageInfoSize);
         storageInfoBuffers.push_back(std::move(storageInfoBuffer));
+        std::vector<PageRange> ownedRanges;
+        if (deSer.getStorageVersion() >= StorageVersionInfo::STORAGE_VERSION_55) {
+            uint64_t numRanges = 0u;
+            deSer.deserializeValue<uint64_t>(numRanges);
+            deSer.validateLength(numRanges);
+            ownedRanges.reserve(numRanges);
+            for (uint64_t r = 0; r < numRanges; ++r) {
+                page_idx_t startPageIdx = INVALID_PAGE_IDX;
+                page_idx_t numPages = 0u;
+                deSer.deserializeValue<page_idx_t>(startPageIdx);
+                deSer.deserializeValue<page_idx_t>(numPages);
+                ownedRanges.emplace_back(startPageIdx, numPages);
+            }
+        }
+        ownedPageRangesList.push_back(std::move(ownedRanges));
     }
     indexes.clear();
     indexes.reserve(indexInfos.size());
     for (auto i = 0u; i < indexInfos.size(); ++i) {
         indexes.push_back(IndexHolder(indexInfos[i], std::move(storageInfoBuffers[i]),
-            storageInfoBufferSizes[i]));
+            storageInfoBufferSizes[i], std::move(ownedPageRangesList[i])));
         if (indexInfos[i].isBuiltin) {
             indexes[i].load(context, storageManager);
         }

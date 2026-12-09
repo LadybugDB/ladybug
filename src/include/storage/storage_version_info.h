@@ -62,6 +62,9 @@ struct StorageVersionInfo {
     // Older files have no constraint index entries; readers rebuild missing constraint indexes on
     // open.
     static constexpr storage_version_t STORAGE_VERSION_54 = 54;
+    // Storage version 55 persists owned raw PageRanges on IndexHolder so unloaded extension
+    // indexes that own raw pages can reclaim storage cleanly when their table/index is dropped.
+    static constexpr storage_version_t STORAGE_VERSION_55 = 55;
 
     static std::unordered_map<std::string, storage_version_t> getStorageVersionInfo() {
         return {{"0.12.0", STORAGE_VERSION_40}, {"0.12.2", STORAGE_VERSION_40},
@@ -78,7 +81,7 @@ struct StorageVersionInfo {
             {"0.21.0", STORAGE_VERSION_47}, {"0.21.1", STORAGE_VERSION_47},
             {"0.21.2", STORAGE_VERSION_47}, {"0.22.0", STORAGE_VERSION_49},
             {"0.22.1", STORAGE_VERSION_49}, {"0.23.0", STORAGE_VERSION_53},
-            {"0.23.1", STORAGE_VERSION_53}, {"0.24.0", STORAGE_VERSION_54}};
+            {"0.23.1", STORAGE_VERSION_53}, {"0.24.0", STORAGE_VERSION_55}};
     }
 
     static LBUG_API storage_version_t getStorageVersion();
@@ -90,6 +93,7 @@ struct StorageVersionInfo {
                storageVersion == STORAGE_VERSION_48 || storageVersion == STORAGE_VERSION_49 ||
                storageVersion == STORAGE_VERSION_50 || storageVersion == STORAGE_VERSION_51 ||
                storageVersion == STORAGE_VERSION_52 || storageVersion == STORAGE_VERSION_53 ||
+               storageVersion == STORAGE_VERSION_54 ||
                storageVersion == getStorageVersion();
     }
 
