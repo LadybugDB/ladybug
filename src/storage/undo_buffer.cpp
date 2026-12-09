@@ -55,6 +55,7 @@ struct VectorUpdateRecord {
     idx_t vectorIdx;
     VectorUpdateInfo* vectorUpdateInfo;
     transaction_t version; // This is used during roll back.
+    catalog::Catalog* ownerCatalog;
 };
 
 template<typename F>
@@ -143,12 +144,15 @@ void UndoBuffer::createVersionInfo(const UndoRecordType recordType, row_idx_t st
 }
 
 void UndoBuffer::createVectorUpdateInfo(UpdateInfo* updateInfo, const idx_t vectorIdx,
-    VectorUpdateInfo* vectorUpdateInfo, transaction_t version) {
+    VectorUpdateInfo* vectorUpdateInfo, transaction_t version,
+    const VersionRecordHandler* versionRecordHandler) {
+    DASSERT(versionRecordHandler);
     auto buffer = createUndoRecord(sizeof(UndoRecordHeader) + sizeof(VectorUpdateRecord));
     const UndoRecordHeader recordHeader{UndoRecordType::UPDATE_INFO, sizeof(VectorUpdateRecord)};
     *reinterpret_cast<UndoRecordHeader*>(buffer) = recordHeader;
     buffer += sizeof(UndoRecordHeader);
-    const VectorUpdateRecord vectorUpdateRecord{updateInfo, vectorIdx, vectorUpdateInfo, version};
+    const VectorUpdateRecord vectorUpdateRecord{updateInfo, vectorIdx, vectorUpdateInfo, version,
+        versionRecordHandler->getOwnerCatalog()};
     *reinterpret_cast<VectorUpdateRecord*>(buffer) = vectorUpdateRecord;
 }
 
@@ -218,7 +222,7 @@ void UndoBuffer::commitRecord(ClientContext* context, UndoRecordType recordType,
         commitVersionInfo(context, recordType, record, commitTS);
     } break;
     case UndoRecordType::UPDATE_INFO: {
-        commitVectorUpdateInfo(record, commitTS);
+        commitVectorUpdateInfo(context, record, commitTS);
     } break;
     default:
         UNREACHABLE_CODE;
@@ -257,11 +261,14 @@ void UndoBuffer::commitVersionInfo(ClientContext* context, UndoRecordType record
     });
 }
 
-void UndoBuffer::commitVectorUpdateInfo(const uint8_t* record, transaction_t commitTS) {
+void UndoBuffer::commitVectorUpdateInfo(ClientContext* context, const uint8_t* record,
+    transaction_t commitTS) {
     auto& undoRecord = *reinterpret_cast<VectorUpdateRecord const*>(record);
-    DASSERT(undoRecord.updateInfo);
-    DASSERT(undoRecord.vectorUpdateInfo);
-    undoRecord.updateInfo->commit(undoRecord.vectorIdx, undoRecord.vectorUpdateInfo, commitTS);
+    applyIfOwnerGraphAlive(context, undoRecord.ownerCatalog, [&]() {
+        DASSERT(undoRecord.updateInfo);
+        DASSERT(undoRecord.vectorUpdateInfo);
+        undoRecord.updateInfo->commit(undoRecord.vectorIdx, undoRecord.vectorUpdateInfo, commitTS);
+    });
 }
 
 void UndoBuffer::rollbackRecord(ClientContext* context, const UndoRecordType recordType,
@@ -278,7 +285,7 @@ void UndoBuffer::rollbackRecord(ClientContext* context, const UndoRecordType rec
         rollbackVersionInfo(context, recordType, record);
     } break;
     case UndoRecordType::UPDATE_INFO: {
-        rollbackVectorUpdateInfo(record);
+        rollbackVectorUpdateInfo(context, record);
     } break;
     default: {
         UNREACHABLE_CODE;
@@ -344,10 +351,12 @@ void UndoBuffer::rollbackVersionInfo(ClientContext* context, UndoRecordType reco
     });
 }
 
-void UndoBuffer::rollbackVectorUpdateInfo(const uint8_t* record) {
+void UndoBuffer::rollbackVectorUpdateInfo(ClientContext* context, const uint8_t* record) {
     auto& undoRecord = *reinterpret_cast<VectorUpdateRecord const*>(record);
-    DASSERT(undoRecord.updateInfo);
-    undoRecord.updateInfo->rollback(undoRecord.vectorIdx, undoRecord.version);
+    applyIfOwnerGraphAlive(context, undoRecord.ownerCatalog, [&]() {
+        DASSERT(undoRecord.updateInfo);
+        undoRecord.updateInfo->rollback(undoRecord.vectorIdx, undoRecord.version);
+    });
 }
 
 } // namespace storage

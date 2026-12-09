@@ -130,7 +130,8 @@ bool RelTableData::update(Transaction* transaction, ValueVector& boundNodeIDVect
         return false;
     }
     auto& csrNodeGroup = getNodeGroup(nodeGroupIdx)->cast<CSRNodeGroup>();
-    csrNodeGroup.update(transaction, source, rowIdx, columnID, dataVector);
+    csrNodeGroup.update(transaction, source, rowIdx, columnID, dataVector,
+        getVersionRecordHandler(source));
     return true;
 }
 

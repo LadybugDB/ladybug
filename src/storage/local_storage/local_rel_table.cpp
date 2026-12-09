@@ -139,7 +139,7 @@ bool LocalRelTable::update(Transaction* transaction, TableUpdateState& state) {
     localNodeGroup->update(transaction, matchedRow,
         rewriteLocalColumnID(RelDataDirection::FWD /* This is a dummy direction */,
             updateState.columnID),
-        updateState.propertyVector);
+        updateState.propertyVector, nullptr);
     return true;
 }
 

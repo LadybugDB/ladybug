@@ -465,7 +465,8 @@ sel_t NodeGroup::lookupRange(const Transaction* transaction, const TableScanStat
 
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
 void NodeGroup::update(const Transaction* transaction, row_idx_t rowIdxInGroup,
-    column_id_t columnID, const ValueVector& propertyVector) {
+    column_id_t columnID, const ValueVector& propertyVector,
+    const VersionRecordHandler* versionRecordHandler) {
     DASSERT(propertyVector.state->getSelVector().getSelSize() == 1);
     ChunkedNodeGroup* chunkedGroupToUpdate = nullptr;
     {
@@ -474,7 +475,8 @@ void NodeGroup::update(const Transaction* transaction, row_idx_t rowIdxInGroup,
     }
     DASSERT(chunkedGroupToUpdate);
     const auto rowIdxInChunkedGroup = rowIdxInGroup - chunkedGroupToUpdate->getStartRowIdx();
-    chunkedGroupToUpdate->update(transaction, rowIdxInChunkedGroup, columnID, propertyVector);
+    chunkedGroupToUpdate->update(transaction, rowIdxInChunkedGroup, columnID, propertyVector,
+        versionRecordHandler);
 }
 
 bool NodeGroup::hasUpdateConflict(const Transaction* transaction, row_idx_t rowIdxInGroup,
