@@ -5,6 +5,7 @@
 #include <memory>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "api_test/api_test.h"
@@ -1238,6 +1239,48 @@ TEST_F(ApiTest, RepeatedInListParameterCachedPlan) {
             }
             ASSERT_TRUE(cachedPlanExists(conn.get(), *preparedStatement));
         }
+    }
+}
+
+// A reused plan (a scan, as `v` has no index) must see each execution's list, also one shorter
+// than the list the plan was built with, and a literal list must give every worker thread the same
+// members. This guards results only: whether threads share or copy the value is not observable.
+TEST_F(ApiTest, LiteralAndParameterListsSharedAcrossThreads) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE N(id INT64, v INT64, PRIMARY KEY(id))")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY N FROM (UNWIND range(0, 199999) AS i RETURN i, i)")->isSuccess());
+    conn->setMaxNumThreadForExec(4);
+    auto makeList = [](int64_t first, int64_t size) {
+        std::vector<std::unique_ptr<Value>> children;
+        for (auto x = first; x < first + size; ++x) {
+            children.push_back(std::make_unique<Value>(x));
+        }
+        return Value(LogicalType::LIST(LogicalType::INT64()), std::move(children));
+    };
+    auto preparedStatement = conn->prepare("MATCH (n:N) WHERE n.v IN $xs RETURN count(*)");
+    ASSERT_TRUE(preparedStatement->isSuccess()) << preparedStatement->getErrorMessage();
+    // {first, size, expected count}
+    const std::vector<std::tuple<int64_t, int64_t, int64_t>> lists{{1000, 50000, 50000}, {7, 1, 1},
+        {199990, 20, 10}, {-5, 3, 0}, {0, 0, 0}, {0, 100000, 100000}, {42, 2, 2}};
+    for (const auto& [first, size, expected] : lists) {
+        auto result = conn->execute(preparedStatement.get(),
+            std::make_pair(std::string("xs"), makeList(first, size)));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ((std::vector<std::string>{std::to_string(expected)}),
+            TestHelper::convertResultToString(*result))
+            << "list " << first << "+" << size;
+    }
+    ASSERT_TRUE(cachedPlanExists(conn.get(), *preparedStatement));
+    std::string literal = "[";
+    for (auto x = 0; x < 2000; ++x) {
+        literal += (x == 0 ? "" : ", ") + std::to_string(x * 100);
+    }
+    literal += "]";
+    for (auto run = 0; run < 3; ++run) {
+        auto result = conn->query("MATCH (n:N) WHERE n.v IN " + literal + " RETURN count(*)");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ((std::vector<std::string>{"2000"}), TestHelper::convertResultToString(*result))
+            << "run " << run;
     }
 }
 
