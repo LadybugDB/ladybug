@@ -437,6 +437,39 @@ TEST_F(ApiTest, ProfileReportsWallClockTime) {
     EXPECT_GT(totalCount, 1);
 }
 
+// From its second execution a prepared statement runs copies of the first execution's operators.
+// Each PROFILE has to print what its own execution measured, into a result of its own.
+TEST_F(ApiTest, ProfileOfReusedStatement) {
+    auto prepared = conn->prepare("PROFILE MATCH (a:person) WHERE a.age < $n RETURN a.ID");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    auto profile = [&](int64_t n) {
+        auto result = conn->execute(prepared.get(), std::make_pair(std::string{"n"}, n));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return result;
+    };
+    auto numOperatorsWithEveryPerson = [](const QueryResult& result) {
+        EXPECT_EQ(result.getNumTuples(), 1u);
+        auto plan = result.toString();
+        auto count = 0u;
+        for (auto pos = plan.find("NumOutputTuples: 8"); pos != std::string::npos;
+             pos = plan.find("NumOutputTuples: 8", pos + 1)) {
+            count++;
+        }
+        return count;
+    };
+    // Nobody is younger than 0, and all 8 persons are younger than 100.
+    auto withoutMatches = profile(0);
+    auto expectedWithoutMatches = numOperatorsWithEveryPerson(*withoutMatches);
+    auto withMatches = profile(100);
+    auto expectedWithMatches = numOperatorsWithEveryPerson(*withMatches);
+    EXPECT_GT(expectedWithMatches, expectedWithoutMatches);
+    EXPECT_EQ(numOperatorsWithEveryPerson(*profile(0)), expectedWithoutMatches);
+    EXPECT_EQ(numOperatorsWithEveryPerson(*profile(100)), expectedWithMatches);
+    // The earlier results still hold their own plans.
+    EXPECT_EQ(numOperatorsWithEveryPerson(*withoutMatches), expectedWithoutMatches);
+    EXPECT_EQ(numOperatorsWithEveryPerson(*withMatches), expectedWithMatches);
+}
+
 TEST_F(ApiTest, TimeOut) {
     conn->setQueryTimeOut(1000 /* timeoutInMS */);
     auto result = conn->query(

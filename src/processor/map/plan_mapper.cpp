@@ -5,7 +5,6 @@
 #include "main/database.h"
 #include "main/database_manager.h"
 #include "planner/operator/logical_plan.h"
-#include "processor/operator/profile.h"
 #include "processor/physical_plan_util.h"
 #include "storage/partition_storage_registry.h"
 #include "storage/storage_manager.h"
@@ -57,11 +56,7 @@ std::unique_ptr<PhysicalPlan> PlanMapper::getPhysicalPlan(const LogicalPlan* log
             root->ptrCast<ResultCollector>()->setResultExposedToClient();
         }
     }
-    auto physicalPlan = std::make_unique<PhysicalPlan>(std::move(root));
-    if (logicalPlan->isProfile()) {
-        physicalPlan->lastOperator->ptrCast<Profile>()->setPhysicalPlan(physicalPlan.get());
-    }
-    return physicalPlan;
+    return std::make_unique<PhysicalPlan>(std::move(root));
 }
 
 std::unique_ptr<PhysicalOperator> PlanMapper::mapOperator(const LogicalOperator* logicalOperator) {
