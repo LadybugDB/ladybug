@@ -60,7 +60,8 @@ IndexInfo makeExtensionIndexInfo() {
         false /* isPrimary */, false /* isBuiltin */};
 }
 
-std::vector<PageRange> deserializeTrailingOwnedPageRanges(const BufferWriter& writer) {
+std::vector<PageRange> deserializeTrailingOwnedPageRanges(const BufferWriter& writer,
+    uint64_t* outTrailerSize = nullptr) {
     auto reader = std::make_unique<BufferReader>(writer.getBlobData(), writer.getSize());
     Deserializer deSer(std::move(reader));
     (void)IndexInfo::deserialize(deSer);
@@ -70,15 +71,26 @@ std::vector<PageRange> deserializeTrailingOwnedPageRanges(const BufferWriter& wr
         std::vector<uint8_t> skip(storageInfoSize);
         deSer.read(skip.data(), storageInfoSize);
     }
-    uint64_t numRanges = 0;
-    deSer.deserializeValue<uint64_t>(numRanges);
+    uint64_t trailerSize = 0;
+    deSer.deserializeValue<uint64_t>(trailerSize);
+    if (outTrailerSize) {
+        *outTrailerSize = trailerSize;
+    }
     std::vector<PageRange> out;
+    if (trailerSize == 0) {
+        return out;
+    }
+    std::vector<uint8_t> trailerBuf(trailerSize);
+    deSer.read(trailerBuf.data(), trailerSize);
+    Deserializer trailerDeSer(std::make_unique<BufferReader>(trailerBuf.data(), trailerSize));
+    uint64_t numRanges = 0;
+    trailerDeSer.deserializeValue<uint64_t>(numRanges);
     out.reserve(numRanges);
     for (uint64_t i = 0; i < numRanges; ++i) {
         page_idx_t startPageIdx = INVALID_PAGE_IDX;
         page_idx_t numPages = 0;
-        deSer.deserializeValue<page_idx_t>(startPageIdx);
-        deSer.deserializeValue<page_idx_t>(numPages);
+        trailerDeSer.deserializeValue<page_idx_t>(startPageIdx);
+        trailerDeSer.deserializeValue<page_idx_t>(numPages);
         out.emplace_back(startPageIdx, numPages);
     }
     return out;
@@ -137,6 +149,18 @@ TEST(IndexHolderReclaimTest, SerializeRoundtripsOwnedPageRangesLoadedAndUnloaded
         EXPECT_EQ(reserializedRanges[i].startPageIdx, expected[i].startPageIdx);
         EXPECT_EQ(reserializedRanges[i].numPages, expected[i].numPages);
     }
+}
+
+TEST(IndexHolderReclaimTest, EmptyOwnedPageRangesWritesZeroLengthTrailer) {
+    IndexHolder holder{makeExtensionIndexInfo(), nullptr, 0};
+    auto writer = std::make_shared<BufferWriter>();
+    Serializer ser(writer);
+    holder.serialize(ser);
+
+    uint64_t trailerSize = 1;
+    auto ranges = deserializeTrailingOwnedPageRanges(*writer, &trailerSize);
+    EXPECT_EQ(trailerSize, 0u);
+    EXPECT_TRUE(ranges.empty());
 }
 
 TEST(IndexHolderReclaimTest, StorageVersion55ReadsVersion54) {

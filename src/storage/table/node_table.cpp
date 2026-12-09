@@ -1720,16 +1720,26 @@ void NodeTable::deserialize(main::ClientContext* context, StorageManager* storag
         storageInfoBuffers.push_back(std::move(storageInfoBuffer));
         std::vector<PageRange> ownedRanges;
         if (deSer.getStorageVersion() >= StorageVersionInfo::STORAGE_VERSION_55) {
-            uint64_t numRanges = 0u;
-            deSer.deserializeValue<uint64_t>(numRanges);
-            deSer.validateLength(numRanges);
-            ownedRanges.reserve(numRanges);
-            for (uint64_t r = 0; r < numRanges; ++r) {
-                page_idx_t startPageIdx = INVALID_PAGE_IDX;
-                page_idx_t numPages = 0u;
-                deSer.deserializeValue<page_idx_t>(startPageIdx);
-                deSer.deserializeValue<page_idx_t>(numPages);
-                ownedRanges.emplace_back(startPageIdx, numPages);
+            uint64_t trailerSize = 0u;
+            deSer.deserializeValue<uint64_t>(trailerSize);
+            deSer.validateLength(trailerSize);
+            if (trailerSize > 0u) {
+                auto trailerBuf = std::make_unique<uint8_t[]>(trailerSize);
+                deSer.read(trailerBuf.get(), trailerSize);
+                Deserializer trailerDeSer{
+                    std::make_unique<BufferReader>(trailerBuf.get(), trailerSize)};
+                uint64_t numRanges = 0u;
+                trailerDeSer.deserializeValue<uint64_t>(numRanges);
+                trailerDeSer.validateLength(numRanges);
+                ownedRanges.reserve(numRanges);
+                for (uint64_t r = 0; r < numRanges; ++r) {
+                    page_idx_t startPageIdx = INVALID_PAGE_IDX;
+                    page_idx_t numPages = 0u;
+                    trailerDeSer.deserializeValue<page_idx_t>(startPageIdx);
+                    trailerDeSer.deserializeValue<page_idx_t>(numPages);
+                    ownedRanges.emplace_back(startPageIdx, numPages);
+                }
+                // Any unread trailing bytes belong to future fields and are skipped safely.
             }
         }
         ownedPageRangesList.push_back(std::move(ownedRanges));
