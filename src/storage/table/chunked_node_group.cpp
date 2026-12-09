@@ -568,8 +568,10 @@ bool ChunkedNodeGroup::lookup(const Transaction* transaction, const TableScanSta
 }
 
 void ChunkedNodeGroup::update(const Transaction* transaction, row_idx_t rowIdxInChunk,
-    column_id_t columnID, const ValueVector& propertyVector) {
-    getColumnChunk(columnID).update(transaction, rowIdxInChunk, propertyVector);
+    column_id_t columnID, const ValueVector& propertyVector,
+    const VersionRecordHandler* versionRecordHandler) {
+    getColumnChunk(columnID).update(transaction, rowIdxInChunk, propertyVector,
+        versionRecordHandler);
 }
 
 bool ChunkedNodeGroup::delete_(const Transaction* transaction, row_idx_t rowIdxInChunk) {

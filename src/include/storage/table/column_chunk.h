@@ -106,6 +106,7 @@ struct UpdateRetentionCapture {
 };
 
 class ColumnChunk;
+class VersionRecordHandler;
 struct ColumnCheckpointState {
     ColumnChunkData& persistentData;
     std::vector<SegmentCheckpointState> segmentCheckpointStates;
@@ -181,7 +182,7 @@ public:
         common::offset_t rowInChunk, common::ValueVector& output,
         common::sel_t posInOutputVector) const;
     void update(const transaction::Transaction* transaction, common::offset_t offsetInChunk,
-        const common::ValueVector& values);
+        const common::ValueVector& values, const VersionRecordHandler* versionRecordHandler);
     bool hasUpdateConflict(const transaction::Transaction* transaction,
         common::offset_t offsetInChunk) const {
         return updateInfo->hasConflict(transaction, offsetInChunk / common::DEFAULT_VECTOR_CAPACITY,

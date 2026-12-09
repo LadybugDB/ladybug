@@ -258,3 +258,103 @@ Binder exception: No graph named testgraph_dg.
 
 -STATEMENT DROP GRAPH dummy1_dg
 ---- ok
+
+-CASE DropGraphUnderAnOpenSet
+-CREATE_CONNECTION conn1
+-CREATE_CONNECTION conn2
+-STATEMENT [conn1] CREATE GRAPH g1;
+---- ok
+-STATEMENT [conn1] USE GRAPH g1;
+---- ok
+-STATEMENT [conn1] CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT [conn1] UNWIND range(1, 20) AS i CREATE (:P {ID: i, name: 'n' + cast(i AS STRING)});
+---- ok
+-STATEMENT [conn1] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn1] MATCH (p:P) WHERE p.ID = 3 SET p.name = 'zz';
+---- ok
+-STATEMENT [conn2] DROP GRAPH g1;
+---- ok
+-STATEMENT [conn1] ROLLBACK;
+---- ok
+-STATEMENT [conn1] RETURN 1;
+---- 1
+1
+
+-CASE DropGraphUnderAnOpenSetCommit
+-CREATE_CONNECTION conn1
+-CREATE_CONNECTION conn2
+-STATEMENT [conn1] CREATE GRAPH g1;
+---- ok
+-STATEMENT [conn1] USE GRAPH g1;
+---- ok
+-STATEMENT [conn1] CREATE NODE TABLE P (ID INT64, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT [conn1] CREATE (:P {ID: 1, name: 'n1'});
+---- ok
+-STATEMENT [conn1] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn1] MATCH (p:P) WHERE p.ID = 1 SET p.name = 'zz';
+---- ok
+-STATEMENT [conn2] DROP GRAPH g1;
+---- ok
+-STATEMENT [conn1] COMMIT;
+---- ok
+-STATEMENT [conn1] RETURN 1;
+---- 1
+1
+
+-CASE DropGraphUnderAnOpenRelSet
+-CREATE_CONNECTION conn1
+-CREATE_CONNECTION conn2
+-STATEMENT [conn1] CREATE GRAPH g1;
+---- ok
+-STATEMENT [conn1] USE GRAPH g1;
+---- ok
+-STATEMENT [conn1] CREATE NODE TABLE P (ID INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT [conn1] CREATE REL TABLE R (FROM P TO P, x STRING);
+---- ok
+-STATEMENT [conn1] CREATE (:P {ID: 1}), (:P {ID: 2});
+---- ok
+-STATEMENT [conn1] MATCH (a:P), (b:P) WHERE a.ID = 1 AND b.ID = 2 CREATE (a)-[:R {x: 'n'}]->(b);
+---- ok
+-STATEMENT [conn1] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn1] MATCH ()-[r:R]->() SET r.x = 'zz';
+---- ok
+-STATEMENT [conn2] DROP GRAPH g1;
+---- ok
+-STATEMENT [conn1] ROLLBACK;
+---- ok
+-STATEMENT [conn1] RETURN 1;
+---- 1
+1
+
+-CASE DropGraphUnderAnOpenRelSetCommit
+-CREATE_CONNECTION conn1
+-CREATE_CONNECTION conn2
+-STATEMENT [conn1] CREATE GRAPH g1;
+---- ok
+-STATEMENT [conn1] USE GRAPH g1;
+---- ok
+-STATEMENT [conn1] CREATE NODE TABLE P (ID INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT [conn1] CREATE REL TABLE R (FROM P TO P, x STRING);
+---- ok
+-STATEMENT [conn1] CREATE (:P {ID: 1}), (:P {ID: 2});
+---- ok
+-STATEMENT [conn1] MATCH (a:P), (b:P) WHERE a.ID = 1 AND b.ID = 2 CREATE (a)-[:R {x: 'n'}]->(b);
+---- ok
+-STATEMENT [conn1] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn1] MATCH ()-[r:R]->() SET r.x = 'zz';
+---- ok
+-STATEMENT [conn2] DROP GRAPH g1;
+---- ok
+-STATEMENT [conn1] COMMIT;
+---- ok
+-STATEMENT [conn1] RETURN 1;
+---- 1
+1

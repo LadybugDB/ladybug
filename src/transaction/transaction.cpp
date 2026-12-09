@@ -304,8 +304,10 @@ void Transaction::pushDeleteInfo(common::node_group_idx_t nodeGroupIdx, common::
 
 void Transaction::pushVectorUpdateInfo(storage::UpdateInfo& updateInfo,
     const common::idx_t vectorIdx, storage::VectorUpdateInfo& vectorUpdateInfo,
-    common::transaction_t version) const {
-    undoBuffer->createVectorUpdateInfo(&updateInfo, vectorIdx, &vectorUpdateInfo, version);
+    common::transaction_t version,
+    const storage::VersionRecordHandler* versionRecordHandler) const {
+    undoBuffer->createVectorUpdateInfo(&updateInfo, vectorIdx, &vectorUpdateInfo, version,
+        versionRecordHandler);
 }
 
 Transaction::~Transaction() = default;

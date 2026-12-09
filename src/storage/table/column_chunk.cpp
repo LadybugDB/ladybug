@@ -181,7 +181,7 @@ void ColumnChunk::lookup(const Transaction* transaction, const ChunkState& state
 }
 
 void ColumnChunk::update(const Transaction* transaction, offset_t offsetInChunk,
-    const ValueVector& values) {
+    const ValueVector& values, const VersionRecordHandler* versionRecordHandler) {
     if (transaction->getType() == TransactionType::DUMMY) {
         rangeSegments(offsetInChunk, 1, [&](auto& segment, auto offsetInSegment, auto, auto) {
             segment->write(&values, values.state->getSelVector().getSelectedPositions()[0],
@@ -195,7 +195,7 @@ void ColumnChunk::update(const Transaction* transaction, offset_t offsetInChunk,
     auto& vectorUpdateInfo = updateInfo->update(data.front()->getMemoryManager(), transaction,
         vectorIdx, rowIdxInVector, values);
     transaction->pushVectorUpdateInfo(*updateInfo, vectorIdx, vectorUpdateInfo,
-        transaction->getID());
+        transaction->getID(), versionRecordHandler);
 }
 
 MergedColumnChunkStats ColumnChunk::getMergedColumnChunkStats() const {

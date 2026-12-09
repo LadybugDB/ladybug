@@ -238,7 +238,8 @@ public:
         common::sel_t posInOutput) const;
 
     void update(const transaction::Transaction* transaction, common::row_idx_t rowIdxInChunk,
-        common::column_id_t columnID, const common::ValueVector& propertyVector);
+        common::column_id_t columnID, const common::ValueVector& propertyVector,
+        const VersionRecordHandler* versionRecordHandler);
     bool hasUpdateConflict(const transaction::Transaction* transaction,
         common::row_idx_t rowIdxInChunk, common::column_id_t columnID) const {
         std::shared_lock lck{chunksMtx};

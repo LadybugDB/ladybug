@@ -256,7 +256,8 @@ public:
 
     void update(const transaction::Transaction* transaction, CSRNodeGroupScanSource source,
         common::row_idx_t rowIdxInGroup, common::column_id_t columnID,
-        const common::ValueVector& propertyVector);
+        const common::ValueVector& propertyVector,
+        const VersionRecordHandler* versionRecordHandler);
     bool lookupRow(const transaction::Transaction* transaction, CSRNodeGroupScanSource source,
         common::row_idx_t rowIdxInGroup, const TableScanState& state,
         NodeGroupScanState& nodeGroupScanState, common::sel_t posInOutput) const;

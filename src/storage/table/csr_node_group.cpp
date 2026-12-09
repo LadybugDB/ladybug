@@ -932,11 +932,13 @@ void CSRNodeGroup::updateCSRIndex(CSRIndex& index, offset_t boundNodeOffsetInGro
 
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
 void CSRNodeGroup::update(const Transaction* transaction, CSRNodeGroupScanSource source,
-    row_idx_t rowIdxInGroup, column_id_t columnID, const ValueVector& propertyVector) {
+    row_idx_t rowIdxInGroup, column_id_t columnID, const ValueVector& propertyVector,
+    const VersionRecordHandler* versionRecordHandler) {
     switch (source) {
     case CSRNodeGroupScanSource::COMMITTED_PERSISTENT: {
         DASSERT(persistentChunkGroup);
-        return persistentChunkGroup->update(transaction, rowIdxInGroup, columnID, propertyVector);
+        return persistentChunkGroup->update(transaction, rowIdxInGroup, columnID, propertyVector,
+            versionRecordHandler);
     }
     case CSRNodeGroupScanSource::COMMITTED_IN_MEMORY: {
         DASSERT(csrIndex);
@@ -949,7 +951,8 @@ void CSRNodeGroup::update(const Transaction* transaction, CSRNodeGroupScanSource
             return;
         }
         const auto chunkedGroup = chunkedGroups.getGroup(lock, chunkIdx);
-        return chunkedGroup->update(transaction, rowInChunk, columnID, propertyVector);
+        return chunkedGroup->update(transaction, rowInChunk, columnID, propertyVector,
+            versionRecordHandler);
     }
     default: {
         UNREACHABLE_CODE;

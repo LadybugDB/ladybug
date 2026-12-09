@@ -184,7 +184,8 @@ public:
         const TableScanState& state) const;
 
     void update(const transaction::Transaction* transaction, common::row_idx_t rowIdxInGroup,
-        common::column_id_t columnID, const common::ValueVector& propertyVector);
+        common::column_id_t columnID, const common::ValueVector& propertyVector,
+        const VersionRecordHandler* versionRecordHandler);
     bool hasUpdateConflict(const transaction::Transaction* transaction,
         common::row_idx_t rowIdxInGroup, common::column_id_t columnID) const;
     bool delete_(const transaction::Transaction* transaction, common::row_idx_t rowIdxInGroup);

@@ -723,7 +723,7 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
             nodeOffset - StorageUtils::getStartOffsetOfNodeGroup(nodeGroupIdx);
         nodeGroups->getNodeGroup(nodeGroupIdx)
             ->update(transaction, rowIdxInGroup, nodeUpdateState.columnID,
-                nodeUpdateState.propertyVector);
+                nodeUpdateState.propertyVector, &versionRecordHandler);
     }
     for (auto i = 0u; i < indexes.size(); i++) {
         // Skip unloaded (orphaned) index holders; see initUpdateState().
