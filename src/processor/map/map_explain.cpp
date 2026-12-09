@@ -25,8 +25,8 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapExplain(const LogicalOperator* 
     auto memoryManager = storage::MemoryManager::Get(*clientContext);
     auto messageTable = FactorizedTableUtils::getSingleStringColumnFTable(memoryManager);
     if (logicalExplain.getExplainType() == ExplainType::PROFILE) {
-        auto profile = std::make_unique<Profile>(ProfileInfo{}, std::move(messageTable),
-            getOperatorID(), OPPrintInfo::EmptyInfo());
+        auto profile = std::make_unique<Profile>(std::move(messageTable), getOperatorID(),
+            OPPrintInfo::EmptyInfo());
         profile->addChild(std::move(root));
         return profile;
     }
