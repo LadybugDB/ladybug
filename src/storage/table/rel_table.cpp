@@ -667,14 +667,14 @@ std::vector<RelDataDirection> RelTable::getStorageDirections() const {
 
 bool RelTable::checkIfNodeHasRels(Transaction* transaction, RelDataDirection direction,
     ValueVector* srcNodeIDVector) const {
-    bool hasRels = false;
+    // Throws for BWD on a forward-only table, which the local table has no index for.
+    const auto tableData = getDirectedTableData(direction);
     const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
-    if (localTable) {
-        hasRels = localTable->cast<LocalRelTable>().checkIfNodeHasRels(srcNodeIDVector, direction);
+    if (localTable &&
+        localTable->cast<LocalRelTable>().checkIfNodeHasRels(srcNodeIDVector, direction)) {
+        return true;
     }
-    hasRels = hasRels ||
-              getDirectedTableData(direction)->checkIfNodeHasRels(transaction, srcNodeIDVector);
-    return hasRels;
+    return tableData->checkIfNodeHasRels(transaction, srcNodeIDVector);
 }
 
 void RelTable::throwIfNodeHasRels(Transaction* transaction, RelDataDirection direction,
@@ -1137,6 +1137,8 @@ void RelTable::forEachDegree(const Transaction* transaction, RelDataDirection di
     FUNC&& func) {
     static_assert(std::is_same_v<DirectedCSRIndex::index_t, std::map<offset_t, LocalRelRows>>,
         "uncommitted rels are merged in offset order");
+    // Throws for BWD on a forward-only table, which the local table has no index for.
+    auto* relTableData = getDirectedTableData(direction);
     static const DirectedCSRIndex::index_t noLocalRels;
     const DirectedCSRIndex::index_t* localRels = &noLocalRels;
     if (transaction->isWriteTransaction()) {
@@ -1145,7 +1147,6 @@ void RelTable::forEachDegree(const Transaction* transaction, RelDataDirection di
         }
     }
     auto localIt = localRels->begin();
-    auto* relTableData = getDirectedTableData(direction);
     std::vector<row_idx_t> nodeGroupDegrees;
     std::vector<row_idx_t> deletedRows;
     for (node_group_idx_t nodeGroupIdx = 0; nodeGroupIdx < relTableData->getNumNodeGroups();

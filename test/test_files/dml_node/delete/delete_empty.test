@@ -190,3 +190,95 @@ photo1030792523146.jpg
 -STATEMENT MATCH (v:U) RETURN count(v);
 ---- 1
 4
+
+-CASE DeleteTargetNodeWithUncommittedFwdOnlyRels
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE KF(FROM P TO P, since INT64) WITH (storage_direction = 'fwd');
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2});
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}) CREATE (a)-[:KF {since: 1}]->(b);
+---- ok
+-STATEMENT MATCH (b:P {id: 2}) DELETE b;
+---- error
+Runtime exception: Failed to get bwd data for rel table "KF", please set the storage direction to BOTH
+-STATEMENT MATCH (p:P) OPTIONAL MATCH (p)-[r:KF]->() RETURN p.id, count(r);
+---- 2
+1|0
+2|0
+
+-CASE DeleteUnconnectedTargetNodeWithUncommittedFwdOnlyRels
+-STATEMENT CREATE NODE TABLE A(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE AB(FROM A TO B) WITH (storage_direction = 'fwd');
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:B {id: 1}), (:B {id: 2});
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 1}) CREATE (a)-[:AB]->(b);
+---- ok
+-STATEMENT MATCH (b:B {id: 2}) DELETE b;
+---- error
+Runtime exception: Failed to get bwd data for rel table "AB", please set the storage direction to BOTH
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[r:AB]->() RETURN a.id, count(r);
+---- 1
+1|0
+-STATEMENT MATCH (b:B) RETURN count(b);
+---- 1
+2
+
+# Guard, passes without the fix: the FWD lookup finds the uncommitted rel before BWD is asked.
+-CASE DeleteSourceNodeWithUncommittedFwdOnlyRels
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE KF(FROM P TO P, since INT64) WITH (storage_direction = 'fwd');
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2});
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}) CREATE (a)-[:KF {since: 1}]->(b);
+---- ok
+-STATEMENT MATCH (a:P {id: 1}) DELETE a;
+---- error
+Runtime exception: Node(nodeOffset: 0) has connected edges in table KF in the fwd direction, which cannot be deleted. Please delete the edges first or try DETACH DELETE.
+-STATEMENT MATCH (p:P) OPTIONAL MATCH (p)-[r:KF]->() RETURN p.id, count(r);
+---- 2
+1|0
+2|0
+
+# Guard, passes without the fix: no other test has a node DELETE refused over an uncommitted rel.
+-CASE DeleteNodeWithUncommittedRels
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, since INT64);
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2}), (:P {id: 3});
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}) CREATE (a)-[:K {since: 1}]->(b);
+---- ok
+-STATEMENT MATCH (b:P {id: 2}) DELETE b;
+---- error
+Runtime exception: Node(nodeOffset: 1) has connected edges in table K in the bwd direction, which cannot be deleted. Please delete the edges first or try DETACH DELETE.
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 2}) CREATE (a)-[:K {since: 1}]->(b);
+---- ok
+-STATEMENT MATCH (b:P {id: 3}) DELETE b;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (a:P)-[:K]->(b:P) RETURN a.id, b.id;
+---- 1
+1|2
+-STATEMENT MATCH (p:P) RETURN count(p);
+---- 1
+2
