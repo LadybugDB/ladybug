@@ -1,0 +1,186 @@
+-DATASET CSV empty
+
+--
+
+# Parallel edges: n copies of a neighbour on one intersect list and m on another are n * m
+# matches, one per pair of rels. The HINTs pin the INTERSECT plan on these small graphs.
+-CASE IntersectParallelEdgesTriangle
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, w INT64);
+---- ok
+-STATEMENT CREATE (:P {id:1}), (:P {id:2}), (:P {id:3});
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (b:P {id:2}) CREATE (a)-[:K {w:1}]->(b);
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (c:P {id:3}) CREATE (a)-[:K {w:1}]->(c), (a)-[:K {w:2}]->(c);
+---- ok
+-STATEMENT MATCH (b:P {id:2}), (c:P {id:3}) CREATE (b)-[:K {w:1}]->(c), (b)-[:K {w:2}]->(c);
+---- ok
+-LOG IssueQueries
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c) RETURN count(*);
+---- 1
+4
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c)
+           RETURN a.id, b.id, c.id, ID(e1), ID(e2), ID(e3);
+---- 4
+1|2|3|1:0|1:3|1:1
+1|2|3|1:0|1:3|1:2
+1|2|3|1:0|1:4|1:1
+1|2|3|1:0|1:4|1:2
+-LOG Payloads
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c)
+           HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
+           RETURN e2.w, e3.w;
+---- 4
+1|1
+1|2
+2|1
+2|2
+-LOG BuildSideFilter
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c)
+           WHERE e3.w = 2
+           HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
+           RETURN COUNT(*);
+---- 1
+2
+-LOG Undirected
+-STATEMENT MATCH (a:P)-[e1:K]-(b:P)-[e2:K]-(c:P), (a)-[e3:K]-(c)
+           HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
+           RETURN a.id, b.id, c.id, COUNT(*);
+---- 6
+1|2|3|4
+1|3|2|4
+2|1|3|4
+2|3|1|4
+3|1|2|4
+3|2|1|4
+
+-CASE IntersectParallelEdgesThreeBuildSides
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, w INT64);
+---- ok
+-STATEMENT UNWIND range(10, 13) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT MATCH (a:P {id:10}), (b:P {id:11}) CREATE (a)-[:K {w:1}]->(b);
+---- ok
+-STATEMENT MATCH (b:P {id:11}), (d:P {id:12}) CREATE (b)-[:K {w:1}]->(d);
+---- ok
+-STATEMENT MATCH (a:P {id:10}), (c:P {id:13}) CREATE (a)-[:K {w:1}]->(c), (a)-[:K {w:2}]->(c);
+---- ok
+-STATEMENT MATCH (b:P {id:11}), (c:P {id:13}) CREATE (b)-[:K {w:1}]->(c), (b)-[:K {w:2}]->(c);
+---- ok
+-STATEMENT MATCH (d:P {id:12}), (c:P {id:13}) CREATE (d)-[:K {w:1}]->(c), (d)-[:K {w:2}]->(c), (d)-[:K {w:3}]->(c);
+---- ok
+# 2 * 2 * 3 bindings of (e3, e4, e5); the sum pins which rels each row carries.
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(d:P), (a)-[e3:K]->(c:P), (b)-[e4:K]->(c), (d)-[e5:K]->(c)
+           HINT (((((a JOIN e1) JOIN b) JOIN e2) JOIN d) MULTI_JOIN e3 MULTI_JOIN e4 MULTI_JOIN e5) JOIN c
+           RETURN COUNT(*), SUM(e3.w * 100 + e4.w * 10 + e5.w);
+---- 1
+12|2004
+
+-CASE IntersectParallelEdgesOnTheLastListOnly
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, w INT64);
+---- ok
+-STATEMENT UNWIND range(10, 100) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT MATCH (a:P {id:10}), (x:P) WHERE x.id IN [11, 13] CREATE (a)-[:K {w:1}]->(x);
+---- ok
+-STATEMENT MATCH (b:P {id:11}), (x:P) WHERE x.id IN [12, 13] OR (x.id >= 16 AND x.id <= 29) CREATE (b)-[:K {w:1}]->(x);
+---- ok
+-STATEMENT MATCH (d:P {id:12}), (c:P {id:13}) CREATE (d)-[:K {w:1}]->(c), (d)-[:K {w:2}]->(c), (d)-[:K {w:3}]->(c);
+---- ok
+-STATEMENT MATCH (d:P {id:12}), (x:P) WHERE x.id >= 14 CREATE (d)-[:K {w:1}]->(x);
+---- ok
+# The two shortest lists have no repeats, so the first round of the intersection passes.
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(d:P), (a)-[e3:K]->(c:P), (b)-[e4:K]->(c), (d)-[e5:K]->(c)
+           HINT (((((a JOIN e1) JOIN b) JOIN e2) JOIN d) MULTI_JOIN e3 MULTI_JOIN e4 MULTI_JOIN e5) JOIN c
+           RETURN COUNT(*), SUM(e5.w);
+---- 1
+3|6
+
+-CASE IntersectParallelEdgesMoreRowsThanOneVector
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, w INT64);
+---- ok
+-STATEMENT CREATE (:P {id:1}), (:P {id:2}), (:P {id:3});
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (b:P {id:2}) CREATE (a)-[:K {w:0}]->(b);
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (c:P {id:3}) UNWIND range(1, 50) AS i CREATE (a)-[:K {w:i}]->(c);
+---- ok
+-STATEMENT MATCH (b:P {id:2}), (c:P {id:3}) UNWIND range(1, 50) AS i CREATE (b)-[:K {w:i}]->(c);
+---- ok
+# 50 * 50 rows for one probe tuple span two output vectors.
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c)
+           HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
+           RETURN COUNT(*), SUM(e3.w * 1000 + e2.w);
+---- 1
+2500|63813750
+
+-CASE IntersectParallelEdgesListOverTwoBuildTuples
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P);
+---- ok
+-STATEMENT UNWIND range(1, 2100) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (b:P {id:2}) CREATE (a)-[:K]->(b);
+---- ok
+-STATEMENT MATCH (b:P {id:2}), (c:P {id:3}) CREATE (b)-[:K]->(c), (b)-[:K]->(c);
+---- ok
+# Node 2 has 2,099 neighbours, so its list is split over two build tuples.
+-STATEMENT MATCH (b:P {id:2}), (x:P) WHERE x.id >= 4 CREATE (b)-[:K]->(x);
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (c:P {id:3}) CREATE (a)-[:K]->(c), (a)-[:K]->(c);
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (x:P {id:2100}) CREATE (a)-[:K]->(x), (a)-[:K]->(x);
+---- ok
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c)
+           HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
+           RETURN c.id, COUNT(*);
+---- 2
+3|4
+2100|2
+
+# Parallel edges on only one of the two lists: the smaller (left) or the larger (right) one, with
+# lists short enough for the merge and skewed enough for galloping.
+-CASE IntersectParallelEdgesOnOneList
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P);
+---- ok
+-STATEMENT UNWIND range(1, 100) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (x:P) WHERE x.id IN [2, 3, 4, 5, 6] CREATE (a)-[:K]->(x);
+---- ok
+-STATEMENT MATCH (b:P {id:2}), (c:P {id:3}) CREATE (b)-[:K]->(c), (b)-[:K]->(c);
+---- ok
+-STATEMENT MATCH (a:P {id:10}), (b:P {id:11}) CREATE (a)-[:K]->(b);
+---- ok
+-STATEMENT MATCH (a:P {id:10}), (c:P {id:12}) CREATE (a)-[:K]->(c), (a)-[:K]->(c);
+---- ok
+-STATEMENT MATCH (b:P {id:11}), (c:P {id:12}) CREATE (b)-[:K]->(c);
+---- ok
+-STATEMENT MATCH (a:P {id:20}), (x:P) WHERE x.id IN [21, 22] OR x.id >= 30 CREATE (a)-[:K]->(x);
+---- ok
+-STATEMENT MATCH (b:P {id:21}), (c:P {id:22}) CREATE (b)-[:K]->(c), (b)-[:K]->(c);
+---- ok
+-STATEMENT MATCH (a:P {id:23}), (x:P) WHERE x.id = 24 OR x.id >= 30 CREATE (a)-[:K]->(x);
+---- ok
+-STATEMENT MATCH (a:P {id:23}), (c:P {id:25}) CREATE (a)-[:K]->(c), (a)-[:K]->(c);
+---- ok
+-STATEMENT MATCH (b:P {id:24}), (c:P {id:25}) CREATE (b)-[:K]->(c);
+---- ok
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c)
+           HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
+           RETURN a.id, COUNT(*);
+---- 4
+1|2
+10|2
+20|2
+23|2

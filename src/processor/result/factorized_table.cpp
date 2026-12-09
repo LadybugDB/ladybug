@@ -631,12 +631,12 @@ void FactorizedTable::readUnflatCol(const uint8_t* tupleToRead, const SelectionV
     if (hasNoNullGuarantee(colIdx)) {
         vector.setAllNonNull();
         auto val = vectorOverflowValue.value;
-        for (auto i = 0u; i < vectorOverflowValue.numElements; i++) {
+        for (auto i = 0u; i < selVector.getSelSize(); i++) {
             auto pos = selVector[i];
             vector.copyFromRowData(i, val + (pos * vector.getNumBytesPerValue()));
         }
     } else {
-        for (auto i = 0u; i < vectorOverflowValue.numElements; i++) {
+        for (auto i = 0u; i < selVector.getSelSize(); i++) {
             auto pos = selVector[i];
             if (isOverflowColNull(vectorOverflowValue.value + vectorOverflowValue.numElements *
                                                                   vector.getNumBytesPerValue(),

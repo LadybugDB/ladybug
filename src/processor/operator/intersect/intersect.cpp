@@ -4,7 +4,6 @@
 #include <cstring>
 
 #include "function/hash/hash_functions.h"
-#include "processor/operator/intersect/intersect_kernels.h"
 #include "processor/result/factorized_table.h"
 
 using namespace lbug::common;
@@ -57,6 +56,7 @@ void Intersect::initLocalStateInternal(ResultSet* resultSet, ExecutionContext* /
     }
     std::fill(tupleIdxPerBuildSide.begin(), tupleIdxPerBuildSide.end(), 0);
     carryBuildSideIdx = -1u;
+    repeatedKeyIntersect.reset();
 }
 
 void Intersect::probeHTs() {
@@ -82,16 +82,38 @@ void Intersect::probeHTs() {
     }
 }
 
-void Intersect::twoWayIntersect(nodeID_t* leftNodeIDs, SelectionVector& lSelVector,
-    nodeID_t* rightNodeIDs, SelectionVector& rSelVector) {
+bool Intersect::twoWayIntersect(nodeID_t* leftNodeIDs, SelectionVector& lSelVector,
+    const uint8_t* leftList, nodeID_t* rightNodeIDs, SelectionVector& rSelVector) {
+    using intersect_kernels_detail::isSameNodeID;
     DASSERT(lSelVector.getSelSize() <= rSelVector.getSelSize());
+    const auto leftCount = lSelVector.getSelSize();
+    const auto rightCount = rSelVector.getSelSize();
     auto leftPositionBuffer = lSelVector.getMutableBuffer();
     auto rightPositionBuffer = rSelVector.getMutableBuffer();
-    const auto outputValuePosition =
-        intersectNodeIDs(leftNodeIDs, lSelVector.getSelSize(), rightNodeIDs,
-            rSelVector.getSelSize(), leftPositionBuffer.data(), rightPositionBuffer.data());
-    lSelVector.setToFiltered(outputValuePosition);
-    rSelVector.setToFiltered(outputValuePosition);
+    const auto numMatches = intersectNodeIDs(leftNodeIDs, leftCount, rightNodeIDs, rightCount,
+        leftPositionBuffer.data(), rightPositionBuffer.data());
+    // The kernels meet each node ID at its first copy on both lists, so a repeated match shows as
+    // an equal next value on either list.
+    for (auto i = 0u; i < numMatches; i++) {
+        const auto rightPosition = rightPositionBuffer[i];
+        const auto& matchedNodeID = rightNodeIDs[rightPosition];
+        if (rightPosition + 1 < rightCount &&
+            isSameNodeID(rightNodeIDs[rightPosition + 1], matchedNodeID)) {
+            return false;
+        }
+        const auto nextLeftPosition = leftPositionBuffer[i] + 1;
+        if (leftList != nullptr && nextLeftPosition < leftCount) {
+            nodeID_t nextLeftNodeID;
+            memcpy(&nextLeftNodeID, leftList + nextLeftPosition * sizeof(nodeID_t),
+                sizeof(nodeID_t));
+            if (isSameNodeID(nextLeftNodeID, matchedNodeID)) {
+                return false;
+            }
+        }
+    }
+    lSelVector.setToFiltered(numMatches);
+    rSelVector.setToFiltered(numMatches);
+    return true;
 }
 
 // Overwrites every entry of listsToIntersect, which has one entry per tuple.
@@ -138,10 +160,11 @@ static void sliceSelVectors(const std::vector<SelectionVector*>& selVectorsToSli
     }
 }
 
-void Intersect::intersectLists() {
+// Returns false, leaving the output unset, when a matched node ID repeats on one of the lists.
+bool Intersect::intersectLists() {
     if (listsToIntersect[0].numElements == 0) {
         outKeyVector->state->getSelVectorUnsafe().setSelSize(0);
-        return;
+        return true;
     }
     DASSERT(listsToIntersect[0].numElements <= DEFAULT_VECTOR_CAPACITY);
     memcpy(outKeyVector->getData(), listsToIntersect[0].value,
@@ -165,8 +188,13 @@ void Intersect::intersectLists() {
             memcpy(alignedRightList.data(), rightList.value,
                 rightList.numElements * sizeof(nodeID_t));
         }
-        twoWayIntersect((nodeID_t*)outKeyVector->getData(), leftSelVector, alignedRightList.data(),
-            *intersectSelVectors[i + 1]);
+        // The survivors of a round without repeated matches are distinct, so only the first
+        // round's left list needs checking for repeats.
+        const auto* leftList = i == 0 ? listsToIntersect[0].value : nullptr;
+        if (!twoWayIntersect((nodeID_t*)outKeyVector->getData(), leftSelVector, leftList,
+                alignedRightList.data(), *intersectSelVectors[i + 1])) {
+            return false;
+        }
         // Here we need to slice all selVectors that have been previously intersected, as all these
         // lists need to be selected synchronously to read payloads correctly.
         sliceSelVectors(selVectorsForIntersectedLists, leftSelVector);
@@ -176,6 +204,36 @@ void Intersect::intersectLists() {
         selVectorsForIntersectedLists.push_back(intersectSelVectors[i + 1].get());
     }
     outKeyVector->state->getSelVectorUnsafe().setSelSize(leftSelVector.getSelSize());
+    return true;
+}
+
+void Intersect::startRepeatedKeyIntersect() {
+    alignedLists.resize(listsToIntersect.size());
+    for (auto i = 0u; i < listsToIntersect.size(); i++) {
+        const auto& list = listsToIntersect[i];
+        alignedLists[i].resize(list.numElements);
+        memcpy(alignedLists[i].data(), list.value, list.numElements * sizeof(nodeID_t));
+    }
+    repeatedKeyIntersect.init(alignedLists);
+}
+
+void Intersect::emitRepeatedKeyRows() {
+    // FactorizedTable::lookup reads flat payload columns into a single row, so with a flat
+    // intersect list rows go out one at a time. The planner builds no such list today.
+    const sel_t maxRows =
+        std::ranges::find(isIntersectListAFlatValue, true) != isIntersectListAFlatValue.end() ?
+            1 :
+            DEFAULT_VECTOR_CAPACITY;
+    repeatedKeyPositions.clear();
+    for (auto& selVector : intersectSelVectors) {
+        repeatedKeyPositions.push_back(selVector->getMutableBuffer().data());
+    }
+    const auto numRows = repeatedKeyIntersect.emitRows((nodeID_t*)outKeyVector->getData(),
+        repeatedKeyPositions, maxRows);
+    for (auto& selVector : intersectSelVectors) {
+        selVector->setToFiltered(numRows);
+    }
+    outKeyVector->state->getSelVectorUnsafe().setSelSize(numRows);
 }
 
 void Intersect::populatePayloads() {
@@ -233,11 +291,17 @@ bool Intersect::getNextTuplesInternal(ExecutionContext* context) {
         fetchListsToIntersectFromTuples(flatTuplesToIntersect, isIntersectListAFlatValue,
             listsToIntersect);
         swapSmallestListToFront(listsToIntersect, listIdxes);
-        intersectLists();
+        // Rows left in repeatedKeyIntersect come from these tuples, so the lists are the same.
+        if (repeatedKeyIntersect.hasMoreRows()) {
+            emitRepeatedKeyRows();
+        } else if (!intersectLists()) {
+            startRepeatedKeyIntersect();
+            emitRepeatedKeyRows();
+        }
         if (outKeyVector->state->getSelVector().getSelSize() != 0) {
             populatePayloads();
         }
-        if (!hasNextTuplesToIntersect()) {
+        if (!repeatedKeyIntersect.hasMoreRows() && !hasNextTuplesToIntersect()) {
             carryBuildSideIdx = -1u;
         }
     } while (outKeyVector->state->getSelVector().getSelSize() == 0);
