@@ -42,7 +42,7 @@ bool inline AddInPlace::operation(uint32_t& left, uint32_t& right, uint32_t& res
 }
 
 template<>
-bool AddInPlace::operation(uint64_t& left, uint64_t& right, uint64_t& result) {
+bool inline AddInPlace::operation(uint64_t& left, uint64_t& right, uint64_t& result) {
     if (NumericLimits<uint64_t>::maximum() - left < right) {
         return false;
     }
@@ -65,7 +65,7 @@ bool inline AddInPlace::operation(int32_t& left, int32_t& right, int32_t& result
 }
 
 template<>
-bool AddInPlace::operation(int64_t& left, int64_t& right, int64_t& result) {
+bool inline AddInPlace::operation(int64_t& left, int64_t& right, int64_t& result) {
 #if (__GNUC__ >= 5) || defined(__clang__)
     if (__builtin_add_overflow(left, right, &result)) {
         return false;
@@ -81,64 +81,56 @@ bool AddInPlace::operation(int64_t& left, int64_t& right, int64_t& result) {
     return true;
 }
 
-template<>
-void Add::operation(uint8_t& left, uint8_t& right, uint8_t& result) {
+void Add::operation(uint8_t left, uint8_t right, uint8_t& result) {
     if (!AddInPlace::operation(left, right, result)) {
         throw common::OverflowException{std::format("Value {} + {} is not within UINT8 range.",
             common::TypeUtils::toString(left), common::TypeUtils::toString(right))};
     }
 }
 
-template<>
-void Add::operation(uint16_t& left, uint16_t& right, uint16_t& result) {
+void Add::operation(uint16_t left, uint16_t right, uint16_t& result) {
     if (!AddInPlace::operation(left, right, result)) {
         throw common::OverflowException{std::format("Value {} + {} is not within UINT16 range.",
             common::TypeUtils::toString(left), common::TypeUtils::toString(right))};
     }
 }
 
-template<>
-void Add::operation(uint32_t& left, uint32_t& right, uint32_t& result) {
+void Add::operation(uint32_t left, uint32_t right, uint32_t& result) {
     if (!AddInPlace::operation(left, right, result)) {
         throw common::OverflowException{std::format("Value {} + {} is not within UINT32 range.",
             common::TypeUtils::toString(left), common::TypeUtils::toString(right))};
     }
 }
 
-template<>
-void Add::operation(uint64_t& left, uint64_t& right, uint64_t& result) {
+void Add::operation(uint64_t left, uint64_t right, uint64_t& result) {
     if (!AddInPlace::operation(left, right, result)) {
         throw common::OverflowException{std::format("Value {} + {} is not within UINT64 range.",
             common::TypeUtils::toString(left), common::TypeUtils::toString(right))};
     }
 }
 
-template<>
-void Add::operation(int8_t& left, int8_t& right, int8_t& result) {
+void Add::operation(int8_t left, int8_t right, int8_t& result) {
     if (!AddInPlace::operation(left, right, result)) {
         throw common::OverflowException{std::format("Value {} + {} is not within INT8 range.",
             common::TypeUtils::toString(left), common::TypeUtils::toString(right))};
     }
 }
 
-template<>
-void Add::operation(int16_t& left, int16_t& right, int16_t& result) {
+void Add::operation(int16_t left, int16_t right, int16_t& result) {
     if (!AddInPlace::operation(left, right, result)) {
         throw common::OverflowException{std::format("Value {} + {} is not within INT16 range.",
             common::TypeUtils::toString(left), common::TypeUtils::toString(right))};
     }
 }
 
-template<>
-void Add::operation(int32_t& left, int32_t& right, int32_t& result) {
+void Add::operation(int32_t left, int32_t right, int32_t& result) {
     if (!AddInPlace::operation(left, right, result)) {
         throw common::OverflowException{std::format("Value {} + {} is not within INT32 range.",
             common::TypeUtils::toString(left), common::TypeUtils::toString(right))};
     }
 }
 
-template<>
-void Add::operation(int64_t& left, int64_t& right, int64_t& result) {
+void Add::operation(int64_t left, int64_t right, int64_t& result) {
     if (!AddInPlace::operation(left, right, result)) {
         throw common::OverflowException{std::format("Value {} + {} is not within INT64 range.",
             common::TypeUtils::toString(left), common::TypeUtils::toString(right))};
