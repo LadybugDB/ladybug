@@ -184,14 +184,10 @@ void TopKBuffer::initCompareFuncs() {
 void TopKBuffer::setBoundaryValue() {
     for (auto i = 0u; i < boundaryVecs.size(); i++) {
         auto boundaryVec = boundaryVecs[i].get();
-        auto dstData = boundaryVec->getData() +
-                       boundaryVec->getNumBytesPerValue() * boundaryVec->state->getSelVector()[0];
         auto srcVector = lastKeyVecsToScan[i];
-        auto srcData =
-            srcVector->getData() +
-            srcVector->getNumBytesPerValue() *
-                srcVector->state->getSelVector()[srcVector->state->getSelVector().getSelSize() - 1];
-        boundaryVec->copyFromVectorData(dstData, srcVector, srcData);
+        auto& srcSelVector = srcVector->state->getSelVector();
+        boundaryVec->copyFromVectorData(boundaryVec->state->getSelVector()[0], srcVector,
+            srcSelVector[srcSelVector.getSelSize() - 1]);
         hasBoundaryValue = true;
     }
 }
@@ -205,8 +201,35 @@ bool TopKBuffer::compareBoundaryValue(const std::vector<common::ValueVector*>& k
     }
 }
 
+static bool isFlatNull(const ValueVector& vector) {
+    return !vector.hasNoNullsGuarantee() && vector.isNull(vector.state->getSelVector()[0]);
+}
+
+bool TopKBuffer::isBoundaryNull(idx_t keyIdx) const {
+    return isFlatNull(*boundaryVecs[keyIdx]);
+}
+
+static void appendPositionsByNull(const ValueVector& vector, bool isNull,
+    SelectionVector& selVector) {
+    vector.state->getSelVector().forEach([&](auto pos) {
+        if (static_cast<bool>(vector.isNull(pos)) == isNull) {
+            selVector[selVector.getSelSize()] = pos;
+            selVector.incrementSelSize();
+        }
+    });
+}
+
 bool TopKBuffer::compareFlatKeys(idx_t vectorIdxToCompare, std::vector<ValueVector*> keyVectors) {
     DASSERT(!keyVectors.empty());
+    const bool keyIsNull = isFlatNull(*keyVectors[vectorIdxToCompare]);
+    const bool boundaryIsNull = isBoundaryNull(vectorIdxToCompare);
+    if (keyIsNull && boundaryIsNull) {
+        return vectorIdxToCompare < keyVectors.size() - 1 &&
+               compareFlatKeys(vectorIdxToCompare + 1, std::move(keyVectors));
+    }
+    if (keyIsNull || boundaryIsNull) {
+        return keyIsNull == nullsFirst(vectorIdxToCompare);
+    }
     auto selVector = std::make_shared<common::SelectionVector>(common::DEFAULT_VECTOR_CAPACITY);
     selVector->setToFiltered();
 
@@ -221,23 +244,42 @@ bool TopKBuffer::compareFlatKeys(idx_t vectorIdxToCompare, std::vector<ValueVect
 }
 
 void TopKBuffer::compareUnflatKeys(idx_t vectorIdxToCompare, std::vector<ValueVector*> keyVectors) {
+    auto& keyVector = *keyVectors[vectorIdxToCompare];
+    auto& boundaryVector = *boundaryVecs[vectorIdxToCompare];
+    auto isLastKey = vectorIdxToCompare == keyVectors.size() - 1;
     auto compareSelVector =
         std::make_shared<common::SelectionVector>(common::DEFAULT_VECTOR_CAPACITY);
     compareSelVector->setToFiltered();
-    compareFuncs[vectorIdxToCompare](*keyVectors[vectorIdxToCompare],
-        *boundaryVecs[vectorIdxToCompare], *compareSelVector, nullptr /* dataPtr */);
-    if (vectorIdxToCompare != keyVectors.size() - 1) {
-        auto equalsSelVector =
+    std::shared_ptr<common::SelectionVector> equalsSelVector;
+    if (!isLastKey) {
+        equalsSelVector =
             std::make_shared<common::SelectionVector>(common::DEFAULT_VECTOR_CAPACITY);
         equalsSelVector->setToFiltered();
-        if (equalsFuncs[vectorIdxToCompare](*keyVectors[vectorIdxToCompare],
-                *boundaryVecs[vectorIdxToCompare], *equalsSelVector, nullptr /* dataPtr */)) {
-            keyVectors[vectorIdxToCompare]->state->setSelVector(equalsSelVector);
-            compareUnflatKeys(vectorIdxToCompare + 1, keyVectors);
-            appendSelState(compareSelVector.get(), equalsSelVector.get());
+    }
+    if (isBoundaryNull(vectorIdxToCompare)) {
+        if (!nullsFirst(vectorIdxToCompare)) {
+            appendPositionsByNull(keyVector, false /* isNull */, *compareSelVector);
+        }
+        if (!isLastKey) {
+            appendPositionsByNull(keyVector, true /* isNull */, *equalsSelVector);
+        }
+    } else {
+        compareFuncs[vectorIdxToCompare](keyVector, boundaryVector, *compareSelVector,
+            nullptr /* dataPtr */);
+        if (nullsFirst(vectorIdxToCompare) && !keyVector.hasNoNullsGuarantee()) {
+            appendPositionsByNull(keyVector, true /* isNull */, *compareSelVector);
+        }
+        if (!isLastKey) {
+            equalsFuncs[vectorIdxToCompare](keyVector, boundaryVector, *equalsSelVector,
+                nullptr /* dataPtr */);
         }
     }
-    keyVectors[vectorIdxToCompare]->state->setSelVector(std::move(compareSelVector));
+    if (!isLastKey && equalsSelVector->getSelSize() > 0) {
+        keyVector.state->setSelVector(equalsSelVector);
+        compareUnflatKeys(vectorIdxToCompare + 1, keyVectors);
+        appendSelState(compareSelVector.get(), equalsSelVector.get());
+    }
+    keyVector.state->setSelVector(std::move(compareSelVector));
 }
 
 void TopKBuffer::appendSelState(common::SelectionVector* selVector,
