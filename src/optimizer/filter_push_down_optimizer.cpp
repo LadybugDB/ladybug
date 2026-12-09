@@ -28,6 +28,7 @@
 #include "main/attached_database.h"
 #include "main/client_context.h"
 #include "main/database_manager.h"
+#include "optimizer/index_key_util.h"
 #include "planner/join_order/cardinality_estimator.h"
 #include "planner/operator/extend/logical_extend.h"
 #include "planner/operator/logical_accumulate.h"
@@ -1092,21 +1093,26 @@ popSecondaryARTEqualityComparison(PredicateSet& predicateSet, const Expression& 
         isIndexCheaper) {
     for (auto i = 0u; i < predicateSet.equalityPredicates.size(); ++i) {
         auto predicate = predicateSet.equalityPredicates[i];
-        auto lhs = predicate->getChild(0);
+        auto lhs = IndexKeyUtil::stripWideningCasts(predicate->getChild(0));
         auto rhs = predicate->getChild(1);
-        if (!isNodeProperty(*lhs, nodeID) && isNodeProperty(*rhs, nodeID)) {
-            std::swap(lhs, rhs);
+        if (!isNodeProperty(*lhs, nodeID)) {
+            lhs = IndexKeyUtil::stripWideningCasts(predicate->getChild(1));
+            rhs = predicate->getChild(0);
         }
         if (!isNodeProperty(*lhs, nodeID) || !isConstantExpression(rhs)) {
             continue;
         }
         auto& property = lhs->constCast<PropertyExpression>();
         auto indexName = getSecondaryARTIndexName(property, tableID, context, dbName);
-        if (indexName.empty() || !isIndexCheaper(property, *rhs, indexName)) {
+        if (indexName.empty()) {
+            continue;
+        }
+        auto key = IndexKeyUtil::castToKeyType(rhs, property.getDataType());
+        if (key == nullptr || !isIndexCheaper(property, *key, indexName)) {
             continue;
         }
         predicateSet.equalityPredicates.erase(predicateSet.equalityPredicates.begin() + i);
-        return std::make_pair(rhs, indexName);
+        return std::make_pair(key, indexName);
     }
     return std::nullopt;
 }
@@ -1120,7 +1126,7 @@ static bool isListContains(const Expression& expression) {
 }
 
 // Pops `n.property IN <constant list>` for which canUseIndex(property, list) holds and returns the
-// list. The list must already have the property's type, so its elements are usable as index keys.
+// list as index keys of the property's type.
 static std::shared_ptr<Expression> popInListComparison(PredicateSet& predicateSet,
     const Expression& nodeID,
     const std::function<bool(const PropertyExpression&, const Expression&)>& canUseIndex) {
@@ -1130,15 +1136,17 @@ static std::shared_ptr<Expression> popInListComparison(PredicateSet& predicateSe
             continue;
         }
         auto list = predicates[i]->getChild(0);
-        auto element = predicates[i]->getChild(1);
+        auto element = IndexKeyUtil::stripWideningCasts(predicates[i]->getChild(1));
         if (!isNodeProperty(*element, nodeID) || !isConstantExpression(list) ||
-            list->getDataType().getLogicalTypeID() != LogicalTypeID::LIST ||
-            ListType::getChildType(list->getDataType()) != element->getDataType() ||
-            !canUseIndex(element->constCast<PropertyExpression>(), *list)) {
+            list->getDataType().getLogicalTypeID() != LogicalTypeID::LIST) {
+            continue;
+        }
+        auto keys = IndexKeyUtil::castToKeyListType(list, element->getDataType());
+        if (keys == nullptr || !canUseIndex(element->constCast<PropertyExpression>(), *list)) {
             continue;
         }
         predicates.erase(predicates.begin() + i);
-        return list;
+        return keys;
     }
     return nullptr;
 }
@@ -1175,10 +1183,14 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
     }
     if (primaryKeyEqualityComparison != nullptr) { // Try rewrite index scan
         auto* table = getResolvedTable(tableIDs[0]);
+        auto property = IndexKeyUtil::stripWideningCasts(primaryKeyEqualityComparison->getChild(0));
         auto rhs = primaryKeyEqualityComparison->getChild(1);
+        auto key = isConstantExpression(rhs) ?
+                       IndexKeyUtil::castToKeyType(rhs, property->getDataType()) :
+                       nullptr;
         if (!isColumnarNodeTable(table) && table->tryGetPrimaryKeyIndex() != nullptr &&
-            isConstantExpression(rhs)) {
-            auto extraInfo = std::make_unique<PrimaryKeyScanInfo>(rhs);
+            key != nullptr) {
+            auto extraInfo = std::make_unique<PrimaryKeyScanInfo>(key);
             scan.setScanType(LogicalScanNodeTableType::PRIMARY_KEY_SCAN);
             scan.setExtraInfo(std::move(extraInfo));
             scan.computeFlatSchema();
@@ -1406,16 +1418,30 @@ static bool isNodePrimaryKey(const Expression& expression, const Expression& nod
     return property.isPrimaryKey(tableID);
 }
 
+// The primary key, or a widening cast of it compared with a constant, which an index lookup can
+// answer after casting the constant.
+static bool isNodePrimaryKeyComparedWith(const std::shared_ptr<Expression>& side,
+    const std::shared_ptr<Expression>& other, const Expression& nodeID, table_id_t tableID) {
+    if (isNodePrimaryKey(*side, nodeID, tableID)) {
+        return true;
+    }
+    auto property = IndexKeyUtil::stripWideningCasts(side);
+    return property != side && isNodePrimaryKey(*property, nodeID, tableID) &&
+           isConstantExpression(other);
+}
+
 std::shared_ptr<Expression> PredicateSet::popNodePKEqualityComparison(const Expression& nodeID,
     table_id_t tableID) {
     // We pop when the first primary key equality comparison is found.
     auto resultPredicateIdx = INVALID_IDX;
     for (auto i = 0u; i < equalityPredicates.size(); ++i) {
         auto predicate = equalityPredicates[i];
-        if (isNodePrimaryKey(*predicate->getChild(0), nodeID, tableID)) {
+        if (isNodePrimaryKeyComparedWith(predicate->getChild(0), predicate->getChild(1), nodeID,
+                tableID)) {
             resultPredicateIdx = i;
             break;
-        } else if (isNodePrimaryKey(*predicate->getChild(1), nodeID, tableID)) {
+        } else if (isNodePrimaryKeyComparedWith(predicate->getChild(1), predicate->getChild(0),
+                       nodeID, tableID)) {
             // Normalize primary key to LHS.
             auto leftChild = predicate->getChild(0);
             auto rightChild = predicate->getChild(1);

@@ -19,6 +19,9 @@ public:
     const function::ScalarFunction& getFunction() const { return *function; }
     function::FunctionBindData* getBindData() const { return bindData.get(); }
     bool isCast() const;
+    // A cast to a built-in type. A user function named CAST_*, or any CAST() to a CREATE TYPE
+    // type (which may call a user CAST_TO_<name>), may do anything to the values.
+    bool isBuiltInCast() const;
 
     std::string toStringInternal() const override;
 

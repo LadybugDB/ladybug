@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -932,6 +933,128 @@ TEST_F(OptimizerTest, IndexScanCostGuardReplansKeyListsOnLargeTables) {
         EXPECT_EQ(planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan), expectedPlan);
         EXPECT_TRUE(cached->hasBakedParameters);
     }
+}
+
+static int64_t plusOne(int32_t x) {
+    return x + 1;
+}
+
+// The binder compares a key narrower than the constant through a cast of the key, as an INT32 key
+// against an INT64 literal. The index still serves the comparison, and a constant outside the key's
+// range matches nothing.
+TEST_F(OptimizerTest, IndexScanOnNarrowIntegerKeys) {
+    ASSERT_TRUE(conn->query("CALL threads=4;")->isSuccess());
+    for (const auto& [type, numRows] : std::vector<std::pair<std::string, int64_t>>{{"INT8", 100},
+             {"INT16", 30000}, {"INT32", 100000}, {"INT64", 100000}, {"UINT8", 100},
+             {"UINT16", 30000}, {"UINT32", 100000}, {"UINT64", 100000}}) {
+        ASSERT_TRUE(
+            conn->query(
+                    std::format("CREATE NODE TABLE k_{0}(id {0}, v INT64, PRIMARY KEY(id));", type))
+                ->isSuccess());
+        ASSERT_TRUE(conn->query(std::format("COPY k_{0} FROM (UNWIND range(0, {1}) AS i RETURN "
+                                            "cast(i AS {0}), i);",
+                                    type, numRows - 1))
+                        ->isSuccess());
+        auto numMatches = [&](const std::string& predicate) {
+            auto query = std::format("MATCH (k:k_{}) WHERE {} RETURN k.v;", type, predicate);
+            EXPECT_EQ(getEncodedPlan(query), "IndexScan(k)") << query;
+            auto result = conn->query(query);
+            EXPECT_TRUE(result->isSuccess()) << query << ": " << result->getErrorMessage();
+            return result->getNumTuples();
+        };
+        EXPECT_EQ(numMatches("k.id = 5"), 1u) << type;
+        EXPECT_EQ(numMatches("5 = k.id"), 1u) << type;
+        EXPECT_EQ(numMatches("k.id = -1"), 0u) << type;
+        EXPECT_EQ(numMatches("k.id = 100000000000"), 0u) << type;
+        // An INT128 literal.
+        EXPECT_EQ(numMatches("k.id = 9223372036854775808"), 0u) << type;
+        if (numRows == 100000) {
+            EXPECT_EQ(numMatches("k.id IN [5, -1, 7, 100000000000]"), 2u) << type;
+        }
+        // A prepared key outside the key's range runs on the same physical plan and matches
+        // nothing.
+        auto prepared =
+            conn->prepare(std::format("MATCH (k:k_{}) WHERE k.id = $k RETURN k.v;", type));
+        const planner::LogicalPlan* logicalPlan = nullptr;
+        const processor::PhysicalPlan* physicalPlan = nullptr;
+        for (const auto& [key, expected] :
+            std::vector<std::pair<int64_t, uint64_t>>{{5, 1}, {-1, 0}, {100000000000, 0}, {7, 1}}) {
+            auto result = conn->execute(prepared.get(), std::make_pair(std::string("k"), key));
+            ASSERT_TRUE(result->isSuccess()) << type << ": " << result->getErrorMessage();
+            EXPECT_EQ(result->getNumTuples(), expected) << type << " key " << key;
+            auto* cached =
+                conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+                    prepared->getName());
+            EXPECT_EQ(planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan), "IndexScan(k)")
+                << type;
+            ASSERT_NE(cached->physicalPlanCache, nullptr) << type;
+            EXPECT_FALSE(cached->hasBakedParameters) << type;
+            if (physicalPlan == nullptr) {
+                logicalPlan = cached->logicalPlan.get();
+                physicalPlan = cached->physicalPlanCache.get();
+            }
+            EXPECT_EQ(cached->logicalPlan.get(), logicalPlan) << type << " key " << key;
+            EXPECT_EQ(cached->physicalPlanCache.get(), physicalPlan) << type << " key " << key;
+        }
+    }
+    // A parameter list with a NULL and keys outside the key's range.
+    std::vector<std::unique_ptr<common::Value>> keys;
+    for (auto key : {int64_t{5}, int64_t{-1}, int64_t{3000000000}}) {
+        keys.push_back(std::make_unique<common::Value>(key));
+    }
+    keys.push_back(std::make_unique<common::Value>(
+        common::Value::createNullValue(common::LogicalType::INT64())));
+    auto keyQuery = "MATCH (k:k_INT32) WHERE k.id IN $k RETURN k.v;";
+    auto keyValues =
+        common::Value(common::LogicalType::LIST(common::LogicalType::INT64()), std::move(keys));
+    ASSERT_EQ(executedPlan(keyQuery, keyValues), "IndexScan(k)");
+    auto keyResult = conn->execute(conn->prepare(keyQuery).get(),
+        std::make_pair(std::string("k"), std::move(keyValues)));
+    ASSERT_TRUE(keyResult->isSuccess()) << keyResult->getErrorMessage();
+    EXPECT_EQ(keyResult->getNumTuples(), 1u);
+    // A UINT64 key above the INT64 range, by literal and by INT128 parameter.
+    ASSERT_TRUE(conn->query("CREATE (:k_UINT64 {id: 18446744073709551615, v: -1});")->isSuccess());
+    auto uintQuery = "MATCH (k:k_UINT64) WHERE k.id = 18446744073709551615 RETURN k.v;";
+    ASSERT_STREQ(getEncodedPlan(uintQuery).c_str(), "IndexScan(k)");
+    ASSERT_EQ(getCount(*conn->query(uintQuery)), -1);
+    auto maxKey = common::Value(common::int128_t(std::numeric_limits<uint64_t>::max()));
+    auto uintParamQuery = "MATCH (k:k_UINT64) WHERE k.id = $k RETURN k.v;";
+    ASSERT_EQ(executedPlan(uintParamQuery, maxKey), "IndexScan(k)");
+    ASSERT_EQ(getCount(*conn->execute(conn->prepare(uintParamQuery).get(),
+                  std::make_pair(std::string("k"), maxKey))),
+        -1);
+    // A narrowing cast, a DOUBLE comparison and a user-defined cast keep the filter.
+    conn->createScalarFunction("CAST_TO_WIDE",
+        std::vector<common::LogicalTypeID>{common::LogicalTypeID::INT32},
+        common::LogicalTypeID::INT64, &plusOne);
+    ASSERT_TRUE(conn->query("CREATE TYPE WIDE AS INT64;")->isSuccess());
+    for (const auto& [table, predicate] :
+        std::vector<std::pair<std::string, std::string>>{{"k_UINT8", "CAST(k.id AS INT8) = 5"},
+            {"k_UINT8", "k.id = 5.0"}, {"k_INT32", "CAST(k.id AS WIDE) = 6"}}) {
+        auto query = std::format("MATCH (k:{}) WHERE {} RETURN k.v;", table, predicate);
+        EXPECT_EQ(getEncodedPlan(query), "Filter()S(k)") << query;
+        EXPECT_EQ(getCount(*conn->query(query)), 5) << query;
+    }
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE s(id INT64, w INT32, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY s FROM (UNWIND range(0, 99999) AS i RETURN i, cast(i AS INT32));")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX s_w FOR (s:s) ON (s.w);")->isSuccess());
+    for (const auto& [predicate, expected] :
+        std::vector<std::pair<std::string, int64_t>>{{"s.w = 5", 1}, {"s.w = 100000000000", 0}}) {
+        auto query = "MATCH (s:s) WHERE " + predicate + " RETURN count(*);";
+        EXPECT_EQ(getEncodedPlan(query), "IndexScan(s)") << query;
+        EXPECT_EQ(getCount(*conn->query(query)), expected) << query;
+    }
+    auto secondaryQuery = "MATCH (s:s) WHERE s.w = $k RETURN s.id;";
+    auto secondary = conn->prepare(secondaryQuery);
+    for (const auto& [key, expected] :
+        std::vector<std::pair<int64_t, uint64_t>>{{5, 1}, {100000000000, 0}}) {
+        auto result = conn->execute(secondary.get(), std::make_pair(std::string("k"), key));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(result->getNumTuples(), expected) << key;
+    }
+    ASSERT_EQ(executedPlan(secondaryQuery, int64_t{5}), "IndexScan(s)");
 }
 
 TEST_F(OptimizerTest, RemoveUnnecessaryJoinTest) {
