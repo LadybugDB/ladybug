@@ -59,8 +59,6 @@ bool interval_t::operator>=(const interval_t& rhs) const {
 interval_t interval_t::operator+(const interval_t& rhs) const {
     interval_t result{};
     try {
-        // NB: the checked Add overloads take non-const references, so operate
-        // on locals to avoid silently falling back to the raw template.
         int32_t lMonths = months, rMonths = rhs.months;
         int32_t lDays = days, rDays = rhs.days;
         int64_t lMicros = micros, rMicros = rhs.micros;
@@ -84,7 +82,6 @@ date_t interval_t::operator+(const date_t& rhs) const {
 interval_t interval_t::operator-(const interval_t& rhs) const {
     interval_t result{};
     try {
-        // NB: see operator+ on why locals are required here.
         int32_t lMonths = months, rMonths = rhs.months;
         int32_t lDays = days, rDays = rhs.days;
         int64_t lMicros = micros, rMicros = rhs.micros;
