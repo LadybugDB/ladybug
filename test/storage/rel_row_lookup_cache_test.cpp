@@ -80,6 +80,21 @@ TEST(RelRowLookupCacheTest, RowCapEvictsLeastRecentlyUsedList) {
     EXPECT_TRUE(third.built);
 }
 
+TEST(RelRowLookupCacheTest, EvictedListRestartsItsCounters) {
+    Cache cache;
+    const auto id = Cache::newTableDataID();
+    auto& first = cache.getEntry(id, 1, 0);
+    first.numLookups = Cache::LOOKUPS_BEFORE_BUILD;
+    first.numRowsScanned = Cache::ROWS_SCANNED_BEFORE_BUILD;
+    cache.setRows(first, makeRows(HALF_CAP + 1));
+    auto& second = cache.getEntry(id, 2, 0);
+    cache.setRows(second, makeRows(HALF_CAP));
+    EXPECT_FALSE(first.built);
+    EXPECT_FALSE(first.shouldBuild());
+    EXPECT_EQ(first.numLookups, 0u);
+    EXPECT_EQ(first.numRowsScanned, 0u);
+}
+
 TEST(RelRowLookupCacheTest, RowCapEvictsListsUntilTheNewOneFits) {
     Cache cache;
     const auto id = Cache::newTableDataID();
