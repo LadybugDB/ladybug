@@ -36,9 +36,14 @@ void QueryPrimaryKeyLookup::initLocalStateInternal(ResultSet* resultSet,
     for (auto& pos : opInfo.outVectorsPos) {
         outVectors.push_back(resultSet->getValueVector(pos).get());
     }
-    scanState = createNodeTableScanState(table, nodeIDVector, outVectors,
-        MemoryManager::Get(*context->clientContext));
-    tableInfo.initScanState(*scanState, outVectors, context->clientContext);
+    scanStates.clear();
+    scanStates.reserve(tables.size());
+    auto* mm = MemoryManager::Get(*context->clientContext);
+    for (auto i = 0u; i < tables.size(); ++i) {
+        auto state = createNodeTableScanState(tables[i], nodeIDVector, outVectors, mm);
+        tableInfos[i].initScanState(*state, outVectors, context->clientContext);
+        scanStates.push_back(std::move(state));
+    }
     keyEvaluator->init(*resultSet, context->clientContext);
     keyIsInternalID =
         keyEvaluator->resultVector->dataType.getLogicalTypeID() == LogicalTypeID::INTERNAL_ID;
@@ -46,6 +51,82 @@ void QueryPrimaryKeyLookup::initLocalStateInternal(ResultSet* resultSet,
 
 bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
     auto transaction = transaction::Transaction::Get(*context->clientContext);
+    if (tables.size() > 1) {
+        DASSERT(keyIsInternalID);
+        sel_t outputSize = 0;
+        std::vector<std::vector<sel_t>> perTablePositions(tables.size());
+        do {
+            restoreSelVector(*nodeIDVector->state);
+            if (!children[0]->getNextTuple(context)) {
+                return false;
+            }
+            saveSelVector(*nodeIDVector->state);
+            keyEvaluator->evaluate();
+            auto* keyVector = keyEvaluator->resultVector.get();
+            const auto& inputSelVector = nodeIDVector->state->getSelVector();
+            const auto& keySelVector = keyVector->state->getSelVector();
+            const auto numRows = inputSelVector.getSelSize();
+            if (keySelVector.getSelSize() != numRows) [[unlikely]] {
+                throw InternalException(
+                    "Primary key lookup key selection size does not match its input rows.");
+            }
+            auto& outputSelVector = nodeIDVector->state->getSelVectorUnsafe();
+            const auto outputBuffer = outputSelVector.getMutableBuffer();
+            outputSize = 0;
+            for (auto& positions : perTablePositions) {
+                positions.clear();
+            }
+            for (sel_t i = 0; i < numRows; ++i) {
+                const auto inputPos = inputSelVector[i];
+                const auto keyPos = keySelVector[i];
+                if (keyVector->isNull(keyPos)) {
+                    continue;
+                }
+                const auto nodeID = keyVector->getValue<nodeID_t>(keyPos);
+                for (auto t = 0u; t < tables.size(); ++t) {
+                    if (tables[t]->getTableID() == nodeID.tableID) {
+                        nodeIDVector->setValue<nodeID_t>(inputPos, nodeID);
+                        outputBuffer[outputSize++] = inputPos;
+                        perTablePositions[t].push_back(inputPos);
+                        break;
+                    }
+                }
+            }
+            outputSelVector.setToFiltered(outputSize);
+        } while (outputSize == 0);
+        for (auto* outVector : outVectors) {
+            outVector->resetAuxiliaryBuffer();
+        }
+        // Save the full compacted selection and look up each table's subset of rows.
+        auto& outputSelVector = nodeIDVector->state->getSelVectorUnsafe();
+        std::vector<sel_t> allOutputPositions(outputSize);
+        for (sel_t i = 0; i < outputSize; ++i) {
+            allOutputPositions[i] = outputSelVector[i];
+        }
+        const auto outputBuffer = outputSelVector.getMutableBuffer();
+        for (auto t = 0u; t < tables.size(); ++t) {
+            if (perTablePositions[t].empty()) {
+                continue;
+            }
+            const auto count = static_cast<sel_t>(perTablePositions[t].size());
+            for (sel_t i = 0; i < count; ++i) {
+                outputBuffer[i] = perTablePositions[t][i];
+            }
+            outputSelVector.setToFiltered(count);
+            tables[t]->lookupMultiple(transaction, *scanStates[t]);
+            tableInfos[t].castColumns();
+        }
+        for (sel_t i = 0; i < outputSize; ++i) {
+            outputBuffer[i] = allOutputPositions[i];
+        }
+        outputSelVector.setToFiltered(outputSize);
+        metrics->numOutputTuple.increase(outputSize);
+        return true;
+    }
+
+    auto* table = tables[0];
+    auto& tableInfo = tableInfos[0];
+    auto& scanState = scanStates[0];
     sel_t outputSize = 0;
     do {
         // The node-id vector shares its DataChunkState with the child (the key expression lives

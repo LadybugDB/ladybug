@@ -39,31 +39,36 @@ public:
     // Keys probed under one resolved index target and one ShadowFile::PairedReadScope.
     static constexpr common::sel_t PK_LOOKUP_CHUNK_SIZE = 256;
 
-    QueryPrimaryKeyLookup(storage::NodeTable* table, ScanOpInfo opInfo, ScanNodeTableInfo tableInfo,
+    QueryPrimaryKeyLookup(std::vector<storage::NodeTable*> tables, ScanOpInfo opInfo,
+        std::vector<ScanNodeTableInfo> tableInfos,
         std::unique_ptr<evaluator::ExpressionEvaluator> keyEvaluator,
         std::unique_ptr<PhysicalOperator> child, physical_op_id id,
         std::unique_ptr<OPPrintInfo> printInfo)
-        : PhysicalOperator{type_, std::move(child), id, std::move(printInfo)}, table{table},
-          opInfo{std::move(opInfo)}, tableInfo{std::move(tableInfo)},
-          keyEvaluator{std::move(keyEvaluator)} {}
+        : PhysicalOperator{type_, std::move(child), id, std::move(printInfo)},
+          tables{std::move(tables)}, opInfo{std::move(opInfo)}, tableInfos{std::move(tableInfos)},
+          keyEvaluator{std::move(keyEvaluator)} {
+        DASSERT(!this->tables.empty());
+        DASSERT(this->tables.size() == this->tableInfos.size());
+    }
 
     void initLocalStateInternal(ResultSet* resultSet, ExecutionContext* context) override;
     bool getNextTuplesInternal(ExecutionContext* context) final;
 
     std::unique_ptr<PhysicalOperator> copy() final {
-        return std::make_unique<QueryPrimaryKeyLookup>(table, opInfo.copy(), tableInfo.copy(),
-            keyEvaluator->copy(), children[0]->copy(), getOperatorID(), printInfo->copy());
+        return std::make_unique<QueryPrimaryKeyLookup>(tables, opInfo.copy(),
+            copyVector(tableInfos), keyEvaluator->copy(), children[0]->copy(), getOperatorID(),
+            printInfo->copy());
     }
 
 private:
-    storage::NodeTable* table;
+    std::vector<storage::NodeTable*> tables;
     ScanOpInfo opInfo;
-    ScanNodeTableInfo tableInfo;
+    std::vector<ScanNodeTableInfo> tableInfos;
     std::unique_ptr<evaluator::ExpressionEvaluator> keyEvaluator;
     common::ValueVector* nodeIDVector = nullptr;
     bool keyIsInternalID = false;
     std::vector<common::ValueVector*> outVectors;
-    std::unique_ptr<storage::TableScanState> scanState;
+    std::vector<std::unique_ptr<storage::TableScanState>> scanStates;
 };
 
 } // namespace processor

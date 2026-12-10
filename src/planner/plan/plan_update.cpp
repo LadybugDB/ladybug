@@ -59,9 +59,12 @@ static bool pipelineLooksUpTable(const LogicalOperator* op, const table_id_set_t
         if (analyzeOperator(*op).pipelineBehavior == PipelineBehavior::PIPELINE_BREAKER) {
             return false;
         }
-        if (op->getOperatorType() == LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP &&
-            tableIDs.contains(op->constCast<LogicalQueryPrimaryKeyLookup>().getTableID())) {
-            return true;
+        if (op->getOperatorType() == LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP) {
+            for (const auto tid : op->constCast<LogicalQueryPrimaryKeyLookup>().getTableIDs()) {
+                if (tableIDs.contains(tid)) {
+                    return true;
+                }
+            }
         }
         if (op->getNumChildren() == 0) {
             return false;
