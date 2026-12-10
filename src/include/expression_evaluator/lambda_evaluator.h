@@ -33,6 +33,8 @@ public:
 
     std::string getVarName() { return this->getExpression()->toString(); }
 
+    void setResultFlat(bool isFlat) { isResultFlat_ = isFlat; }
+
 protected:
     void resolveResultVector(const processor::ResultSet&, storage::MemoryManager*) override {}
 };
@@ -101,6 +103,8 @@ private:
     storage::MemoryManager* memoryManager;
     // The lambda variable's elements for the current slice, for all lambdas but list_reduce.
     std::shared_ptr<common::ValueVector> sliceParamVector;
+    // True when a nested list lambda's body references an outer parameter owned by this lambda.
+    bool hasCorrelatedNestedLambda = false;
 };
 
 } // namespace evaluator

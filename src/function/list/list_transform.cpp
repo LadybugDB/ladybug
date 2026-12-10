@@ -54,7 +54,9 @@ static void execFunc(const std::vector<std::shared_ptr<ValueVector>>& input,
     SelectionVector* resultSelVector, void* bindData_) {
     auto bindData = reinterpret_cast<evaluator::ListLambdaBindData*>(bindData_);
     auto* sliceInfo = bindData->sliceInfo;
-    bindData->rootEvaluator->evaluate();
+    if (sliceInfo->getSliceSize() > 0 || bindData->lambdaParamEvaluators.empty()) {
+        bindData->rootEvaluator->evaluate();
+    }
     copyEvaluatedDataToResult(result, bindData);
 
     auto& inputVector = *input[0];

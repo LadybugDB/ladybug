@@ -93,7 +93,9 @@ static void execFunc(const std::vector<std::shared_ptr<common::ValueVector>>& in
     auto* sliceInfo = listLambdaBindData->sliceInfo;
     const auto& inputVector = *input[0];
 
-    listLambdaBindData->rootEvaluator->evaluate();
+    if (sliceInfo->getSliceSize() > 0 || listLambdaBindData->lambdaParamEvaluators.empty()) {
+        listLambdaBindData->rootEvaluator->evaluate();
+    }
     DASSERT(input.size() == 2);
     auto& listInputSelVector = *inputSelVectors[0];
     auto& filterVector = *input[1];

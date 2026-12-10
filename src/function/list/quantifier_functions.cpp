@@ -21,7 +21,9 @@ void execQuantifierFunc(quantifier_handler handler,
     auto& inputVector = *input[0];
     DASSERT(input.size() == 2);
 
-    listLambdaBindData->rootEvaluator->evaluate();
+    if (sliceInfo->getSliceSize() > 0 || listLambdaBindData->lambdaParamEvaluators.empty()) {
+        listLambdaBindData->rootEvaluator->evaluate();
+    }
 
     auto& filterVector = *input[1];
     auto& filterSelVector = *inputSelVectors[1];
