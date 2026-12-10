@@ -4174,6 +4174,38 @@ TEST_F(OptimizerTest, InListIndexScanFollowsDroppedIndexes) {
     ASSERT_EQ(execute(*preparedByKey), "Filter()S(n)");
 }
 
+TEST_F(OptimizerTest, HashJoinPromotesCrossSideEqualityPredicate) {
+    const std::string query = "MATCH (a:person)-[:knows]->(b:person) "
+                              "WITH a, min(b.ID) AS minId "
+                              "MATCH (a)-[:knows]->(c:person) "
+                              "WHERE c.ID = minId "
+                              "RETURN a.ID, c.fName "
+                              "ORDER BY a.ID ASC;";
+    auto plan = getRoot(query);
+    auto* root = plan->getLastOperator().get();
+    std::vector<planner::LogicalOperator*> joins;
+    collectOperators(root, planner::LogicalOperatorType::HASH_JOIN, joins);
+    bool foundPromotedJoin = false;
+    for (auto* op : joins) {
+        auto& join = op->constCast<planner::LogicalHashJoin>();
+        if (join.getJoinType() == common::JoinType::INNER && join.getJoinConditions().size() >= 2) {
+            foundPromotedJoin = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(foundPromotedJoin);
+
+    auto optResult = conn->query(query);
+    ASSERT_TRUE(optResult->isSuccess()) << optResult->getErrorMessage();
+    auto optRows = TestHelper::convertResultToString(*optResult);
+    ASSERT_TRUE(conn->query("CALL enable_plan_optimizer=false;")->isSuccess());
+    auto unoptResult = conn->query(query);
+    ASSERT_TRUE(unoptResult->isSuccess()) << unoptResult->getErrorMessage();
+    auto unoptRows = TestHelper::convertResultToString(*unoptResult);
+    ASSERT_TRUE(conn->query("CALL enable_plan_optimizer=true;")->isSuccess());
+    EXPECT_EQ(optRows, unoptRows);
+}
+
 TEST_F(OptimizerTest, LookupJoinDiscountsLargeFilteredOuter) {
     for (auto stmt :
         {

@@ -158,7 +158,10 @@ binder::expression_vector LogicalHashJoin::getJoinNodeIDs() const {
 binder::expression_vector LogicalHashJoin::getJoinNodeIDs(
     const std::vector<join_condition_t>& joinConditions) {
     binder::expression_vector result;
-    for (auto& [probeKey, _] : joinConditions) {
+    for (auto& [probeKey, buildKey] : joinConditions) {
+        if (probeKey->getUniqueName() != buildKey->getUniqueName()) {
+            continue;
+        }
         if (probeKey->expressionType != ExpressionType::PROPERTY) {
             continue;
         }

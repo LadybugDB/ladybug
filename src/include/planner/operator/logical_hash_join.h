@@ -38,6 +38,9 @@ public:
         const std::vector<join_condition_t>& joinConditions);
 
     const std::vector<join_condition_t>& getJoinConditions() const { return joinConditions; }
+    void addJoinCondition(join_condition_t condition) {
+        joinConditions.push_back(std::move(condition));
+    }
     common::JoinType getJoinType() const { return joinType; }
     bool hasMark() const { return mark != nullptr; }
     std::shared_ptr<binder::Expression> getMark() const { return mark; }
