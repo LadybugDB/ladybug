@@ -64,6 +64,8 @@ public:
         lambdaRootEvaluator = std::move(evaluator);
     }
 
+    ExpressionEvaluator* getLambdaRootEvaluator() const { return lambdaRootEvaluator.get(); }
+
     void init(const processor::ResultSet& resultSet, main::ClientContext* clientContext) override;
 
     void evaluate() override;

@@ -1,9 +1,12 @@
 #include "expression_evaluator/lambda_evaluator.h"
 
+#include <algorithm>
 #include <cstring>
+#include <unordered_set>
 
 #include "binder/expression/lambda_expression.h"
 #include "common/exception/runtime.h"
+#include "expression_evaluator/case_evaluator.h"
 #include "expression_evaluator/expression_evaluator_visitor.h"
 #include "expression_evaluator/list_slice_info.h"
 #include "function/list/vector_list_functions.h"
@@ -155,16 +158,66 @@ static void gatherSlice(ValueVector& dst, const SelectionVector& dstSel, const V
     }
 }
 
+static bool containsNestedListLambda(ExpressionEvaluator* evaluator) {
+    if (evaluator == nullptr) {
+        return false;
+    }
+    if (evaluator->getEvaluatorType() == EvaluatorType::LIST_LAMBDA) {
+        return true;
+    }
+    if (evaluator->getEvaluatorType() == EvaluatorType::CASE_ELSE) {
+        auto& caseEvaluator = evaluator->constCast<CaseExpressionEvaluator>();
+        if (containsNestedListLambda(caseEvaluator.getElseEvaluator())) {
+            return true;
+        }
+        for (auto& alt : caseEvaluator.getAlternativeEvaluators()) {
+            if (containsNestedListLambda(alt.whenEvaluator.get()) ||
+                containsNestedListLambda(alt.thenEvaluator.get())) {
+                return true;
+            }
+        }
+        return false;
+    }
+    for (auto& child : evaluator->getChildren()) {
+        if (containsNestedListLambda(child.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ListLambdaEvaluator::init(const ResultSet& resultSet, ClientContext* clientContext) {
     for (auto& child : children) {
         child->init(resultSet, clientContext);
     }
     DASSERT(children.size() == 1);
     auto listInputVector = children[0]->resultVector.get();
-    // Find all param in lambda, e.g. find x in x->x+1
+    // Find params belonging to this lambda level, e.g. find x in x->x+1. The collector
+    // also descends into nested lambdas so outer levels see their variables used inside
+    // (e.g. `n` in `all(n ... single(m ... m = n))`); filter by this lambda's var names
+    // so each level only binds its own variables and leaves outer ones to their owner.
+    // Nested lambdas init afterwards and bind only their own names.
+    const auto& paramNames = getExpression()
+                                 ->getChild(1)
+                                 ->constCast<binder::LambdaExpression>()
+                                 .getParsedLambdaExpr()
+                                 ->constCast<parser::ParsedLambdaExpression>()
+                                 .getVarNames();
     auto collector = LambdaParamEvaluatorCollector();
     collector.visit(lambdaRootEvaluator.get());
     auto evaluators = collector.getEvaluators();
+    std::unordered_set<ExpressionEvaluator*> seen;
+    std::vector<ExpressionEvaluator*> ownedEvaluators;
+    for (auto* evaluator : evaluators) {
+        if (!seen.insert(evaluator).second) {
+            continue;
+        }
+        auto paramName = evaluator->ptrCast<LambdaParamEvaluator>()->getVarName();
+        if (std::find(paramNames.begin(), paramNames.end(), paramName) != paramNames.end()) {
+            ownedEvaluators.push_back(evaluator);
+        }
+    }
+    evaluators = std::move(ownedEvaluators);
     auto lambdaVarState = std::make_shared<DataChunkState>();
     memoryManager = MemoryManager::Get(*clientContext);
     const auto& elementType = ListType::getChildType(listInputVector->dataType);
@@ -199,12 +252,27 @@ void ListLambdaEvaluator::evaluateInternal() {
             ListVector::getDataVectorSize(inputVector));
     }
     ListSliceInfo sliceInfo{inputVector};
+    const bool hasNestedLambda = containsNestedListLambda(lambdaRootEvaluator.get());
+    if (hasNestedLambda) {
+        // A nested list lambda must observe each outer element separately: evaluating the
+        // whole outer slice at once would compare the inner and outer slices element-wise
+        // instead of evaluating the inner lambda once per outer element (e.g.
+        // `all(n ... single(m ... m = n))` would see [a=a, b=b] rather than per-n
+        // [a=a, b=a] and [a=b, b=b]). Single-element slices keep the vectorized fast
+        // path for the common non-nested case while remaining correct when nested.
+        sliceInfo.setMaxSliceSize(1);
+    }
     bindData.sliceInfo = &sliceInfo;
     auto selVectors = SelectionVector::fromValueVectors(params);
     do {
         sliceInfo.nextSlice();
         if (sliceParamVector != nullptr) {
             copySliceToParamVector(sliceInfo, *inputVector);
+            if (hasNestedLambda && sliceInfo.getSliceSize() == 1) {
+                // Present the single outer element as a scalar so the inner lambda
+                // broadcasts it across all of its own elements (m=n with n flat).
+                sliceParamVector->state->setToFlat();
+            }
         }
         execFunc(params, selVectors, *resultVector, resultVector->getSelVectorPtr(), &bindData);
     } while (!sliceInfo.done());
