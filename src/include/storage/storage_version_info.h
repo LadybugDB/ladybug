@@ -94,8 +94,7 @@ struct StorageVersionInfo {
                storageVersion == STORAGE_VERSION_48 || storageVersion == STORAGE_VERSION_49 ||
                storageVersion == STORAGE_VERSION_50 || storageVersion == STORAGE_VERSION_51 ||
                storageVersion == STORAGE_VERSION_52 || storageVersion == STORAGE_VERSION_53 ||
-               storageVersion == STORAGE_VERSION_54 ||
-               storageVersion == getStorageVersion();
+               storageVersion == STORAGE_VERSION_54 || storageVersion == getStorageVersion();
     }
 
     static constexpr const char* MAGIC_BYTES = "LBUG";
