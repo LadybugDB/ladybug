@@ -16,9 +16,48 @@ using namespace lbug::binder;
 namespace lbug {
 namespace function {
 
-// `x IN list` is parsed into list_contains, so this also defines IN over a list: a NULL element
-// never matches, and a list without a match is false even if it holds NULLs, not NULL as SQL's
-// three-valued IN would give. DuckDB's list_contains behaves the same way.
+// `x IN list` is parsed into list_contains, so this also defines IN over a list.
+// Under openCypher three-valued logic, `x IN list` is `x = v1 OR x = v2 ...`: a NULL member
+// never matches, but a list without a match is NULL (not false) when any member is NULL.
+// (DuckDB's list_contains instead returns false when no member matches even with NULLs.)
+static bool listHasNullMember(common::list_entry_t& list, common::ValueVector& listVector) {
+    auto* dataVector = common::ListVector::getDataVector(&listVector);
+    for (auto i = 0u; i < list.size; ++i) {
+        if (dataVector->isNull(list.offset + i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// After the membership scan below leaves `false` where no non-NULL member matched, convert
+// to NULL when the list holds a NULL member (and neither the list nor the element itself
+// is NULL, in which case the executor already nulled the result).
+static void fixFalseToNullForNullMembers(
+    const std::vector<std::shared_ptr<common::ValueVector>>& params,
+    const std::vector<common::SelectionVector*>& paramSelVectors, common::ValueVector& result,
+    common::SelectionVector* resultSelVector) {
+    auto& listVector = *params[0];
+    const bool listFlat = listVector.state->isFlat();
+    const bool elemFlat = params[1]->state->isFlat();
+    const auto numRows =
+        listFlat ? paramSelVectors[1]->getSelSize() : paramSelVectors[0]->getSelSize();
+    for (common::sel_t i = 0; i < numRows; ++i) {
+        const auto lPos = (*paramSelVectors[0])[listFlat ? 0 : i];
+        const auto resPos = (*resultSelVector)[listFlat && elemFlat ? 0 : i];
+        if (result.isNull(resPos) || result.getValue<uint8_t>(resPos)) {
+            continue;
+        }
+        if (listVector.isNull(lPos)) {
+            continue;
+        }
+        auto list = listVector.getValue<common::list_entry_t>(lPos);
+        if (listHasNullMember(list, listVector)) {
+            result.setNull(resPos, true);
+        }
+    }
+}
+
 struct ListContains {
     template<typename T>
     static void operation(common::list_entry_t& list, T& element, uint8_t& result,
@@ -27,6 +66,15 @@ struct ListContains {
         int64_t pos = 0;
         ListPosition::operation(list, element, pos, listVector, elementVector, resultVector);
         result = (pos != 0);
+    }
+
+    template<typename T>
+    static void exec(const std::vector<std::shared_ptr<common::ValueVector>>& params,
+        const std::vector<common::SelectionVector*>& paramSelVectors, common::ValueVector& result,
+        common::SelectionVector* resultSelVector, void* dataPtr) {
+        ScalarFunction::BinaryExecListStructFunction<common::list_entry_t, T, uint8_t,
+            ListContains>(params, paramSelVectors, result, resultSelVector, dataPtr);
+        fixFalseToNullForNullMembers(params, paramSelVectors, result, resultSelVector);
     }
 };
 
@@ -190,10 +238,12 @@ struct ListContainsConstantList {
             ScalarFunction::BinaryExecWithBindData<list_entry_t, T, uint8_t,
                 ListContainsConstantList>(params, paramSelVectors, result, resultSelVector,
                 dataPtr);
+            fixFalseToNullForNullMembers(params, paramSelVectors, result, resultSelVector);
             return;
         }
         ScalarFunction::BinaryExecListStructFunction<list_entry_t, T, uint8_t, ListContains>(params,
             paramSelVectors, result, resultSelVector, dataPtr);
+        fixFalseToNullForNullMembers(params, paramSelVectors, result, resultSelVector);
     }
 
     // Mirrors exec: select gets no selection vectors, so the executors read the vectors' states.
@@ -281,10 +331,12 @@ struct ListContainsFlatList {
             ScalarFunction::BinaryExecWithBindData<list_entry_t, T, uint8_t,
                 ListContainsConstantList>(params, paramSelVectors, result, resultSelVector,
                 dataPtr);
+            fixFalseToNullForNullMembers(params, paramSelVectors, result, resultSelVector);
             return;
         }
         ScalarFunction::BinaryExecListStructFunction<list_entry_t, T, uint8_t, ListContains>(params,
             paramSelVectors, result, resultSelVector, dataPtr);
+        fixFalseToNullForNullMembers(params, paramSelVectors, result, resultSelVector);
     }
 
     template<KeyedListElement T>
@@ -368,8 +420,7 @@ static std::unique_ptr<FunctionBindData> bindFunc(const ScalarBindFuncInput& inp
             }
             return;
         }
-        scalarFunction->execFunc =
-            ScalarFunction::BinaryExecListStructFunction<list_entry_t, T, uint8_t, ListContains>;
+        scalarFunction->execFunc = ListContains::exec<T>;
     });
     if (useKeys) {
         return std::make_unique<ListContainsBindData>(std::move(paramTypes), LogicalType::BOOL());
