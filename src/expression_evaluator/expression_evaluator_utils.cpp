@@ -2,6 +2,7 @@
 
 #include "binder/expression/case_expression.h"
 #include "binder/expression/literal_expression.h"
+#include "common/exception/runtime.h"
 #include "common/types/value/nested.h"
 #include "common/types/value/value.h"
 #include "planner/operator/schema.h"
@@ -111,7 +112,12 @@ static Value getConstantValue(const ExpressionEvaluator& evaluator) {
 std::optional<Value> ExpressionEvaluatorUtils::tryEvaluateConstantExpression(
     std::shared_ptr<binder::Expression> expression, main::ClientContext* clientContext) {
     ResultSet emptyResultSet{0};
-    auto evaluator = evaluateConstant(expression, clientContext, emptyResultSet);
+    std::unique_ptr<ExpressionEvaluator> evaluator;
+    try {
+        evaluator = evaluateConstant(expression, clientContext, emptyResultSet);
+    } catch (const RuntimeException&) {
+        return std::nullopt;
+    }
     const auto numValues = getNumNestedValues(*evaluator->resultVector);
     if (!numValues ||
         (*numValues > MAX_FOLDED_NESTED_VALUES && *numValues > getExpressionSize(*expression))) {

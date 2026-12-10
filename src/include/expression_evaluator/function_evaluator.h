@@ -29,9 +29,17 @@ protected:
     void runExecFunc(void* dataPtr = nullptr);
 
 private:
+    bool isShortCircuitBoolean() const;
+    void evaluateShortCircuitBoolean(main::ClientContext* ctx);
+    bool selectShortCircuitBoolean(common::SelectionVector& selVector);
+
+private:
     std::vector<std::shared_ptr<common::ValueVector>> parameters;
     std::unique_ptr<function::ScalarFunction> function;
     std::unique_ptr<function::FunctionBindData> bindData;
+    // Scratch storage allocated only for short-circuit boolean (AND / OR) evaluators.
+    std::unique_ptr<common::SelectionVector> rhsMask;
+    std::vector<common::DataChunkState*> branchStatesScratch;
 };
 
 } // namespace evaluator
