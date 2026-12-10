@@ -713,10 +713,10 @@ Binder exception: Cannot compare INT64 and STRUCT(a INT64) in list_contains func
 
 -STATEMENT RETURN 1 IN [null]
 ---- 1
-False
+
 -STATEMENT RETURN 0 IN [null]
 ---- 1
-False
+
 -STATEMENT RETURN list_position([null, 0], 0)
 ---- 1
 2
@@ -725,10 +725,10 @@ False
 
 -STATEMENT RETURN '' IN ['a', null]
 ---- 1
-False
+
 -STATEMENT RETURN false IN [true, null]
 ---- 1
-False
+
 -STATEMENT RETURN array_position([null, 0], 0)
 ---- 1
 2
@@ -800,9 +800,9 @@ True
 9
 -STATEMENT MATCH (a:person) WHERE a.ID < 4 RETURN a.ID, a.age IN [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 30, NULL] ORDER BY a.ID
 ---- 3
-0|False
+0|
 2|True
-3|False
+3|
 -STATEMENT RETURN CAST(NULL AS INT64) IN range(0, 20)
 ---- 1
 
