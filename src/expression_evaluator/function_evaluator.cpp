@@ -143,6 +143,7 @@ void FunctionExpressionEvaluator::evaluateShortCircuitBoolean(ClientContext* ctx
 
 bool FunctionExpressionEvaluator::selectShortCircuitBoolean(SelectionVector& selVector) {
     const bool isAnd = expression->expressionType == ExpressionType::AND;
+    const bool shortCircuitValue = !isAnd;
     auto* leftEval = children[0].get();
     auto* rightEval = children[1].get();
     leftEval->evaluate();
@@ -152,21 +153,20 @@ bool FunctionExpressionEvaluator::selectShortCircuitBoolean(SelectionVector& sel
 
     if (leftFlat) {
         const auto lPos = leftVec->state->getSelVector()[0];
-        const bool leftTrue = !leftVec->isNull(lPos) && leftVec->getValue<bool>(lPos);
-        if (isAnd) {
-            if (!leftTrue) {
+        // Only non-NULL FALSE dominates AND, and only non-NULL TRUE dominates OR.
+        // NULL rows still evaluate the right operand so errors propagate consistently with
+        // three-valued logic (NULL AND error = error).
+        if (!leftVec->isNull(lPos) && leftVec->getValue<bool>(lPos) == shortCircuitValue) {
+            if (isAnd) {
                 if (!rightFlat) {
                     selVector.setSelSize(0);
                 }
                 return false;
             }
-        } else {
-            if (leftTrue) {
-                if (rightFlat) {
-                    return true;
-                }
-                return copyAllPositions(rightEval->resultVector->state->getSelVector(), selVector);
+            if (rightFlat) {
+                return true;
             }
+            return copyAllPositions(rightEval->resultVector->state->getSelVector(), selVector);
         }
         rightEval->evaluate();
         return function->selectFunc(parameters, selVector, bindData.get());
@@ -177,17 +177,24 @@ bool FunctionExpressionEvaluator::selectShortCircuitBoolean(SelectionVector& sel
     if (rightFlat) {
         auto outBuf = selVector.getMutableBuffer();
         sel_t numTrue = 0;
+        bool hasNull = false;
         for (auto i = 0u; i < fullSelSize; ++i) {
             const auto pos = leftSel[i];
+            const bool isNull = leftVec->isNull(pos);
+            hasNull |= isNull;
             outBuf[numTrue] = pos;
-            numTrue += (!leftVec->isNull(pos) && leftVec->getValue<bool>(pos));
+            numTrue += (!isNull && leftVec->getValue<bool>(pos));
         }
         if (isAnd) {
-            if (numTrue == 0) {
+            if (numTrue == 0 && !hasNull) {
                 selVector.setSelSize(0);
                 return false;
             }
             rightEval->evaluate();
+            if (numTrue == 0) {
+                selVector.setSelSize(0);
+                return false;
+            }
             auto* rightVec = rightEval->resultVector.get();
             const auto rPos = rightVec->state->getSelVector()[0];
             if (rightVec->isNull(rPos) || !rightVec->getValue<bool>(rPos)) {
@@ -216,8 +223,7 @@ bool FunctionExpressionEvaluator::selectShortCircuitBoolean(SelectionVector& sel
     sel_t rhsCount = 0;
     for (auto i = 0u; i < fullSelSize; ++i) {
         const auto pos = leftSel[i];
-        const bool leftTrue = !leftVec->isNull(pos) && leftVec->getValue<bool>(pos);
-        if (isAnd ? leftTrue : !leftTrue) {
+        if (leftVec->isNull(pos) || leftVec->getValue<bool>(pos) != shortCircuitValue) {
             rhsBuf[rhsCount++] = pos;
         }
     }
@@ -246,7 +252,8 @@ bool FunctionExpressionEvaluator::selectShortCircuitBoolean(SelectionVector& sel
         for (auto i = 0u; i < rhsCount; ++i) {
             const auto pos = (*rhsMask)[i];
             outBuf[numSelected] = pos;
-            numSelected += (!rightVec->isNull(pos) && rightVec->getValue<bool>(pos));
+            numSelected +=
+                (!leftVec->isNull(pos) && !rightVec->isNull(pos) && rightVec->getValue<bool>(pos));
         }
     } else {
         for (auto i = 0u; i < fullSelSize; ++i) {
