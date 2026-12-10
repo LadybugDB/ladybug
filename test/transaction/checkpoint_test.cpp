@@ -6477,7 +6477,7 @@ protected:
 
     // Grants a test the lock a node group holds over its chunked groups.
     struct NodeGroupLockAccess : NodeGroup {
-        static UniqLock lockChunkedGroups(const NodeGroup& nodeGroup) {
+        static SharedMutexUniqLock lockChunkedGroups(const NodeGroup& nodeGroup) {
             return (nodeGroup.*(&NodeGroupLockAccess::chunkedGroups)).lock();
         }
     };
