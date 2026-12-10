@@ -522,7 +522,7 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitHashJoinReplace(
     if (predicateSet.isEmpty()) {
         return visitChildren(op);
     }
-    const auto& join = op->constCast<LogicalHashJoin>();
+    auto& join = op->cast<LogicalHashJoin>();
     const auto probeSchema = op->getChild(0)->getSchema();
     const auto buildSchema = op->getChild(1)->getSchema();
     PredicateSet probePSet;
@@ -565,7 +565,57 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitHashJoinReplace(
     auto buildOptimizer =
         FilterPushDownOptimizer(context, cardinalityEstimator, std::move(buildPSet));
     op->setChild(1, buildOptimizer.visitOperator(op->getChild(1)));
+    // Promote cross-side equality predicates (e.g. `message.ID = latestMessageId`) into INNER
+    // hash-join keys so the hash probe filters directly instead of materializing a larger join
+    // output and filtering afterwards.
+    bool addedJoinCondition = false;
+    if (join.getJoinType() == JoinType::INNER && !join.getMatchNullKeys() &&
+        !remainingPSet.equalityPredicates.empty()) {
+        const auto newProbeSchema = op->getChild(0)->getSchema();
+        const auto newBuildSchema = op->getChild(1)->getSchema();
+        expression_vector unpromotedEqualities;
+        for (auto& p : remainingPSet.equalityPredicates) {
+            auto left = p->getChild(0);
+            auto right = p->getChild(1);
+            std::shared_ptr<Expression> probeKey;
+            std::shared_ptr<Expression> buildKey;
+            if (newProbeSchema->isExpressionInScope(*left) &&
+                !newBuildSchema->isExpressionInScope(*left) &&
+                newBuildSchema->isExpressionInScope(*right) &&
+                !newProbeSchema->isExpressionInScope(*right)) {
+                probeKey = left;
+                buildKey = right;
+            } else if (newProbeSchema->isExpressionInScope(*right) &&
+                       !newBuildSchema->isExpressionInScope(*right) &&
+                       newBuildSchema->isExpressionInScope(*left) &&
+                       !newProbeSchema->isExpressionInScope(*left)) {
+                probeKey = right;
+                buildKey = left;
+            }
+            if (probeKey != nullptr && probeKey->dataType == buildKey->dataType &&
+                !LogicalTypeUtils::isNested(probeKey->dataType)) {
+                bool duplicate = false;
+                for (const auto& [existingProbe, existingBuild] : join.getJoinConditions()) {
+                    if (*existingProbe == *probeKey && *existingBuild == *buildKey) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    join.addJoinCondition({std::move(probeKey), std::move(buildKey)});
+                    addedJoinCondition = true;
+                }
+            } else {
+                unpromotedEqualities.push_back(p);
+            }
+        }
+        remainingPSet.equalityPredicates = std::move(unpromotedEqualities);
+    }
     op->computeFlatSchema();
+    if (addedJoinCondition && cardinalityEstimator != nullptr) {
+        op->setCardinality(cardinalityEstimator->estimateHashJoin(join.getJoinConditions(),
+            join.getJoinType(), *op->getChild(0), *op->getChild(1)));
+    }
     predicateSet = std::move(remainingPSet);
     return finishPushDown(op);
 }
