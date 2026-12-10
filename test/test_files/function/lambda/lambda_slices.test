@@ -132,3 +132,33 @@ True|False|True
 -STATEMENT MATCH p = (a:Person)-[:KNOWS*1..2]->(b:Person) WHERE a.id = 1 WITH collect(p) AS ps RETURN list_sum(list_transform(ps, q -> list_sum(list_transform(nodes(q), n -> n.id))));
 ---- 1
 27
+
+-CASE CorrelatedNestedLambda
+-STATEMENT RETURN all(n IN [1, 2] WHERE single(m IN [1, 2] WHERE m = n)), all(n IN [1, 2] WHERE single(m IN [1, 2] WHERE n = m)), all(n IN [1, 1] WHERE single(m IN [1, 1] WHERE m = n)), all(n IN [1, 2] WHERE single(m IN [1, 2, 2] WHERE m = n));
+---- 1
+True|True|False|False
+-STATEMENT RETURN all(n IN [1, 2] WHERE n > 0 AND single(m IN [1, 2] WHERE n = m));
+---- 1
+True
+-STATEMENT RETURN list_transform([1, 2, 3], x -> size(list_filter([1, 2, 2, 3], y -> y = x))), list_filter([1, 2, 3], x -> single(y IN [1, 2, 2, 3] WHERE y = x));
+---- 1
+[1,2,1]|[1,3]
+-STATEMENT RETURN list_reduce([0, 1, 2, 3], (a, x) -> CASE WHEN single(y IN [1, 2, 2, 3] WHERE y = x) THEN a + x ELSE a END), list_reduce([1, 2, 3], (a, x) -> CASE WHEN any(y IN [1, 3] WHERE y = a) THEN a + x ELSE a END), list_reduce([true, false], (a, x) -> single(y IN [true, false] WHERE y = x));
+---- 1
+4|6|True
+-STATEMENT UNWIND [[1, 2], [1, 1], [], [1, null], null] AS lst RETURN lst, all(n IN lst WHERE single(m IN [1, 2, 2] WHERE m = n));
+---- 5
+[1,2]|False
+[1,1]|True
+[]|True
+[1,]|
+|
+-STATEMENT RETURN all(n IN [] WHERE single(m IN [1, 2] WHERE m = n)), any(n IN [] WHERE single(m IN [1, 2] WHERE m = n)), list_filter([], n -> single(m IN [1, 2] WHERE m = n)), list_transform([], n -> single(m IN [1, 2] WHERE m = n));
+---- 1
+True|False|[]|[]
+-STATEMENT RETURN all(n IN range(1, 2100) WHERE any(m IN [n, n + 1] WHERE m = n)), size(list_filter(range(1, 3000), n -> all(m IN [1, 2] WHERE m > 0)));
+---- 1
+True|3000
+-STATEMENT UNWIND range(1, 2100) AS i WITH i, [i, i + 1] AS l WHERE all(n IN l WHERE single(m IN [i, i + 1] WHERE m = n)) RETURN count(*);
+---- 1
+2100
