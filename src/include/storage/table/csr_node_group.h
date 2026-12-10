@@ -269,7 +269,8 @@ public:
         ColumnStats* newColumnStats) override;
 
     void checkpoint(MemoryManager& memoryManager, NodeGroupCheckpointState& state) override;
-    void reclaimStorage(PageAllocator& pageAllocator, const common::UniqLock& lock) const override;
+    void reclaimStorage(PageAllocator& pageAllocator,
+        const common::SharedMutexUniqLock& lock) const override;
     bool vacuumInMemoryUpdates(common::transaction_t horizon) override;
 
     bool isEmpty() const override { return !persistentChunkGroup && NodeGroup::isEmpty(); }
@@ -319,30 +320,33 @@ private:
     NodeGroupScanResult scanCommittedInMemRandom(const transaction::Transaction* transaction,
         const RelTableScanState& tableState, CSRNodeGroupScanState& nodeGroupScanState) const;
 
-    void captureLiveScanPin(const common::UniqLock& lock, CSRNodeGroupScanPin& pin) const;
+    void captureLiveScanPin(const common::SharedMutexUniqLock& lock,
+        CSRNodeGroupScanPin& pin) const;
     // Fill the scan pin from the oldest retained snapshot covering the transaction, or from
     // the live group when none does (including a null transaction). Parked readers thus
     // re-resolve their exact pre-checkpoint state after checkpoints they sat out.
-    void captureRoutedScanPin(const common::UniqLock& lock,
+    void captureRoutedScanPin(const common::SharedMutexUniqLock& lock,
         const transaction::Transaction* transaction, CSRNodeGroupScanPin& pin) const;
     void pruneRetainedSnapshotsNoLock(const std::vector<common::transaction_t>& openStartTSs);
     bool needsRetainedSnapshotNoLock(const std::vector<common::transaction_t>& openStartTSs) const;
-    CSRIndex& getCSRIndexForAppend(const common::UniqLock& lock);
+    CSRIndex& getCSRIndexForAppend(const common::SharedMutexUniqLock& lock);
 
-    void checkpointInMemOnly(const common::UniqLock& lock, NodeGroupCheckpointState& state);
-    void checkpointInMemAndOnDisk(const common::UniqLock& lock, NodeGroupCheckpointState& state);
+    void checkpointInMemOnly(const common::SharedMutexUniqLock& lock,
+        NodeGroupCheckpointState& state);
+    void checkpointInMemAndOnDisk(const common::SharedMutexUniqLock& lock,
+        NodeGroupCheckpointState& state);
 
-    void populateCSRLengthInMemOnly(const common::UniqLock& lock, common::offset_t numNodes,
-        const CSRNodeGroupCheckpointState& csrState);
+    void populateCSRLengthInMemOnly(const common::SharedMutexUniqLock& lock,
+        common::offset_t numNodes, const CSRNodeGroupCheckpointState& csrState);
 
-    void collectRegionChangesAndUpdateHeaderLength(const common::UniqLock& lock, CSRRegion& region,
-        const CSRNodeGroupCheckpointState& csrState) const;
-    void collectInMemRegionChangesAndUpdateHeaderLength(const common::UniqLock& lock,
+    void collectRegionChangesAndUpdateHeaderLength(const common::SharedMutexUniqLock& lock,
         CSRRegion& region, const CSRNodeGroupCheckpointState& csrState) const;
-    void collectOnDiskRegionChangesAndUpdateHeaderLength(const common::UniqLock& lock,
+    void collectInMemRegionChangesAndUpdateHeaderLength(const common::SharedMutexUniqLock& lock,
+        CSRRegion& region, const CSRNodeGroupCheckpointState& csrState) const;
+    void collectOnDiskRegionChangesAndUpdateHeaderLength(const common::SharedMutexUniqLock& lock,
         CSRRegion& region, const CSRNodeGroupCheckpointState& csrState) const;
 
-    std::vector<CSRRegion> collectLeafRegionsAndCSRLength(const common::UniqLock& lock,
+    std::vector<CSRRegion> collectLeafRegionsAndCSRLength(const common::SharedMutexUniqLock& lock,
         const CSRNodeGroupCheckpointState& csrState) const;
     void collectPersistentUpdatesInRegion(CSRRegion& region,
         const CSRNodeGroupCheckpointState& csrState) const;
@@ -357,13 +361,13 @@ private:
     static bool isWithinDensityBound(const InMemChunkedCSRHeader& header,
         const std::vector<CSRRegion>& leafRegions, const CSRRegion& region);
 
-    void checkpointColumn(const common::UniqLock& lock, common::idx_t columnIdx,
+    void checkpointColumn(const common::SharedMutexUniqLock& lock, common::idx_t columnIdx,
         const CSRNodeGroupCheckpointState& csrState, const std::vector<CSRRegion>& regions) const;
-    std::vector<ChunkCheckpointState> checkpointColumnInRegion(const common::UniqLock& lock,
-        common::column_id_t columnID, Column* column, const CSRNodeGroupCheckpointState& csrState,
-        const CSRRegion& region) const;
+    std::vector<ChunkCheckpointState> checkpointColumnInRegion(
+        const common::SharedMutexUniqLock& lock, common::column_id_t columnID, Column* column,
+        const CSRNodeGroupCheckpointState& csrState, const CSRRegion& region) const;
     void checkpointCSRHeaderColumns(const CSRNodeGroupCheckpointState& csrState) const;
-    void finalizeCheckpoint(const common::UniqLock& lock);
+    void finalizeCheckpoint(const common::SharedMutexUniqLock& lock);
 
 private:
     std::shared_ptr<ChunkedNodeGroup> persistentChunkGroup;

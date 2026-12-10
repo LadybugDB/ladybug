@@ -436,10 +436,21 @@ template bool NodeTable::lookup<false>(const Transaction* transaction,
 template<bool lock>
 bool NodeTable::lookupMultiple(Transaction* transaction, TableScanState& scanState) const {
     const auto numRowsToRead = scanState.nodeIDVector->state->getSelSize();
+    const auto& selVector = scanState.nodeIDVector->state->getSelVector();
     sel_t numRowsRead = 0;
-    for (auto i = 0u; i < numRowsToRead; i++) {
-        const auto nodeIDPos = scanState.nodeIDVector->state->getSelVector()[i];
+    sel_t runStart = 0;
+    bool hasRun = false;
+    auto flushRun = [&](sel_t runEnd) {
+        if (hasRun && runStart < runEnd) {
+            numRowsRead +=
+                scanState.nodeGroup->lookupRange(transaction, scanState, runStart, runEnd);
+        }
+        hasRun = false;
+    };
+    for (sel_t i = 0; i < numRowsToRead; i++) {
+        const auto nodeIDPos = selVector[i];
         if (scanState.nodeIDVector->isNull(nodeIDPos)) {
+            flushRun(i);
             continue;
         }
         const auto nodeOffset = scanState.nodeIDVector->readNodeOffset(nodeIDPos);
@@ -449,17 +460,19 @@ bool NodeTable::lookupMultiple(Transaction* transaction, TableScanState& scanSta
         const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(rowIdx);
         const offset_t rowIdxInGroup =
             rowIdx - StorageUtils::getStartOffsetOfNodeGroup(nodeGroupIdx);
-        if (scanState.source == source && scanState.nodeGroupIdx == nodeGroupIdx) {
-            // If the scan state is already initialized for the same source and node group, we can
-            // skip re-initialization.
-        } else {
+        if (scanState.source != source || scanState.nodeGroupIdx != nodeGroupIdx) {
+            flushRun(i);
             scanState.source = source;
             scanState.nodeGroupIdx = nodeGroupIdx;
             initScanState(transaction, scanState);
         }
+        if (!hasRun) {
+            runStart = i;
+            hasRun = true;
+        }
         scanState.rowIdxVector->setValue<row_idx_t>(nodeIDPos, rowIdxInGroup);
-        numRowsRead += scanState.nodeGroup->lookup(transaction, scanState, i);
     }
+    flushRun(numRowsToRead);
     return numRowsRead == numRowsToRead;
 }
 

@@ -118,7 +118,7 @@ public:
         auto lock = nodeGroups.lock();
         return stats.copy();
     }
-    TableStats getStats(const common::UniqLock& lock) const {
+    TableStats getStats(const common::SharedMutexUniqLock& lock) const {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         return stats.copy();

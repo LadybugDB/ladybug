@@ -567,6 +567,44 @@ bool ChunkedNodeGroup::lookup(const Transaction* transaction, const TableScanSta
     return true;
 }
 
+sel_t ChunkedNodeGroup::lookupRange(const Transaction* transaction, const TableScanState& state,
+    const NodeGroupScanState& nodeGroupScanState, sel_t startInSel, sel_t endInSel) const {
+    std::shared_lock lck{chunksMtx};
+    const auto& rowIdxSelVec = state.rowIdxVector->state->getSelVector();
+    sel_t numTuplesFound = 0;
+    for (auto posInOutput = startInSel; posInOutput < endInSel; ++posInOutput) {
+        const auto rowPos = rowIdxSelVec[posInOutput];
+        const auto rowIdxInChunk = state.rowIdxVector->getValue<row_idx_t>(rowPos) - startRowIdx;
+        DASSERT(rowIdxInChunk + 1 <= numRows);
+        const bool hasValuesToRead = versionInfo ?
+                                         versionInfo->isSelected(transaction->getStartTS(),
+                                             transaction->getID(), rowIdxInChunk) :
+                                         true;
+        if (!hasValuesToRead) {
+            continue;
+        }
+        for (auto i = 0u; i < state.columnIDs.size(); i++) {
+            const auto columnID = state.columnIDs[i];
+            if (columnID == INVALID_COLUMN_ID) {
+                state.outputVectors[i]->setNull(
+                    state.outputVectors[i]->state->getSelVector()[posInOutput], true);
+                continue;
+            }
+            if (columnID == ROW_IDX_COLUMN_ID) {
+                state.rowIdxVector->setValue<row_idx_t>(rowPos, rowIdxInChunk + startRowIdx);
+                continue;
+            }
+            DASSERT(columnID < chunks.size());
+            DASSERT(i < nodeGroupScanState.chunkStates.size());
+            chunks[columnID]->lookup(transaction, nodeGroupScanState.chunkStates[i], rowIdxInChunk,
+                *state.outputVectors[i],
+                state.outputVectors[i]->state->getSelVector()[posInOutput]);
+        }
+        ++numTuplesFound;
+    }
+    return numTuplesFound;
+}
+
 void ChunkedNodeGroup::update(const Transaction* transaction, row_idx_t rowIdxInChunk,
     column_id_t columnID, const ValueVector& propertyVector) {
     getColumnChunk(columnID).update(transaction, rowIdxInChunk, propertyVector);

@@ -178,7 +178,7 @@ static void initializeScanStateForChunkedGroup(const TableScanState& state,
     }
 }
 
-void NodeGroup::initializeScanState(const Transaction*, const UniqLock& lock,
+void NodeGroup::initializeScanState(const Transaction*, const SharedMutexUniqLock& lock,
     TableScanState& state) const {
     auto& nodeGroupScanState = *state.nodeGroupScanState;
     nodeGroupScanState.chunkedGroupIdx = 0;
@@ -200,7 +200,20 @@ void NodeGroup::initializeScanState(const Transaction*, const UniqLock& lock,
 // the checkpoint still holds the old chunked group index and the old metadata (page ranges,
 // compression metadata, dictionary sizes), so re-initialize it against the checkpointed group.
 // Row indices within the node group are stable across a checkpoint, so nextRowToScan is kept.
-void NodeGroup::refreshScanStateIfCheckpointed(const UniqLock& lock,
+void NodeGroup::refreshScanStateIfCheckpointed(const SharedMutexUniqLock& lock,
+    const TableScanState& state) const {
+    auto& nodeGroupScanState = *state.nodeGroupScanState;
+    if (nodeGroupScanState.numCheckpoints == numCheckpoints) {
+        return;
+    }
+    nodeGroupScanState.numCheckpoints = numCheckpoints;
+    nodeGroupScanState.chunkedGroupIdx = 0;
+    if (const auto* firstChunkedGroup = chunkedGroups.getFirstGroup(lock)) {
+        initializeScanStateForChunkedGroup(state, firstChunkedGroup);
+    }
+}
+
+void NodeGroup::refreshScanStateIfCheckpointed(const SharedLock& lock,
     const TableScanState& state) const {
     auto& nodeGroupScanState = *state.nodeGroupScanState;
     if (nodeGroupScanState.numCheckpoints == numCheckpoints) {
@@ -324,8 +337,9 @@ NodeGroupScanResult NodeGroup::scan(Transaction* transaction, TableScanState& st
     return scanResult;
 }
 
-NodeGroupScanResult NodeGroup::scanInternal(const UniqLock& lock, Transaction* transaction,
-    TableScanState& state, offset_t startOffsetInGroup, offset_t numRowsToScan) const {
+NodeGroupScanResult NodeGroup::scanInternal(const SharedMutexUniqLock& lock,
+    Transaction* transaction, TableScanState& state, offset_t startOffsetInGroup,
+    offset_t numRowsToScan) const {
     // Only meant for scanning once
     DASSERT(numRowsToScan <= DEFAULT_VECTOR_CAPACITY);
 
@@ -365,7 +379,7 @@ NodeGroupScanResult NodeGroup::scanInternal(const UniqLock& lock, Transaction* t
     return NodeGroupScanResult{startOffsetInGroup, numRowsScanned};
 }
 
-bool NodeGroup::lookup(const UniqLock& lock, const Transaction* transaction,
+bool NodeGroup::lookup(const SharedMutexUniqLock& lock, const Transaction* transaction,
     const TableScanState& state, sel_t posInSel) const {
     auto& nodeGroupScanState = *state.nodeGroupScanState;
     const auto pos = state.rowIdxVector->state->getSelVector().getSelectedPositions()[posInSel];
@@ -378,7 +392,7 @@ bool NodeGroup::lookup(const UniqLock& lock, const Transaction* transaction,
         posInSel);
 }
 
-bool NodeGroup::lookupMultiple(const UniqLock& lock, const Transaction* transaction,
+bool NodeGroup::lookupMultiple(const SharedMutexUniqLock& lock, const Transaction* transaction,
     const TableScanState& state) const {
     refreshScanStateIfCheckpointed(lock, state);
     idx_t numTuplesFound = 0;
@@ -398,14 +412,55 @@ bool NodeGroup::lookupMultiple(const UniqLock& lock, const Transaction* transact
 
 bool NodeGroup::lookup(const Transaction* transaction, const TableScanState& state,
     sel_t posInSel) const {
-    const auto lock = chunkedGroups.lock();
+    const auto lock = chunkedGroups.sharedLock();
     refreshScanStateIfCheckpointed(lock, state);
-    return lookup(lock, transaction, state, posInSel);
+    auto& nodeGroupScanState = *state.nodeGroupScanState;
+    const auto pos = state.rowIdxVector->state->getSelVector().getSelectedPositions()[posInSel];
+    DASSERT(!state.rowIdxVector->isNull(pos));
+    const auto rowIdx = state.rowIdxVector->getValue<row_idx_t>(pos);
+    const ChunkedNodeGroup* chunkedGroupToScan = findChunkedGroupFromRowIdx(lock, rowIdx);
+    DASSERT(chunkedGroupToScan);
+    const auto rowIdxInChunkedGroup = rowIdx - chunkedGroupToScan->getStartRowIdx();
+    return chunkedGroupToScan->lookup(transaction, state, nodeGroupScanState, rowIdxInChunkedGroup,
+        posInSel);
 }
 
 bool NodeGroup::lookupMultiple(const Transaction* transaction, const TableScanState& state) const {
-    const auto lock = chunkedGroups.lock();
-    return lookupMultiple(lock, transaction, state);
+    const auto numRows = state.rowIdxVector->state->getSelVector().getSelSize();
+    return lookupRange(transaction, state, 0, numRows) == numRows;
+}
+
+sel_t NodeGroup::lookupRange(const Transaction* transaction, const TableScanState& state,
+    sel_t startInSel, sel_t endInSel) const {
+    const auto lock = chunkedGroups.sharedLock();
+    refreshScanStateIfCheckpointed(lock, state);
+    auto& nodeGroupScanState = *state.nodeGroupScanState;
+    const auto& selVec = state.rowIdxVector->state->getSelVector();
+    sel_t numTuplesFound = 0;
+    sel_t i = startInSel;
+    while (i < endInSel) {
+        const auto firstPos = selVec[i];
+        DASSERT(!state.rowIdxVector->isNull(firstPos));
+        const auto firstRowIdx = state.rowIdxVector->getValue<row_idx_t>(firstPos);
+        const ChunkedNodeGroup* chunkedGroup = findChunkedGroupFromRowIdx(lock, firstRowIdx);
+        DASSERT(chunkedGroup);
+        const auto chunkStart = chunkedGroup->getStartRowIdx();
+        const auto chunkEnd = chunkStart + chunkedGroup->getNumRows();
+        sel_t runEnd = i + 1;
+        while (runEnd < endInSel) {
+            const auto pos = selVec[runEnd];
+            DASSERT(!state.rowIdxVector->isNull(pos));
+            const auto rowIdx = state.rowIdxVector->getValue<row_idx_t>(pos);
+            if (rowIdx < chunkStart || rowIdx >= chunkEnd) {
+                break;
+            }
+            ++runEnd;
+        }
+        numTuplesFound +=
+            chunkedGroup->lookupRange(transaction, state, nodeGroupScanState, i, runEnd);
+        i = runEnd;
+    }
+    return numTuplesFound;
 }
 
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
@@ -514,7 +569,8 @@ void NodeGroup::reclaimStorage(PageAllocator& pageAllocator) const {
     reclaimStorage(pageAllocator, chunkedGroups.lock());
 }
 
-void NodeGroup::reclaimStorage(PageAllocator& pageAllocator, const UniqLock& lock) const {
+void NodeGroup::reclaimStorage(PageAllocator& pageAllocator,
+    const SharedMutexUniqLock& lock) const {
     for (auto& chunkedGroup : chunkedGroups.getAllGroups(lock)) {
         chunkedGroup->reclaimStorage(pageAllocator);
     }
@@ -590,7 +646,7 @@ void NodeGroup::checkpointDataTypesNoLock(const NodeGroupCheckpointState& state)
 
 void NodeGroup::scanCommittedUpdatesForColumn(
     std::vector<ChunkCheckpointState>& chunkCheckpointStates, MemoryManager& memoryManager,
-    const UniqLock& lock, column_id_t columnID, const Column* column,
+    const SharedMutexUniqLock& lock, column_id_t columnID, const Column* column,
     const Transaction* transaction) const {
     auto updateSegmentScanner =
         LazySegmentScanner(memoryManager, column->getDataType().copy(), enableCompression);
@@ -613,7 +669,7 @@ void NodeGroup::scanCommittedUpdatesForColumn(
 }
 
 std::unique_ptr<ChunkedNodeGroup> NodeGroup::checkpointInMemAndOnDisk(MemoryManager& memoryManager,
-    const UniqLock& lock, NodeGroupCheckpointState& state) const {
+    const SharedMutexUniqLock& lock, NodeGroupCheckpointState& state) const {
     const auto* txn = state.transaction ? state.transaction : &DUMMY_CHECKPOINT_TRANSACTION;
     const auto firstGroup = chunkedGroups.getFirstGroup(lock);
     // Bounded pure-append path (gh-1678): appends beyond existing data with no
@@ -795,7 +851,7 @@ std::unique_ptr<ChunkedNodeGroup> NodeGroup::checkpointInMemAndOnDisk(MemoryMana
 }
 
 std::unique_ptr<ChunkedNodeGroup> NodeGroup::checkpointInMemOnly(MemoryManager& memoryManager,
-    const UniqLock& lock, const NodeGroupCheckpointState& state) const {
+    const SharedMutexUniqLock& lock, const NodeGroupCheckpointState& state) const {
     const auto* txn = state.transaction ? state.transaction : &DUMMY_CHECKPOINT_TRANSACTION;
     // Flush insertChunkedGroup to persistent one.
     std::vector<const Column*> columnPtrs;
@@ -903,7 +959,7 @@ std::unique_ptr<ChunkedNodeGroup> NodeGroup::checkpointInMemOnly(MemoryManager& 
     return insertChunkedGroup->flush(txn, state.pageAllocator);
 }
 
-std::unique_ptr<VersionInfo> NodeGroup::checkpointVersionInfo(const UniqLock& lock,
+std::unique_ptr<VersionInfo> NodeGroup::checkpointVersionInfo(const SharedMutexUniqLock& lock,
     const Transaction* transaction, transaction_t retentionHorizon) const {
     auto checkpointVersionInfo = std::make_unique<VersionInfo>();
     // The merge below keeps every source row (identity-concat in group order), so source
@@ -940,7 +996,8 @@ std::unique_ptr<VersionInfo> NodeGroup::checkpointVersionInfo(const UniqLock& lo
     return checkpointVersionInfo;
 }
 
-bool NodeGroup::hasRetainedUpdateNodes(const UniqLock& lock, transaction_t horizon) const {
+bool NodeGroup::hasRetainedUpdateNodes(const SharedMutexUniqLock& lock,
+    transaction_t horizon) const {
     for (auto& chunkedGroup : chunkedGroups.getAllGroups(lock)) {
         for (auto columnID = 0u; columnID < chunkedGroup->getNumColumns(); columnID++) {
             if (chunkedGroup->getColumnChunk(columnID).hasRetainedUpdates(horizon)) {
@@ -952,8 +1009,8 @@ bool NodeGroup::hasRetainedUpdateNodes(const UniqLock& lock, transaction_t horiz
 }
 
 std::vector<UpdateRetentionCapture> NodeGroup::capturePersistentUpdateRetention(
-    const UniqLock& lock, MemoryManager& memoryManager, const NodeGroupCheckpointState& state,
-    transaction_t horizon) const {
+    const SharedMutexUniqLock& lock, MemoryManager& memoryManager,
+    const NodeGroupCheckpointState& state, transaction_t horizon) const {
     // Captures are indexed by column ID so the apply phase can address moved chunks, which
     // hold only the checkpointed column subset.
     const auto* firstGroup = chunkedGroups.getFirstGroup(lock);
@@ -996,10 +1053,10 @@ std::vector<UpdateRetentionCapture> NodeGroup::capturePersistentUpdateRetention(
     return byColumn;
 }
 
-void NodeGroup::applyRetainedUpdates(const UniqLock& lock, ChunkedNodeGroup& checkpointedGroup,
-    const NodeGroupCheckpointState& state, transaction_t horizon,
-    std::vector<UpdateRetentionCapture>&& persistentCaptures, bool hadPersistentData,
-    row_idx_t numPersistentRows) const {
+void NodeGroup::applyRetainedUpdates(const SharedMutexUniqLock& lock,
+    ChunkedNodeGroup& checkpointedGroup, const NodeGroupCheckpointState& state,
+    transaction_t horizon, std::vector<UpdateRetentionCapture>&& persistentCaptures,
+    bool hadPersistentData, row_idx_t numPersistentRows) const {
     if (hadPersistentData) {
         for (auto i = 0u; i < state.columnIDs.size(); i++) {
             const auto columnID = state.columnIDs[i];
@@ -1115,7 +1172,16 @@ std::pair<idx_t, row_idx_t> NodeGroup::findChunkedGroupIdxFromRowIdxNoLock(row_i
     return {chunkedGroupIdx, rowIdxInChunk};
 }
 
-ChunkedNodeGroup* NodeGroup::findChunkedGroupFromRowIdx(const UniqLock& lock,
+ChunkedNodeGroup* NodeGroup::findChunkedGroupFromRowIdx(const SharedMutexUniqLock& lock,
+    row_idx_t rowIdx) const {
+    const auto chunkedGroupIdx = findChunkedGroupIdxFromRowIdxNoLock(rowIdx).first;
+    if (chunkedGroupIdx == INVALID_CHUNKED_GROUP_IDX) {
+        return nullptr;
+    }
+    return chunkedGroups.getGroup(lock, chunkedGroupIdx);
+}
+
+ChunkedNodeGroup* NodeGroup::findChunkedGroupFromRowIdx(const SharedLock& lock,
     row_idx_t rowIdx) const {
     const auto chunkedGroupIdx = findChunkedGroupIdxFromRowIdxNoLock(rowIdx).first;
     if (chunkedGroupIdx == INVALID_CHUNKED_GROUP_IDX) {
@@ -1125,7 +1191,7 @@ ChunkedNodeGroup* NodeGroup::findChunkedGroupFromRowIdx(const UniqLock& lock,
 }
 
 template<ResidencyState RESIDENCY_STATE>
-row_idx_t NodeGroup::getNumResidentRows(const UniqLock& lock) const {
+row_idx_t NodeGroup::getNumResidentRows(const SharedMutexUniqLock& lock) const {
     row_idx_t numResidentRows = 0u;
     for (auto& chunkedGroup : chunkedGroups.getAllGroups(lock)) {
         if (chunkedGroup->getResidencyState() == RESIDENCY_STATE) {
@@ -1137,8 +1203,9 @@ row_idx_t NodeGroup::getNumResidentRows(const UniqLock& lock) const {
 
 template<ResidencyState RESIDENCY_STATE>
 std::unique_ptr<InMemChunkedNodeGroup> NodeGroup::scanAllInsertedAndVersions(
-    MemoryManager& memoryManager, const UniqLock& lock, const std::vector<column_id_t>& columnIDs,
-    const std::vector<const Column*>& columns, const Transaction* transaction) const {
+    MemoryManager& memoryManager, const SharedMutexUniqLock& lock,
+    const std::vector<column_id_t>& columnIDs, const std::vector<const Column*>& columns,
+    const Transaction* transaction) const {
     auto numResidentRows = getNumResidentRows<RESIDENCY_STATE>(lock);
     std::vector<LogicalType> columnTypes;
     for (const auto* column : columns) {
@@ -1163,11 +1230,11 @@ std::unique_ptr<InMemChunkedNodeGroup> NodeGroup::scanAllInsertedAndVersions(
 
 template std::unique_ptr<InMemChunkedNodeGroup>
 NodeGroup::scanAllInsertedAndVersions<ResidencyState::ON_DISK>(MemoryManager& memoryManager,
-    const UniqLock& lock, const std::vector<column_id_t>& columnIDs,
+    const SharedMutexUniqLock& lock, const std::vector<column_id_t>& columnIDs,
     const std::vector<const Column*>& columns, const Transaction* transaction) const;
 template std::unique_ptr<InMemChunkedNodeGroup>
 NodeGroup::scanAllInsertedAndVersions<ResidencyState::IN_MEMORY>(MemoryManager& memoryManager,
-    const UniqLock& lock, const std::vector<column_id_t>& columnIDs,
+    const SharedMutexUniqLock& lock, const std::vector<column_id_t>& columnIDs,
     const std::vector<const Column*>& columns, const Transaction* transaction) const;
 
 bool NodeGroup::isVisible(const Transaction* transaction, row_idx_t rowIdxInGroup) const {
@@ -1248,7 +1315,7 @@ row_idx_t NodeGroup::getStartRowIdxInGroupNoLock() const {
     return chunkedGroups.getFirstGroupNoLock()->getStartRowIdx();
 }
 
-row_idx_t NodeGroup::getStartRowIdxInGroup(const common::UniqLock& lock) const {
+row_idx_t NodeGroup::getStartRowIdxInGroup(const common::SharedMutexUniqLock& lock) const {
     return chunkedGroups.getFirstGroup(lock)->getStartRowIdx();
 }
 
