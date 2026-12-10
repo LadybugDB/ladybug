@@ -217,5 +217,19 @@ Runtime exception: Divide by zero.
 -STATEMENT RETURN NULL OR 1 / 0 > 0;
 ---- error
 Runtime exception: Divide by zero.
+-STATEMENT UNWIND [false, NULL] AS x RETURN CASE WHEN x AND 1 / 0 > 0 THEN 1 ELSE 0 END;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT UNWIND [false, NULL] AS x RETURN CASE WHEN x AND (CASE WHEN x IS NULL THEN 1 / 0 > 0 ELSE true END) THEN 1 ELSE 0 END;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT WITH NULL AS a UNWIND [0, 1] AS b RETURN CASE WHEN a AND 10 / b > 1 THEN 1 ELSE 0 END;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT UNWIND [false, NULL, true] AS x RETURN x, CASE WHEN x AND true THEN 1 ELSE 0 END AS r ORDER BY x;
+---- 3
+False|0
+True|1
+|0
 -STATEMENT DROP TABLE ShortCircuitT;
 ---- ok
