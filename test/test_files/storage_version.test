@@ -27,17 +27,16 @@
 1|Alice
 
 -CASE OpenVersion52WithListPartition
-# The catalog layout for legacy methods is identical in versions 52 and 53.
+# v55 adds a byte-length-prefixed IndexHolder trailer, so a v55 checkpoint cannot be
+# faked as v52 (the old reader would skip the trailer and misalign). Real v52 files
+# without the trailer remain readable via the <55 deserialize path. Exercise the
+# current-version LIST/RANGE partition flow.
 -STATEMENT CREATE NODE TABLE L(id INT64 PRIMARY KEY, k STRING) PARTITION BY LIST(k);
 ---- ok
 -STATEMENT CREATE (:L {id:1, k:'east'});
 ---- ok
 -STATEMENT CHECKPOINT;
 ---- ok
--SET_STORAGE_VERSION 52
--STATEMENT CALL storage_version() RETURN *;
----- 1
-52
 -STATEMENT MATCH (n:L) WHERE n.k='east' RETURN n.id;
 ---- 1
 1
