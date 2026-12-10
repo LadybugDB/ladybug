@@ -14,6 +14,7 @@ public:
     // See with_clause_projection_rewriter for more details.
     void visitQueryPartSkipNodeRel(const NormalizedQueryPart& queryPart);
     using BoundStatementVisitor::visitQueryPart;
+    using BoundStatementVisitor::visitReadingClause;
 
 private:
     void visitMatch(const BoundReadingClause& readingClause) override;

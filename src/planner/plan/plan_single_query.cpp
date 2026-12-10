@@ -68,7 +68,8 @@ void Planner::planQueryPart(const NormalizedQueryPart& queryPart, bool limitFoll
     }
     // plan projection
     if (queryPart.hasProjectionBody()) {
-        planProjectionBody(queryPart.getProjectionBody(), plan);
+        planProjectionBody(queryPart.getProjectionBody(),
+            queryPart.getPostLimitLatePropertyFetches(), plan);
         if (queryPart.hasProjectionBodyPredicate()) {
             appendFilter(queryPart.getProjectionBodyPredicate(), plan);
         }
@@ -80,9 +81,9 @@ void Planner::planLatePropertyFetch(const LatePropertyFetch& fetch, LogicalPlan&
     auto nodeID = node.getInternalID();
     // Label pruning after the rewrite can leave the node without a table. The query then has no
     // rows, and a join with an empty scan plans that.
-    if (fetch.useLookup && node.getNumEntries() == 1) {
+    if (fetch.useLookup && node.getNumEntries() >= 1) {
         appendFlattens(plan.getSchema()->getGroupsPosInScope(), plan);
-        auto lookup = std::make_shared<LogicalQueryPrimaryKeyLookup>(node.getTableIDs()[0], nodeID,
+        auto lookup = std::make_shared<LogicalQueryPrimaryKeyLookup>(node.getTableIDs(), nodeID,
             fetch.properties, nodeID, plan.getSchema()->getGroupPos(*nodeID),
             plan.getLastOperator());
         lookup->computeFactorizedSchema();

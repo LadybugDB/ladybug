@@ -71,9 +71,18 @@ public:
     const std::vector<LatePropertyFetch>& getLatePropertyFetches() const {
         return latePropertyFetches;
     }
+    void setPostLimitLatePropertyFetches(std::vector<LatePropertyFetch> fetches) {
+        postLimitLatePropertyFetches = std::move(fetches);
+    }
+    const std::vector<LatePropertyFetch>& getPostLimitLatePropertyFetches() const {
+        return postLimitLatePropertyFetches;
+    }
     expression_set getLateProperties() const {
         expression_set result;
         for (auto& fetch : latePropertyFetches) {
+            result.insert(fetch.properties.begin(), fetch.properties.end());
+        }
+        for (auto& fetch : postLimitLatePropertyFetches) {
             result.insert(fetch.properties.begin(), fetch.properties.end());
         }
         return result;
@@ -85,6 +94,7 @@ private:
     std::optional<BoundProjectionBody> projectionBody;
     std::shared_ptr<Expression> projectionBodyPredicate;
     std::vector<LatePropertyFetch> latePropertyFetches;
+    std::vector<LatePropertyFetch> postLimitLatePropertyFetches;
 };
 
 } // namespace binder

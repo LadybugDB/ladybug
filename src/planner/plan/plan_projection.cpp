@@ -1,4 +1,8 @@
+#include <functional>
+
+#include "binder/expression/node_expression.h"
 #include "binder/expression_visitor.h"
+#include "binder/query/normalized_query_part.h"
 #include "binder/query/return_with_clause/bound_projection_body.h"
 #include "planner/planner.h"
 
@@ -8,6 +12,11 @@ namespace lbug {
 namespace planner {
 
 void Planner::planProjectionBody(const BoundProjectionBody* projectionBody, LogicalPlan& plan) {
+    planProjectionBody(projectionBody, {}, plan);
+}
+
+void Planner::planProjectionBody(const BoundProjectionBody* projectionBody,
+    const std::vector<binder::LatePropertyFetch>& postLimitLateFetches, LogicalPlan& plan) {
     auto expressionsToProject = projectionBody->getProjectionExpressions();
     // Seed the plan before the empty-projection check, not after.
     //
@@ -23,6 +32,66 @@ void Planner::planProjectionBody(const BoundProjectionBody* projectionBody, Logi
         appendDummyScan(plan);
     }
     if (expressionsToProject.empty()) {
+        return;
+    }
+    if (!postLimitLateFetches.empty() && projectionBody->hasOrderByExpressions() &&
+        projectionBody->hasSkipOrLimit() && !projectionBody->isDistinct() &&
+        projectionBody->getAggregateExpressions().empty()) {
+        expression_set latePropSet;
+        for (auto& fetch : postLimitLateFetches) {
+            latePropSet.insert(fetch.properties.begin(), fetch.properties.end());
+        }
+        expression_vector preOrderByExprs;
+        expression_set preOrderBySet;
+        auto addPreOrderBy = [&](const std::shared_ptr<Expression>& expr) {
+            if (preOrderBySet.insert(expr).second) {
+                preOrderByExprs.push_back(expr);
+            }
+        };
+        for (auto& expr : projectionBody->getOrderByExpressions()) {
+            addPreOrderBy(expr);
+        }
+        std::function<void(const std::shared_ptr<Expression>&)> collectDeps =
+            [&](const std::shared_ptr<Expression>& e) {
+                if (latePropSet.contains(e)) {
+                    return;
+                }
+                if (plan.getSchema()->isExpressionInScope(*e)) {
+                    addPreOrderBy(e);
+                    return;
+                }
+                for (auto& child : e->getChildren()) {
+                    collectDeps(child);
+                }
+            };
+        for (auto& expr : expressionsToProject) {
+            auto propCollector = PropertyExprCollector();
+            propCollector.visit(expr);
+            bool usesLateProp = false;
+            for (auto& p : propCollector.getPropertyExprs()) {
+                if (latePropSet.contains(p)) {
+                    usesLateProp = true;
+                    break;
+                }
+            }
+            if (!usesLateProp) {
+                addPreOrderBy(expr);
+            } else {
+                collectDeps(expr);
+            }
+        }
+        for (auto& fetch : postLimitLateFetches) {
+            addPreOrderBy(fetch.node->getInternalID());
+        }
+        appendProjection(preOrderByExprs, plan);
+        appendOrderBy(projectionBody->getOrderByExpressions(), projectionBody->getSortingOrders(),
+            plan);
+        appendMultiplicityReducer(plan);
+        appendLimit(projectionBody->getSkipNumber(), projectionBody->getLimitNumber(), plan);
+        for (auto& fetch : postLimitLateFetches) {
+            planLatePropertyFetch(fetch, plan);
+        }
+        appendProjection(expressionsToProject, plan);
         return;
     }
     auto expressionsToAggregate = projectionBody->getAggregateExpressions();

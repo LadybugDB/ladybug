@@ -13,15 +13,25 @@ public:
         std::shared_ptr<binder::Expression> nodeID, binder::expression_vector properties,
         std::shared_ptr<binder::Expression> key, f_group_pos outputGroupPos,
         std::shared_ptr<LogicalOperator> child, bool batchKeys = false)
-        : LogicalOperator{type_, std::move(child)}, tableID{tableID}, nodeID{std::move(nodeID)},
-          properties{std::move(properties)}, key{std::move(key)}, outputGroupPos{outputGroupPos},
-          batchKeys{batchKeys} {}
+        : LogicalQueryPrimaryKeyLookup{std::vector<common::table_id_t>{tableID}, std::move(nodeID),
+              std::move(properties), std::move(key), outputGroupPos, std::move(child), batchKeys} {}
+
+    LogicalQueryPrimaryKeyLookup(std::vector<common::table_id_t> tableIDs,
+        std::shared_ptr<binder::Expression> nodeID, binder::expression_vector properties,
+        std::shared_ptr<binder::Expression> key, f_group_pos outputGroupPos,
+        std::shared_ptr<LogicalOperator> child, bool batchKeys = false)
+        : LogicalOperator{type_, std::move(child)}, tableIDs{std::move(tableIDs)},
+          nodeID{std::move(nodeID)}, properties{std::move(properties)}, key{std::move(key)},
+          outputGroupPos{outputGroupPos}, batchKeys{batchKeys} {
+        DASSERT(!this->tableIDs.empty());
+    }
 
     void computeFactorizedSchema() override;
     void computeFlatSchema() override;
     std::string getExpressionsForPrinting() const override { return key->toString(); }
 
-    common::table_id_t getTableID() const { return tableID; }
+    common::table_id_t getTableID() const { return tableIDs[0]; }
+    const std::vector<common::table_id_t>& getTableIDs() const { return tableIDs; }
     const std::shared_ptr<binder::Expression>& getNodeID() const { return nodeID; }
     const binder::expression_vector& getProperties() const { return properties; }
     const std::shared_ptr<binder::Expression>& getKey() const { return key; }
@@ -38,7 +48,7 @@ public:
         bool batchKeys, const Schema& childSchema);
 
     std::unique_ptr<LogicalOperator> copy() override {
-        return make_unique<LogicalQueryPrimaryKeyLookup>(tableID, nodeID, properties, key,
+        return make_unique<LogicalQueryPrimaryKeyLookup>(tableIDs, nodeID, properties, key,
             outputGroupPos, children[0]->copy(), batchKeys);
     }
 
@@ -47,7 +57,7 @@ private:
     f_group_pos resolveOutputGroupPos() const;
 
 private:
-    common::table_id_t tableID;
+    std::vector<common::table_id_t> tableIDs;
     std::shared_ptr<binder::Expression> nodeID;
     binder::expression_vector properties;
     std::shared_ptr<binder::Expression> key;

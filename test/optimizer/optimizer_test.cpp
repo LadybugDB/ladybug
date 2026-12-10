@@ -4174,6 +4174,82 @@ TEST_F(OptimizerTest, InListIndexScanFollowsDroppedIndexes) {
     ASSERT_EQ(execute(*preparedByKey), "Filter()S(n)");
 }
 
+TEST_F(OptimizerTest, PostLimitLateMaterializationSingleLabel) {
+    const std::string query =
+        "MATCH (a:person) RETURN a.ID, a.fName ORDER BY a.age DESC, a.ID ASC LIMIT 3;";
+    auto plan = getRoot(query);
+    auto* root = plan->getLastOperator().get();
+    std::vector<planner::LogicalOperator*> lookups;
+    collectOperators(root, planner::LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP, lookups);
+    ASSERT_EQ(lookups.size(), 1u);
+    auto& lookup = lookups[0]->constCast<planner::LogicalQueryPrimaryKeyLookup>();
+    EXPECT_EQ(lookup.getTableIDs().size(), 1u);
+    EXPECT_TRUE(scansNodeProperty(lookups[0], "a", "fName"));
+    // The base scan must not scan the deferred property.
+    std::vector<planner::LogicalOperator*> scans;
+    collectOperators(root, planner::LogicalOperatorType::SCAN_NODE_TABLE, scans);
+    for (auto* scan : scans) {
+        EXPECT_FALSE(scansNodeProperty(scan, "a", "fName"));
+    }
+
+    auto optResult = conn->query(query);
+    ASSERT_TRUE(optResult->isSuccess()) << optResult->getErrorMessage();
+    auto optRows = TestHelper::convertResultToString(*optResult);
+    ASSERT_TRUE(conn->query("CALL enable_plan_optimizer=false;")->isSuccess());
+    auto unoptResult = conn->query(query);
+    ASSERT_TRUE(unoptResult->isSuccess()) << unoptResult->getErrorMessage();
+    auto unoptRows = TestHelper::convertResultToString(*unoptResult);
+    ASSERT_TRUE(conn->query("CALL enable_plan_optimizer=true;")->isSuccess());
+    EXPECT_EQ(optRows, unoptRows);
+}
+
+TEST_F(OptimizerTest, PostLimitLateMaterializationMultiLabel) {
+    const std::string query = "MATCH (n:person:organisation) "
+                              "RETURN n.ID, coalesce(n.fName, n.name) AS label "
+                              "ORDER BY n.ID ASC LIMIT 5;";
+    auto plan = getRoot(query);
+    auto* root = plan->getLastOperator().get();
+    std::vector<planner::LogicalOperator*> lookups;
+    collectOperators(root, planner::LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP, lookups);
+    ASSERT_EQ(lookups.size(), 1u);
+    auto& lookup = lookups[0]->constCast<planner::LogicalQueryPrimaryKeyLookup>();
+    EXPECT_EQ(lookup.getTableIDs().size(), 2u);
+    EXPECT_TRUE(scansNodeProperty(lookups[0], "n", "fName"));
+    EXPECT_TRUE(scansNodeProperty(lookups[0], "n", "name"));
+
+    auto optResult = conn->query(query);
+    ASSERT_TRUE(optResult->isSuccess()) << optResult->getErrorMessage();
+    auto optRows = TestHelper::convertResultToString(*optResult);
+    ASSERT_TRUE(conn->query("CALL enable_plan_optimizer=false;")->isSuccess());
+    auto unoptResult = conn->query(query);
+    ASSERT_TRUE(unoptResult->isSuccess()) << unoptResult->getErrorMessage();
+    auto unoptRows = TestHelper::convertResultToString(*unoptResult);
+    ASSERT_TRUE(conn->query("CALL enable_plan_optimizer=true;")->isSuccess());
+    EXPECT_EQ(optRows, unoptRows);
+}
+
+TEST_F(OptimizerTest, PostLimitLateMaterializationSkipsOptionalNode) {
+    const std::string query = "MATCH (a:person) OPTIONAL MATCH (a)-[:studyAt]->(o:organisation) "
+                              "RETURN a.ID, o.name ORDER BY a.ID ASC LIMIT 5;";
+    auto plan = getRoot(query);
+    auto* root = plan->getLastOperator().get();
+    std::vector<planner::LogicalOperator*> lookups;
+    collectOperators(root, planner::LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP, lookups);
+    for (auto* lookup : lookups) {
+        EXPECT_FALSE(scansNodeProperty(lookup, "o", "name"));
+    }
+
+    auto optResult = conn->query(query);
+    ASSERT_TRUE(optResult->isSuccess()) << optResult->getErrorMessage();
+    auto optRows = TestHelper::convertResultToString(*optResult);
+    ASSERT_TRUE(conn->query("CALL enable_plan_optimizer=false;")->isSuccess());
+    auto unoptResult = conn->query(query);
+    ASSERT_TRUE(unoptResult->isSuccess()) << unoptResult->getErrorMessage();
+    auto unoptRows = TestHelper::convertResultToString(*unoptResult);
+    ASSERT_TRUE(conn->query("CALL enable_plan_optimizer=true;")->isSuccess());
+    EXPECT_EQ(optRows, unoptRows);
+}
+
 TEST_F(OptimizerTest, HashJoinPromotesCrossSideEqualityPredicate) {
     const std::string query = "MATCH (a:person)-[:knows]->(b:person) "
                               "WITH a, min(b.ID) AS minId "

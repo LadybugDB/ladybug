@@ -180,6 +180,8 @@ public:
 
     // Plan projection
     void planProjectionBody(const binder::BoundProjectionBody* projectionBody, LogicalPlan& plan);
+    void planProjectionBody(const binder::BoundProjectionBody* projectionBody,
+        const std::vector<binder::LatePropertyFetch>& postLimitLateFetches, LogicalPlan& plan);
     void planAggregate(const binder::expression_vector& expressionsToAggregate,
         const binder::expression_vector& expressionsToGroupBy, LogicalPlan& plan);
     void planOrderBy(const binder::expression_vector& expressionsToProject,

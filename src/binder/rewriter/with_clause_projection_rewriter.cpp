@@ -135,9 +135,138 @@ static bool hasLimitWithinLookupCap(const BoundProjectionBody& projectionBody) {
 // the node table again. That only pays off when a later reading clause or WITH would carry the
 // properties too, so a node bound by the last reading clause before the last WITH keeps them.
 // Clauses count as written, before NormalizedQueryPartMatchRewriter merges consecutive MATCHes.
+static std::vector<LatePropertyFetch> getPostLimitLatePropertyFetches(
+    const main::ClientContext& context, const NormalizedSingleQuery& singleQuery,
+    const expression_set& earlierProperties) {
+    if (!context.getClientConfig()->enablePlanOptimizer) {
+        return {};
+    }
+    auto numQueryParts = singleQuery.getNumQueryParts();
+    for (auto i = 0u; i < numQueryParts; ++i) {
+        if (singleQuery.getQueryPart(i)->hasUpdatingClause()) {
+            return {};
+        }
+    }
+    auto lastPart = singleQuery.getQueryPart(numQueryParts - 1);
+    if (!lastPart->hasProjectionBody() || lastPart->hasProjectionBodyPredicate()) {
+        return {};
+    }
+    auto& returnBody = *lastPart->getProjectionBody();
+    if (returnBody.isDistinct() || returnBody.hasAggregateExpressions() ||
+        !returnBody.hasOrderByExpressions() || !hasLimitWithinLookupCap(returnBody) ||
+        hasSubquery(returnBody)) {
+        return {};
+    }
+    // Collect all nodes bound by a regular MATCH across all query parts (nodes first bound by an
+    // OPTIONAL MATCH can be NULL, and a lookup by internal ID would drop their rows).
+    std::unordered_set<std::string> seen;
+    std::unordered_map<std::string, std::shared_ptr<NodeExpression>> matchedNodes;
+    for (auto i = 0u; i < numQueryParts; ++i) {
+        auto queryPart = singleQuery.getQueryPart(i);
+        for (auto j = 0u; j < queryPart->getNumReadingClause(); ++j) {
+            auto readingClause = queryPart->getReadingClause(j);
+            if (readingClause->getClauseType() != ClauseType::MATCH) {
+                continue;
+            }
+            auto& match = readingClause->constCast<BoundMatchClause>();
+            for (auto& node : match.getQueryGraphCollection()->getQueryNodes()) {
+                if (seen.insert(node->getUniqueName()).second &&
+                    match.getMatchClauseType() == MatchClauseType::MATCH) {
+                    matchedNodes.insert({node->getUniqueName(), node});
+                }
+            }
+        }
+    }
+    if (matchedNodes.empty()) {
+        return {};
+    }
+    // Properties used before the final RETURN projection (earlier parts, last part's reading
+    // clauses, or ORDER BY) cannot be deferred past LIMIT.
+    auto usedBeforePostLimit = earlierProperties;
+    if (lastPart->hasReadingClause()) {
+        auto readingCollector = PropertyCollector();
+        for (auto j = 0u; j < lastPart->getNumReadingClause(); ++j) {
+            readingCollector.visitReadingClause(*lastPart->getReadingClause(j));
+        }
+        for (auto& expr : readingCollector.getProperties()) {
+            usedBeforePostLimit.insert(expr);
+        }
+    }
+    {
+        auto orderByCollector = PropertyExprCollector();
+        for (auto& expr : returnBody.getOrderByExpressions()) {
+            orderByCollector.visit(expr);
+        }
+        for (auto& expr : orderByCollector.getPropertyExprs()) {
+            usedBeforePostLimit.insert(expr);
+        }
+    }
+    // Skip nodes returned directly as whole node patterns (e.g. RETURN n).
+    std::unordered_set<std::string> returnedWholeNodes;
+    for (auto& expr : returnBody.getProjectionExpressions()) {
+        if (ExpressionUtil::isNodePattern(*expr)) {
+            returnedWholeNodes.insert(expr->getUniqueName());
+        }
+    }
+    auto returnProjCollector = PropertyExprCollector();
+    for (auto& expr : returnBody.getProjectionExpressions()) {
+        if (!ExpressionUtil::isNodePattern(*expr)) {
+            returnProjCollector.visit(expr);
+        }
+    }
+    std::unordered_map<std::string, bool> varNameToEligible;
+    auto isEligible = [&](const std::string& varName) {
+        if (!varNameToEligible.contains(varName)) {
+            auto& node = matchedNodes.at(varName);
+            bool eligible = !returnedWholeNodes.contains(varName) && node->getNumEntries() >= 1;
+            for (auto i = 0u; eligible && i < node->getNumEntries(); ++i) {
+                if (storage::StorageManager::tryGetNativeNodeTable(context, *node->getEntry(i)) ==
+                    nullptr) {
+                    eligible = false;
+                }
+            }
+            varNameToEligible[varName] = eligible;
+        }
+        return varNameToEligible.at(varName);
+    };
+    std::vector<LatePropertyFetch> fetches;
+    std::unordered_map<std::string, size_t> varNameToFetchIdx;
+    expression_set seenProps;
+    for (auto& expr : returnProjCollector.getPropertyExprs()) {
+        if (!seenProps.insert(expr).second) {
+            continue;
+        }
+        auto& property = expr->constCast<PropertyExpression>();
+        if (property.isInternalID() || usedBeforePostLimit.contains(expr)) {
+            continue;
+        }
+        auto varName = property.getVariableName();
+        if (!matchedNodes.contains(varName) || !isEligible(varName)) {
+            continue;
+        }
+        auto& node = matchedNodes.at(varName);
+        bool anyTableHasProp = false;
+        for (auto i = 0u; i < node->getNumEntries(); ++i) {
+            if (property.hasProperty(node->getEntry(i)->getTableID())) {
+                anyTableHasProp = true;
+                break;
+            }
+        }
+        if (!anyTableHasProp) {
+            continue;
+        }
+        if (!varNameToFetchIdx.contains(varName)) {
+            varNameToFetchIdx.insert({varName, fetches.size()});
+            fetches.push_back(LatePropertyFetch{node, {}, true /* useLookup */});
+        }
+        fetches[varNameToFetchIdx.at(varName)].properties.push_back(expr);
+    }
+    return fetches;
+}
+
 static std::vector<LatePropertyFetch> getLatePropertyFetches(const main::ClientContext& context,
     const NormalizedSingleQuery& singleQuery, const expression_set& earlierProperties,
-    const expression_vector& lastPartProperties) {
+    const expression_vector& lastPartProperties, const expression_set& postLimitProperties) {
     auto numQueryParts = singleQuery.getNumQueryParts();
     if (numQueryParts < 2 || !context.getClientConfig()->enablePlanOptimizer) {
         return {};
@@ -181,7 +310,8 @@ static std::vector<LatePropertyFetch> getLatePropertyFetches(const main::ClientC
     std::unordered_map<std::string, size_t> varNameToFetchIdx;
     for (auto& expr : lastPartProperties) {
         auto& property = expr->constCast<PropertyExpression>();
-        if (property.isInternalID() || earlierProperties.contains(expr)) {
+        if (property.isInternalID() || earlierProperties.contains(expr) ||
+            postLimitProperties.contains(expr)) {
             continue;
         }
         auto varName = property.getVariableName();
@@ -218,8 +348,15 @@ void WithClauseProjectionRewriter::visitSingleQueryUnsafe(NormalizedSingleQuery&
     }
     auto lastPartProperties = lastPartCollector.getProperties();
     auto lastPart = singleQuery.getQueryPartUnsafe(numQueryParts - 1);
-    lastPart->setLatePropertyFetches(
-        getLatePropertyFetches(context, singleQuery, earlierProperties, lastPartProperties));
+    auto postLimitFetches =
+        getPostLimitLatePropertyFetches(context, singleQuery, earlierProperties);
+    expression_set postLimitProperties;
+    for (auto& fetch : postLimitFetches) {
+        postLimitProperties.insert(fetch.properties.begin(), fetch.properties.end());
+    }
+    lastPart->setPostLimitLatePropertyFetches(std::move(postLimitFetches));
+    lastPart->setLatePropertyFetches(getLatePropertyFetches(context, singleQuery, earlierProperties,
+        lastPartProperties, postLimitProperties));
     auto lateProperties = lastPart->getLateProperties();
     auto propertiesToProject = earlierCollector.getProperties();
     for (auto& expr : lastPartProperties) {
