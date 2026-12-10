@@ -121,3 +121,101 @@ False
 -STATEMENT RETURN NOT NOT TRUE, NOT NOT NOT FALSE;
 ---- 1
 True|True
+
+-LOG BooleanShortCircuit
+-STATEMENT CREATE NODE TABLE ShortCircuitT(id INT64, x INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:ShortCircuitT {id: 1, x: 1}), (:ShortCircuitT {id: 2, x: 0}), (:ShortCircuitT {id: 3, x: 5}), (:ShortCircuitT {id: 4, x: NULL});
+---- ok
+-STATEMENT MATCH (t:ShortCircuitT) WHERE t.x <> 0 AND 10 / t.x > 1 RETURN t.id ORDER BY t.id;
+---- 2
+1
+3
+-STATEMENT MATCH (t:ShortCircuitT) WHERE t.x = 0 OR 10 / t.x > 1 RETURN t.id ORDER BY t.id;
+---- 3
+1
+2
+3
+-STATEMENT MATCH (t:ShortCircuitT) RETURN t.id, t.x <> 0 AND 10 / t.x > 1 AS ok ORDER BY t.id;
+---- 4
+1|True
+2|False
+3|True
+4|
+-STATEMENT MATCH (t:ShortCircuitT) RETURN t.id, t.x = 0 OR 10 / t.x > 1 AS ok ORDER BY t.id;
+---- 4
+1|True
+2|True
+3|True
+4|
+-STATEMENT RETURN true OR 1 / 0 > 0, false AND 1 / 0 > 0;
+---- 1
+True|False
+-STATEMENT RETURN CASE WHEN true OR 1 / 0 > 0 THEN 1 ELSE 0 END, CASE WHEN false AND 1 / 0 > 0 THEN 1 ELSE 0 END;
+---- 1
+1|0
+-STATEMENT RETURN CASE WHEN true THEN 1 ELSE 1 / 0 END, CASE WHEN false THEN 1 / 0 ELSE 1 END;
+---- 1
+1|1
+-STATEMENT UNWIND [0, 1, 5] AS x RETURN x, CASE WHEN x = 0 OR 10 / x > 5 THEN 'yes' ELSE 'no' END AS r ORDER BY x;
+---- 3
+0|yes
+1|yes
+5|no
+-STATEMENT UNWIND [0, 1, 5] AS x RETURN x, CASE WHEN x <> 0 AND 10 / x > 5 THEN 'yes' ELSE 'no' END AS r ORDER BY x;
+---- 3
+0|no
+1|yes
+5|no
+-STATEMENT UNWIND [0, 1, 2, 5] AS x RETURN x, (x = 0 OR 10 / x > 5) AND (x = 5 OR 10 / (x - 5) > 0) AS r ORDER BY x;
+---- 4
+0|False
+1|False
+2|False
+5|False
+-STATEMENT UNWIND [0, 1, 5] AS x RETURN x, NOT (x = 0 OR 10 / x > 5) AS r ORDER BY x;
+---- 3
+0|False
+1|False
+5|True
+-STATEMENT UNWIND [0, 1, 2, 0, 5] AS x WITH x WHERE x <> 2 RETURN x, x = 0 OR 10 / x > 5 AS r ORDER BY x;
+---- 4
+0|True
+0|True
+1|True
+5|False
+-STATEMENT WITH 0 AS a UNWIND [0, 1, 5] AS b RETURN b, a = 0 OR 10 / b > 1 AS o, a <> 0 AND 10 / b > 1 AS a_res ORDER BY b;
+---- 3
+0|True|False
+1|True|False
+5|True|False
+-STATEMENT WITH 0 AS a UNWIND [0, 0] AS b RETURN b, b = 0 OR 10 / a > 1 AS o, b <> 0 AND 10 / a > 1 AS a_res;
+---- 2
+0|True|False
+0|True|False
+-STATEMENT RETURN list_filter([0, 1, 5], x -> x = 0 OR 10 / x > 5), list_transform([0, 1, 5], x -> x <> 0 AND 10 / x > 5);
+---- 1
+[0,1]|[False,True,False]
+-STATEMENT UNWIND [0, 1] AS x RETURN x, x = 1 OR 10 / x > 1;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT UNWIND [0, 1] AS x RETURN x, x = 0 AND 10 / x > 1;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT UNWIND [0, 1] AS x WITH x WHERE x = 1 OR 10 / x > 1 RETURN x;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT RETURN true AND 1 / 0 > 0;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT RETURN false OR 1 / 0 > 0;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT RETURN NULL AND 1 / 0 > 0;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT RETURN NULL OR 1 / 0 > 0;
+---- error
+Runtime exception: Divide by zero.
+-STATEMENT DROP TABLE ShortCircuitT;
+---- ok
