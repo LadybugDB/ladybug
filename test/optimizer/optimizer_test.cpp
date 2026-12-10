@@ -4174,5 +4174,29 @@ TEST_F(OptimizerTest, InListIndexScanFollowsDroppedIndexes) {
     ASSERT_EQ(execute(*preparedByKey), "Filter()S(n)");
 }
 
+TEST_F(OptimizerTest, LookupJoinDiscountsLargeFilteredOuter) {
+    for (auto stmt :
+        {
+            "CREATE NODE TABLE lkp_big(id INT64, v INT64, PRIMARY KEY(id));",
+            "CREATE NODE TABLE lkp_small_inner(id INT64, label STRING, PRIMARY KEY(id));",
+            "CREATE REL TABLE lkp_big_to(FROM lkp_big TO lkp_small_inner);",
+            "UNWIND range(0, 2999) AS i CREATE (:lkp_big {id: i, v: i});",
+            "UNWIND range(0, 99) AS i CREATE (:lkp_small_inner {id: i, label: CAST(i AS STRING)});",
+            "MATCH (b:lkp_big), (s:lkp_small_inner) WHERE b.id % 100 = s.id "
+            "CREATE (b)-[:lkp_big_to]->(s);",
+        }) {
+        auto result = conn->query(stmt);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    const std::string query = "MATCH (b:lkp_big)-[:lkp_big_to]->(s:lkp_small_inner) "
+                              "WHERE b.v >= 0 AND b.v < 3000 "
+                              "RETURN count(s.label);";
+    auto plan = getRoot(query);
+    EXPECT_EQ(countLookups(plan->getLastOperator().get()), 0u);
+    auto result = conn->query(query);
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 3000);
+}
+
 } // namespace testing
 } // namespace lbug

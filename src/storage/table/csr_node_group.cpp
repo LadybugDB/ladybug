@@ -189,7 +189,8 @@ bool CSRNodeGroupScanState::tryScanCachedTuplesPacked(RelTableScanState& tableSc
     return true;
 }
 
-void CSRNodeGroup::captureLiveScanPin(const UniqLock& lock, CSRNodeGroupScanPin& pin) const {
+void CSRNodeGroup::captureLiveScanPin(const SharedMutexUniqLock& lock,
+    CSRNodeGroupScanPin& pin) const {
     if (!scanPagePin) {
         scanPagePin = PageReclaimDeferral::create();
     }
@@ -202,8 +203,8 @@ void CSRNodeGroup::captureLiveScanPin(const UniqLock& lock, CSRNodeGroupScanPin&
     pin.persistent = persistentChunkGroup;
 }
 
-void CSRNodeGroup::captureRoutedScanPin(const UniqLock& lock, const Transaction* transaction,
-    CSRNodeGroupScanPin& pin) const {
+void CSRNodeGroup::captureRoutedScanPin(const SharedMutexUniqLock& lock,
+    const Transaction* transaction, CSRNodeGroupScanPin& pin) const {
     if (transaction != nullptr) {
         const auto startTS = transaction->getStartTS();
         for (const auto& entry : retainedSnapshots) {
@@ -870,7 +871,7 @@ void CSRNodeGroup::append(const Transaction* transaction, const std::vector<colu
 
 // A scan pins the index under the group lock (captureLiveScanPin) and reads it without the lock,
 // so an append edits it under the lock, and edits a copy when a scan holds it.
-CSRIndex& CSRNodeGroup::getCSRIndexForAppend(const UniqLock& /*lock*/) {
+CSRIndex& CSRNodeGroup::getCSRIndexForAppend(const SharedMutexUniqLock& /*lock*/) {
     if (!csrIndex) {
         csrIndex = std::make_shared<CSRIndex>();
     } else if (csrIndex.use_count() > 1) {
@@ -1242,7 +1243,8 @@ void CSRNodeGroup::checkpoint(MemoryManager&, NodeGroupCheckpointState& state) {
     }
 }
 
-void CSRNodeGroup::reclaimStorage(PageAllocator& pageAllocator, const UniqLock& lock) const {
+void CSRNodeGroup::reclaimStorage(PageAllocator& pageAllocator,
+    const SharedMutexUniqLock& lock) const {
     NodeGroup::reclaimStorage(pageAllocator, lock);
     if (persistentChunkGroup) {
         persistentChunkGroup->reclaimStorage(pageAllocator);
@@ -1267,7 +1269,8 @@ static std::unique_ptr<ChunkedCSRNodeGroup> createNewPersistentChunkGroup(
     return newGroup;
 }
 
-void CSRNodeGroup::checkpointInMemAndOnDisk(const UniqLock& lock, NodeGroupCheckpointState& state) {
+void CSRNodeGroup::checkpointInMemAndOnDisk(const SharedMutexUniqLock& lock,
+    NodeGroupCheckpointState& state) {
     // TODO(Guodong): Should skip early here if no changes in the node group, so we avoid scanning
     // the csr header. Case: No insertions/deletions in persistent chunk and no in-mem chunks.
     auto& csrState = state.cast<CSRNodeGroupCheckpointState>();
@@ -1337,7 +1340,7 @@ void CSRNodeGroup::checkpointInMemAndOnDisk(const UniqLock& lock, NodeGroupCheck
     finalizeCheckpoint(lock);
 }
 
-std::vector<CSRRegion> CSRNodeGroup::collectLeafRegionsAndCSRLength(const UniqLock& lock,
+std::vector<CSRRegion> CSRNodeGroup::collectLeafRegionsAndCSRLength(const SharedMutexUniqLock& lock,
     const CSRNodeGroupCheckpointState& csrState) const {
     std::vector<CSRRegion> leafRegions;
     constexpr auto numLeafRegions =
@@ -1381,7 +1384,7 @@ void CSRNodeGroup::redistributeCSRRegions(const CSRNodeGroupCheckpointState& csr
     return true;
 }
 
-void CSRNodeGroup::checkpointColumn(const UniqLock& lock, idx_t columnIdx,
+void CSRNodeGroup::checkpointColumn(const SharedMutexUniqLock& lock, idx_t columnIdx,
     const CSRNodeGroupCheckpointState& csrState, const std::vector<CSRRegion>& regions) const {
     // csrState.columns and CSRRegion::hasUpdates are positional; the persistent group is indexed
     // by column ID.
@@ -1609,9 +1612,9 @@ static void fillCSRGaps(CheckpointReadCursor& readCursor, CheckpointWriteCursor&
     readCursor.advance(numOldGapsRemaining);
 }
 
-std::vector<ChunkCheckpointState> CSRNodeGroup::checkpointColumnInRegion(const UniqLock& lock,
-    column_id_t columnID, Column* column, const CSRNodeGroupCheckpointState& csrState,
-    const CSRRegion& region) const {
+std::vector<ChunkCheckpointState> CSRNodeGroup::checkpointColumnInRegion(
+    const SharedMutexUniqLock& lock, column_id_t columnID, Column* column,
+    const CSRNodeGroupCheckpointState& csrState, const CSRRegion& region) const {
     const auto* txn = csrState.transaction ? csrState.transaction : &DUMMY_CHECKPOINT_TRANSACTION;
     const auto leftCSROffset = csrState.oldHeader->getStartCSROffset(region.leftNodeOffset);
     DASSERT(leftCSROffset == csrState.newHeader->getStartCSROffset(region.leftNodeOffset));
@@ -1698,13 +1701,13 @@ void CSRNodeGroup::checkpointCSRHeaderColumns(const CSRNodeGroupCheckpointState&
         csrState.pageAllocator);
 }
 
-void CSRNodeGroup::collectRegionChangesAndUpdateHeaderLength(const UniqLock& lock,
+void CSRNodeGroup::collectRegionChangesAndUpdateHeaderLength(const SharedMutexUniqLock& lock,
     CSRRegion& region, const CSRNodeGroupCheckpointState& csrState) const {
     collectInMemRegionChangesAndUpdateHeaderLength(lock, region, csrState);
     collectOnDiskRegionChangesAndUpdateHeaderLength(lock, region, csrState);
 }
 
-void CSRNodeGroup::collectInMemRegionChangesAndUpdateHeaderLength(const UniqLock& lock,
+void CSRNodeGroup::collectInMemRegionChangesAndUpdateHeaderLength(const SharedMutexUniqLock& lock,
     CSRRegion& region, const CSRNodeGroupCheckpointState& csrState) const {
     const auto* txn = csrState.transaction ? csrState.transaction : &DUMMY_CHECKPOINT_TRANSACTION;
     row_idx_t numInsertionsInRegion = 0u;
@@ -1746,7 +1749,7 @@ void CSRNodeGroup::collectInMemRegionChangesAndUpdateHeaderLength(const UniqLock
     region.sizeChange += static_cast<int64_t>(numInsertionsInRegion);
 }
 
-void CSRNodeGroup::collectOnDiskRegionChangesAndUpdateHeaderLength(const UniqLock&,
+void CSRNodeGroup::collectOnDiskRegionChangesAndUpdateHeaderLength(const SharedMutexUniqLock&,
     CSRRegion& region, const CSRNodeGroupCheckpointState& csrState) const {
     collectPersistentUpdatesInRegion(region, csrState);
     int64_t numDeletionsInRegion = 0u;
@@ -1806,7 +1809,8 @@ static DataChunk initScanDataChunk(const CSRNodeGroupCheckpointState& csrState,
     return dataChunk;
 }
 
-void CSRNodeGroup::checkpointInMemOnly(const UniqLock& lock, NodeGroupCheckpointState& state) {
+void CSRNodeGroup::checkpointInMemOnly(const SharedMutexUniqLock& lock,
+    NodeGroupCheckpointState& state) {
     const auto* txn = state.transaction ? state.transaction : &DUMMY_CHECKPOINT_TRANSACTION;
     auto numRels = 0u;
     for (auto& chunkedGroup : chunkedGroups.getAllGroups(lock)) {
@@ -1922,7 +1926,7 @@ void CSRNodeGroup::checkpointInMemOnly(const UniqLock& lock, NodeGroupCheckpoint
 }
 
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
-void CSRNodeGroup::populateCSRLengthInMemOnly(const UniqLock& lock, offset_t numNodes,
+void CSRNodeGroup::populateCSRLengthInMemOnly(const SharedMutexUniqLock& lock, offset_t numNodes,
     const CSRNodeGroupCheckpointState& csrState) {
     const auto* txn = csrState.transaction ? csrState.transaction : &DUMMY_CHECKPOINT_TRANSACTION;
     for (auto offset = 0u; offset < numNodes; offset++) {
@@ -2032,7 +2036,7 @@ bool CSRNodeGroup::isWithinDensityBound(const InMemChunkedCSRHeader& header,
     return ratio <= getHighDensity(region.level);
 }
 
-void CSRNodeGroup::finalizeCheckpoint(const UniqLock& lock) {
+void CSRNodeGroup::finalizeCheckpoint(const SharedMutexUniqLock& lock) {
     // Clean up versions and in mem chunked groups.
     if (persistentChunkGroup) {
         persistentChunkGroup->resetNumRowsFromChunks();

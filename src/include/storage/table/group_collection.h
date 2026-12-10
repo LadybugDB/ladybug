@@ -19,7 +19,8 @@ class GroupCollection {
 public:
     GroupCollection() {}
 
-    common::UniqLock lock() const { return common::UniqLock{mtx}; }
+    common::SharedMutexUniqLock lock() const { return common::SharedMutexUniqLock{mtx}; }
+    common::SharedLock sharedLock() const { return common::SharedLock{mtx}; }
 
     void deserializeGroups(MemoryManager& memoryManager, common::Deserializer& deSer,
         const std::vector<common::LogicalType>& columnTypes) {
@@ -34,7 +35,7 @@ public:
         }
     }
 
-    void removeTrailingGroups([[maybe_unused]] const common::UniqLock& lock,
+    void removeTrailingGroups([[maybe_unused]] const common::SharedMutexUniqLock& lock,
         common::idx_t numGroupsToRemove) {
         DASSERT(lock.isLocked());
         DASSERT(numGroupsToRemove <= groups.size());
@@ -49,19 +50,21 @@ public:
         }
     }
 
-    void appendGroup(const common::UniqLock& lock, std::unique_ptr<T> group) {
+    void appendGroup(const common::SharedMutexUniqLock& lock, std::unique_ptr<T> group) {
         DASSERT(group);
         DASSERT(lock.isLocked());
         UNUSED(lock);
         groups.push_back(std::shared_ptr<T>(std::move(group)));
     }
-    T* getGroup(const common::UniqLock& lock, common::idx_t groupIdx) const {
+    template<typename Lock>
+    T* getGroup(const Lock& lock, common::idx_t groupIdx) const {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         DASSERT(groupIdx < groups.size());
         return groups[groupIdx].get();
     }
-    std::shared_ptr<T> getGroupShared(const common::UniqLock& lock, common::idx_t groupIdx) const {
+    template<typename Lock>
+    std::shared_ptr<T> getGroupShared(const Lock& lock, common::idx_t groupIdx) const {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         DASSERT(groupIdx < groups.size());
@@ -71,7 +74,7 @@ public:
         DASSERT(groupIdx < groups.size());
         return groups[groupIdx].get();
     }
-    void replaceGroup(const common::UniqLock& lock, common::idx_t groupIdx,
+    void replaceGroup(const common::SharedMutexUniqLock& lock, common::idx_t groupIdx,
         std::unique_ptr<T> group) {
         DASSERT(group);
         DASSERT(lock.isLocked());
@@ -82,7 +85,7 @@ public:
         groups[groupIdx] = std::move(group);
     }
 
-    void resize(const common::UniqLock& lock, common::idx_t newSize) {
+    void resize(const common::SharedMutexUniqLock& lock, common::idx_t newSize) {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         if (newSize <= groups.size()) {
@@ -91,24 +94,28 @@ public:
         groups.resize(newSize);
     }
 
-    bool isEmpty(const common::UniqLock& lock) const {
+    template<typename Lock>
+    bool isEmpty(const Lock& lock) const {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         return groups.empty();
     }
-    common::idx_t getNumGroups(const common::UniqLock& lock) const {
+    template<typename Lock>
+    common::idx_t getNumGroups(const Lock& lock) const {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         return groups.size();
     }
     common::idx_t getNumGroupsNoLock() const { return groups.size(); }
 
-    const std::vector<std::shared_ptr<T>>& getAllGroups(const common::UniqLock& lock) const {
+    template<typename Lock>
+    const std::vector<std::shared_ptr<T>>& getAllGroups(const Lock& lock) const {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         return groups;
     }
-    T* getFirstGroup(const common::UniqLock& lock) const {
+    template<typename Lock>
+    T* getFirstGroup(const Lock& lock) const {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         if (groups.empty()) {
@@ -122,7 +129,8 @@ public:
         }
         return groups.front().get();
     }
-    T* getLastGroup(const common::UniqLock& lock) const {
+    template<typename Lock>
+    T* getLastGroup(const Lock& lock) const {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         if (groups.empty()) {
@@ -131,13 +139,13 @@ public:
         return groups.back().get();
     }
 
-    void clear(const common::UniqLock& lock) {
+    void clear(const common::SharedMutexUniqLock& lock) {
         DASSERT(lock.isLocked());
         UNUSED(lock);
         groups.clear();
     }
 
-    common::idx_t getNumEmptyTrailingGroups(const common::UniqLock& lock) {
+    common::idx_t getNumEmptyTrailingGroups(const common::SharedMutexUniqLock& lock) {
         const auto& groupsVector = getAllGroups(lock);
         return common::safeIntegerConversion<common::idx_t>(
             std::find_if(groupsVector.rbegin(), groupsVector.rend(),
@@ -146,7 +154,7 @@ public:
     }
 
 private:
-    mutable std::mutex mtx;
+    mutable std::shared_mutex mtx;
     // shared_ptr so a CSR scan can retain in-memory groups after checkpoint clears them.
     std::vector<std::shared_ptr<T>> groups;
 };

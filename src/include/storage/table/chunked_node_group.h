@@ -236,6 +236,9 @@ public:
     bool lookup(const transaction::Transaction* transaction, const TableScanState& state,
         const NodeGroupScanState& nodeGroupScanState, common::offset_t rowIdxInChunk,
         common::sel_t posInOutput) const;
+    common::sel_t lookupRange(const transaction::Transaction* transaction,
+        const TableScanState& state, const NodeGroupScanState& nodeGroupScanState,
+        common::sel_t startInSel, common::sel_t endInSel) const;
 
     void update(const transaction::Transaction* transaction, common::row_idx_t rowIdxInChunk,
         common::column_id_t columnID, const common::ValueVector& propertyVector);

@@ -1055,9 +1055,21 @@ static void analyzeLookupOuterPlan(const LogicalOperator* op, const CardinalityE
     // appears as EXTEND / PACKED_EXTEND, which is handled above.
     // A nested lookup preserves row count up to inner-join drops, so reusing its
     // cardinality as an upper bound is conservative (it can only make us fire less).
+    case T::FILTER: {
+        // Selectivity estimates on large inputs can undercount actual rows by an order of
+        // magnitude (e.g. fixed fallback selectivities on range/multi-label filters). Discount
+        // the outer cardinality by the filter's estimated reduction (capped at 10x per filter)
+        // so we do not choose a contended point-lookup join when a small hash join is safer.
+        const auto childCard = op->getChild(0)->getCardinality();
+        const auto opCard = std::max<cardinality_t>(op->getCardinality(), 1);
+        if (childCard > common::DEFAULT_VECTOR_CAPACITY && childCard > opCard) {
+            analysis.uncertainty *= std::min<double>(10.0,
+                static_cast<double>(childCard) / static_cast<double>(opCard));
+        }
+        break;
+    }
     case T::QUERY_PRIMARY_KEY_LOOKUP:
     case T::SCAN_NODE_TABLE:
-    case T::FILTER:
     case T::PROJECTION:
     case T::FLATTEN:
     case T::ORDER_BY:

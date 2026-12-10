@@ -168,7 +168,7 @@ public:
     virtual void initializeScanState(const transaction::Transaction* transaction,
         TableScanState& state) const;
     void initializeScanState(const transaction::Transaction* transaction,
-        const common::UniqLock& lock, TableScanState& state) const;
+        const common::SharedMutexUniqLock& lock, TableScanState& state) const;
     virtual NodeGroupScanResult scan(const transaction::Transaction* transaction,
         TableScanState& state) const;
 
@@ -178,10 +178,12 @@ public:
     bool lookup(const transaction::Transaction* transaction, const TableScanState& state,
         common::sel_t posInSel = 0) const;
     // TODO(Guodong): These should be merged together with `lookup`.
-    bool lookupMultiple(const common::UniqLock& lock, const transaction::Transaction* transaction,
-        const TableScanState& state) const;
+    bool lookupMultiple(const common::SharedMutexUniqLock& lock,
+        const transaction::Transaction* transaction, const TableScanState& state) const;
     bool lookupMultiple(const transaction::Transaction* transaction,
         const TableScanState& state) const;
+    common::sel_t lookupRange(const transaction::Transaction* transaction,
+        const TableScanState& state, common::sel_t startInSel, common::sel_t endInSel) const;
 
     void update(const transaction::Transaction* transaction, common::row_idx_t rowIdxInGroup,
         common::column_id_t columnID, const common::ValueVector& propertyVector);
@@ -197,7 +199,8 @@ public:
         common::row_idx_t numRows, common::transaction_t commitTS) const;
     virtual void rollbackInsert(common::row_idx_t startRow);
     void reclaimStorage(PageAllocator& pageAllocator) const;
-    virtual void reclaimStorage(PageAllocator& pageAllocator, const common::UniqLock& lock) const;
+    virtual void reclaimStorage(PageAllocator& pageAllocator,
+        const common::SharedMutexUniqLock& lock) const;
 
     virtual void checkpoint(MemoryManager& memoryManager, NodeGroupCheckpointState& state);
 
@@ -257,56 +260,63 @@ private:
     // The caller holds the chunked-groups lock (the "NoLock" means it takes none itself).
     std::pair<common::idx_t, common::row_idx_t> findChunkedGroupIdxFromRowIdxNoLock(
         common::row_idx_t rowIdx) const;
-    ChunkedNodeGroup* findChunkedGroupFromRowIdx(const common::UniqLock& lock,
+    ChunkedNodeGroup* findChunkedGroupFromRowIdx(const common::SharedMutexUniqLock& lock,
         common::row_idx_t rowIdx) const;
-    bool lookup(const common::UniqLock& lock, const transaction::Transaction* transaction,
-        const TableScanState& state, common::sel_t posInSel) const;
+    ChunkedNodeGroup* findChunkedGroupFromRowIdx(const common::SharedLock& lock,
+        common::row_idx_t rowIdx) const;
+    bool lookup(const common::SharedMutexUniqLock& lock,
+        const transaction::Transaction* transaction, const TableScanState& state,
+        common::sel_t posInSel) const;
 
     std::unique_ptr<ChunkedNodeGroup> checkpointInMemOnly(MemoryManager& memoryManager,
-        const common::UniqLock& lock, const NodeGroupCheckpointState& state) const;
+        const common::SharedMutexUniqLock& lock, const NodeGroupCheckpointState& state) const;
     std::unique_ptr<ChunkedNodeGroup> checkpointInMemAndOnDisk(MemoryManager& memoryManager,
-        const common::UniqLock& lock, NodeGroupCheckpointState& state) const;
-    std::unique_ptr<VersionInfo> checkpointVersionInfo(const common::UniqLock& lock,
+        const common::SharedMutexUniqLock& lock, NodeGroupCheckpointState& state) const;
+    std::unique_ptr<VersionInfo> checkpointVersionInfo(const common::SharedMutexUniqLock& lock,
         const transaction::Transaction* transaction,
         common::transaction_t retentionHorizon = common::INVALID_TRANSACTION) const;
     // Retention helpers (all under the group lock; writers are drained by the gate).
     // True when any update chain still filters readers at the horizon.
-    bool hasRetainedUpdateNodes(const common::UniqLock& lock, common::transaction_t horizon) const;
+    bool hasRetainedUpdateNodes(const common::SharedMutexUniqLock& lock,
+        common::transaction_t horizon) const;
     // Captures retention state (plans + pre-rewrite base values) for the persistent
     // group's chunks, indexed by column. Must run before the page-rewrite phase. Base
     // values are read through the columns (page path): on-disk chunk buffers and null
     // masks are not positionally readable.
     std::vector<UpdateRetentionCapture> capturePersistentUpdateRetention(
-        const common::UniqLock& lock, MemoryManager& memoryManager,
+        const common::SharedMutexUniqLock& lock, MemoryManager& memoryManager,
         const NodeGroupCheckpointState& state, common::transaction_t horizon) const;
     // Retains update chains on the checkpointed group: in-place filtering for the
     // persistent region plus transplants from in-memory sources for appended rows.
-    void applyRetainedUpdates(const common::UniqLock& lock, ChunkedNodeGroup& checkpointedGroup,
-        const NodeGroupCheckpointState& state, common::transaction_t horizon,
-        std::vector<UpdateRetentionCapture>&& persistentCaptures, bool hadPersistentData,
-        common::row_idx_t numPersistentRows) const;
+    void applyRetainedUpdates(const common::SharedMutexUniqLock& lock,
+        ChunkedNodeGroup& checkpointedGroup, const NodeGroupCheckpointState& state,
+        common::transaction_t horizon, std::vector<UpdateRetentionCapture>&& persistentCaptures,
+        bool hadPersistentData, common::row_idx_t numPersistentRows) const;
 
     template<ResidencyState SCAN_RESIDENCY_STATE>
-    common::row_idx_t getNumResidentRows(const common::UniqLock& lock) const;
+    common::row_idx_t getNumResidentRows(const common::SharedMutexUniqLock& lock) const;
     template<ResidencyState SCAN_RESIDENCY_STATE>
     std::unique_ptr<InMemChunkedNodeGroup> scanAllInsertedAndVersions(MemoryManager& memoryManager,
-        const common::UniqLock& lock, const std::vector<common::column_id_t>& columnIDs,
+        const common::SharedMutexUniqLock& lock, const std::vector<common::column_id_t>& columnIDs,
         const std::vector<const Column*>& columns,
         const transaction::Transaction* transaction) const;
 
-    virtual NodeGroupScanResult scanInternal(const common::UniqLock& lock,
+    virtual NodeGroupScanResult scanInternal(const common::SharedMutexUniqLock& lock,
         transaction::Transaction* transaction, TableScanState& state,
         common::offset_t startOffsetInGroup, common::offset_t numRowsToScan) const;
 
     common::row_idx_t getStartRowIdxInGroupNoLock() const;
-    common::row_idx_t getStartRowIdxInGroup(const common::UniqLock& lock) const;
+    common::row_idx_t getStartRowIdxInGroup(const common::SharedMutexUniqLock& lock) const;
 
-    void refreshScanStateIfCheckpointed(const common::UniqLock& lock,
+    void refreshScanStateIfCheckpointed(const common::SharedMutexUniqLock& lock,
+        const TableScanState& state) const;
+    void refreshScanStateIfCheckpointed(const common::SharedLock& lock,
         const TableScanState& state) const;
 
     void scanCommittedUpdatesForColumn(std::vector<ChunkCheckpointState>& chunkCheckpointStates,
-        MemoryManager& memoryManager, const common::UniqLock& lock, common::column_id_t columnID,
-        const Column* column, const transaction::Transaction* transaction) const;
+        MemoryManager& memoryManager, const common::SharedMutexUniqLock& lock,
+        common::column_id_t columnID, const Column* column,
+        const transaction::Transaction* transaction) const;
 
 protected:
     MemoryManager& mm;
