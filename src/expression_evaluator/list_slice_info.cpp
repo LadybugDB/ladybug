@@ -59,7 +59,7 @@ void ListSliceInfo::updateSelVector() {
     auto& dataSel = sliceDataState->getSelVectorUnsafe();
     auto& listEntrySel = sliceListEntryState->getSelVectorUnsafe();
     common::offset_t sliceSize = 0;
-    while (!listEntryTracker.done() && sliceSize < common::DEFAULT_VECTOR_CAPACITY) {
+    while (!listEntryTracker.done() && sliceSize < maxSliceSize) {
         dataSel[sliceSize] = listEntryTracker.getCurDataOffset();
         listEntrySel[sliceSize] = listEntryTracker.getListEntryPos();
         listEntryTracker.getNextDataOffset();

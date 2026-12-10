@@ -1,6 +1,7 @@
 #include "expression_evaluator/expression_evaluator_visitor.h"
 
 #include "expression_evaluator/case_evaluator.h"
+#include "expression_evaluator/lambda_evaluator.h"
 
 namespace lbug {
 namespace evaluator {
@@ -51,6 +52,19 @@ void LambdaParamEvaluatorCollector::visit(ExpressionEvaluator* evaluator) {
         evaluators.push_back(evaluator);
         return;
     }
+    case EvaluatorType::LIST_LAMBDA: {
+        // Descend into both the list input and the nested lambda body, so an outer
+        // lambda also collects its own variables when they are referenced inside a
+        // nested quantifier (e.g. `n` in `all(n ... single(m ... m = n))`). The owner
+        // is decided later in ListLambdaEvaluator::init by matching var names.
+        for (auto& child : evaluator->getChildren()) {
+            children.push_back(child.get());
+        }
+        auto* lambdaRoot = evaluator->constCast<ListLambdaEvaluator>().getLambdaRootEvaluator();
+        if (lambdaRoot != nullptr) {
+            children.push_back(lambdaRoot);
+        }
+    } break;
     default: {
         for (auto& child : evaluator->getChildren()) {
             children.push_back(child.get());
@@ -58,8 +72,9 @@ void LambdaParamEvaluatorCollector::visit(ExpressionEvaluator* evaluator) {
     }
     }
     for (auto& child : children) {
+        // visit() already records LAMBDA_PARAM nodes, so do not call visitSwitch()
+        // here (it would push the same evaluator a second time).
         visit(child);
-        visitSwitch(child);
     }
 }
 

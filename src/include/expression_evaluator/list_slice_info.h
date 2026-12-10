@@ -2,6 +2,7 @@
 
 #include <unordered_map>
 
+#include "common/system_config.h"
 #include "common/vector/value_vector.h"
 
 namespace lbug::evaluator {
@@ -80,6 +81,8 @@ public:
 
     void nextSlice();
 
+    void setMaxSliceSize(common::sel_t size) { maxSliceSize = size; }
+
     // use in cases (like list filter) where the output data offset may not correspond to the input
     // data offset
     common::offset_t& getResultSliceOffset() { return resultSliceOffset; }
@@ -134,6 +137,11 @@ private:
     std::unordered_map<common::sel_t, uint64_t> quantifierNullCounts;
 
     ListEntryTracker listEntryTracker;
+
+    // Maximum number of data elements per slice. Defaults to the vector capacity.
+    // Lowered to 1 when the lambda body contains a nested list lambda, so a correlated
+    // outer variable is bound to a single element while the inner lambda evaluates.
+    common::sel_t maxSliceSize = common::DEFAULT_VECTOR_CAPACITY;
 
     std::shared_ptr<common::DataChunkState> sliceDataState;
     std::shared_ptr<common::DataChunkState> sliceListEntryState;
