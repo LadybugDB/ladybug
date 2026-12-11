@@ -102,13 +102,18 @@ void SingleLabelNodeSetExecutor::set(ExecutionContext* context, PendingSetValueM
         }
         return;
     }
+    auto& nodeIDSelVector = info.nodeIDVector->state->getSelVector();
+    DASSERT(nodeIDSelVector.getSelSize() == 1);
+    auto nodeIDPos = nodeIDSelVector[0];
+    if (info.nodeIDVector->isNull(nodeIDPos)) {
+        if (info.columnVectorPos.isValid()) {
+            info.columnVector->setNull(info.columnVector->state->getSelVector()[0], true);
+        }
+        return;
+    }
     auto* table = tableInfo.table;
     if (!table) {
-        auto pos = info.nodeIDVector->state->getSelVector()[0];
-        if (info.nodeIDVector->isNull(pos)) {
-            return;
-        }
-        auto tableID = info.nodeIDVector->getValue<internalID_t>(pos).tableID;
+        auto tableID = info.nodeIDVector->getValue<internalID_t>(nodeIDPos).tableID;
         table = storage::PartitionStorageRegistry::resolveNodeTableByID(context->clientContext,
             tableID);
     }
@@ -175,6 +180,15 @@ void RelSetExecutor::setRelID(nodeID_t relID) const {
 
 void SingleLabelRelSetExecutor::set(ExecutionContext* context, PendingSetValueMap* pendingValues) {
     if (tableInfo.columnID == INVALID_COLUMN_ID) {
+        if (info.columnVectorPos.isValid()) {
+            info.columnVector->setNull(info.columnVector->state->getSelVector()[0], true);
+        }
+        return;
+    }
+    auto& idSelVector = info.relIDVector->state->getSelVector();
+    DASSERT(idSelVector.getSelSize() == 1);
+    auto relIDPos = idSelVector[0];
+    if (info.relIDVector->isNull(relIDPos)) {
         if (info.columnVectorPos.isValid()) {
             info.columnVector->setNull(info.columnVector->state->getSelVector()[0], true);
         }

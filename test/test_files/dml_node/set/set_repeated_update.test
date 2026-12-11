@@ -302,3 +302,25 @@ xaaa|[1,1,1]|3
 ---- 2
 1|8
 2|
+
+-CASE SetSingleLabelOptionalMatchNullReturn
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, c1 INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B, w INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:B {id: 10, c1: 5});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 10}) CREATE (a)-[:E {w: 7}]->(b);
+---- ok
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[e:E]->(b:B) SET b.c1 = b.c1 + 1 RETURN a.id, b.c1 ORDER BY a.id;
+-CHECK_ORDER
+---- 2
+1|6
+2|
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[e:E]->(b:B) SET e.w = e.w + 1 RETURN a.id, e.w ORDER BY a.id;
+-CHECK_ORDER
+---- 2
+1|8
+2|
