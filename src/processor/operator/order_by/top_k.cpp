@@ -1,9 +1,13 @@
 #include "processor/operator/order_by/top_k.h"
 
+#include <algorithm>
+#include <cstring>
+
 #include "binder/expression/expression_util.h"
 #include "common/constants.h"
 #include "common/system_config.h"
 #include "common/type_utils.h"
+#include "common/utils.h"
 #include "function/binary_function_executor.h"
 #include "function/comparison/comparison_functions.h"
 #include "processor/execution_context.h"
@@ -60,12 +64,101 @@ void TopKSortState::finalize() {
     }
 }
 
+TopKKeyHeap::TopKKeyHeap(const std::vector<LogicalType>& keyTypes, std::vector<bool> isAscOrder,
+    uint64_t capacity)
+    : isAscOrder{std::move(isAscOrder)}, keySize{0}, capacity{capacity},
+      swapBytes{isLittleEndian()} {
+    encodeFunctions.reserve(keyTypes.size());
+    encodingSizes.reserve(keyTypes.size());
+    for (auto& type : keyTypes) {
+        encode_function_t encodeFunction;
+        OrderByKeyEncoder::getEncodingFunction(type.getPhysicalType(), encodeFunction);
+        encodeFunctions.push_back(std::move(encodeFunction));
+        encodingSizes.push_back(OrderByKeyEncoder::getEncodingSize(type));
+        keySize += encodingSizes.back();
+    }
+    keys.resize((capacity + 1) * keySize);
+    heap.reserve(capacity);
+}
+
+static bool hasFixedSizeEncoding(PhysicalTypeID typeID) {
+    switch (typeID) {
+    case PhysicalTypeID::BOOL:
+    case PhysicalTypeID::INT8:
+    case PhysicalTypeID::INT16:
+    case PhysicalTypeID::INT32:
+    case PhysicalTypeID::INT64:
+    case PhysicalTypeID::INT128:
+    case PhysicalTypeID::UINT8:
+    case PhysicalTypeID::UINT16:
+    case PhysicalTypeID::UINT32:
+    case PhysicalTypeID::UINT64:
+    case PhysicalTypeID::UINT128:
+    case PhysicalTypeID::FLOAT:
+    case PhysicalTypeID::DOUBLE:
+    case PhysicalTypeID::INTERVAL:
+        return true;
+    case PhysicalTypeID::ANY:
+    case PhysicalTypeID::INTERNAL_ID:
+    case PhysicalTypeID::ALP_EXCEPTION_FLOAT:
+    case PhysicalTypeID::ALP_EXCEPTION_DOUBLE:
+    case PhysicalTypeID::STRING:
+    case PhysicalTypeID::JSON:
+    case PhysicalTypeID::LIST:
+    case PhysicalTypeID::ARRAY:
+    case PhysicalTypeID::STRUCT:
+    case PhysicalTypeID::POINTER:
+        return false;
+    }
+    return false;
+}
+
+bool TopKKeyHeap::canUse(const std::vector<LogicalType>& keyTypes, uint64_t skip, uint64_t limit) {
+    // The heap's memory is not tracked by the MemoryManager.
+    constexpr uint64_t maxCapacity = OrderByConfig::MIN_SIZE_TO_REDUCE;
+    if (limit > maxCapacity || skip > maxCapacity - limit || skip + limit == 0) {
+        return false;
+    }
+    return std::all_of(keyTypes.begin(), keyTypes.end(),
+        [](const LogicalType& type) { return hasFixedSizeEncoding(type.getPhysicalType()); });
+}
+
+bool TopKKeyHeap::tryInsert(const std::vector<ValueVector*>& keyVectors) {
+    auto isFull = heap.size() == capacity;
+    // Until the heap is full every row gets in, so its key is encoded straight into a free slot.
+    auto slot = static_cast<uint32_t>(isFull ? capacity : heap.size());
+    auto key = getKey(slot);
+    for (auto i = 0u; i < keyVectors.size(); i++) {
+        OrderByKeyEncoder::encodeFlatValue(*keyVectors[i], encodeFunctions[i], isAscOrder[i],
+            swapBytes, key);
+        key += encodingSizes[i];
+    }
+    auto isBefore = [this](uint32_t left, uint32_t right) {
+        return memcmp(getKey(left), getKey(right), keySize) < 0;
+    };
+    if (!isFull) {
+        heap.push_back(slot);
+        std::push_heap(heap.begin(), heap.end(), isBefore);
+        return true;
+    }
+    if (memcmp(getKey(slot), getKey(heap.front()), keySize) >= 0) {
+        return false;
+    }
+    std::pop_heap(heap.begin(), heap.end(), isBefore);
+    memcpy(getKey(heap.back()), getKey(slot), keySize);
+    std::push_heap(heap.begin(), heap.end(), isBefore);
+    return true;
+}
+
 void TopKBuffer::init(storage::MemoryManager* memoryManager_, uint64_t skipNumber,
     uint64_t limitNumber) {
     this->memoryManager = memoryManager_;
     sortState->init(*orderByDataInfo, memoryManager_);
     this->skip = skipNumber;
     this->limit = limitNumber;
+    useKeyHeap = TopKKeyHeap::canUse(orderByDataInfo->keyTypes, skip, limit);
+    keyHeap.reset();
+    numRowsThroughKeyHeap = 0;
     initCompareFuncs();
 }
 
@@ -89,17 +182,48 @@ void TopKBuffer::append(const std::vector<common::ValueVector*>& keyVectors,
 
 void TopKBuffer::appendFlat(const std::vector<common::ValueVector*>& keyVectors,
     const std::vector<common::ValueVector*>& payloadVectors) {
+    if (useKeyHeap) {
+        appendThroughKeyHeap(keyVectors, payloadVectors);
+        return;
+    }
     if (!hasBoundaryValue || compareFlatKeys(0 /* vectorIdxToCompare */, keyVectors)) {
         sortState->append(keyVectors, payloadVectors);
     }
 }
 
-void TopKBuffer::reduce() {
-    auto reduceThreshold = std::max(OrderByConfig::MIN_SIZE_TO_REDUCE,
+void TopKBuffer::appendThroughKeyHeap(const std::vector<common::ValueVector*>& keyVectors,
+    const std::vector<common::ValueVector*>& payloadVectors) {
+    if (!keyHeap.has_value()) {
+        keyHeap.emplace(orderByDataInfo->keyTypes, orderByDataInfo->isAscOrder, skip + limit);
+    }
+    if (keyHeap->tryInsert(keyVectors)) {
+        sortState->append(keyVectors, payloadVectors);
+    }
+    // The heap only pays off until the first reduce: after it the boundary check is cheaper per
+    // row.
+    if (++numRowsThroughKeyHeap == getReduceThreshold()) {
+        // The heap let in every row that can be among the best SKIP + LIMIT, the first
+        // SKIP + LIMIT rows included, so the reduce finds the true K-th row.
+        DASSERT(sortState->getNumTuples() >= skip + limit);
+        useKeyHeap = false;
+        keyHeap.reset();
+        reduceToTopK();
+    }
+}
+
+uint64_t TopKBuffer::getReduceThreshold() const {
+    return std::max(OrderByConfig::MIN_SIZE_TO_REDUCE,
         OrderByConstants::MIN_LIMIT_RATIO_TO_REDUCE * (limit + skip));
-    if (sortState->getNumTuples() < reduceThreshold) {
+}
+
+void TopKBuffer::reduce() {
+    if (sortState->getNumTuples() < getReduceThreshold()) {
         return;
     }
+    reduceToTopK();
+}
+
+void TopKBuffer::reduceToTopK() {
     initVectors();
     sortState->finalize();
     auto newSortState = std::make_unique<TopKSortState>();
