@@ -98,9 +98,10 @@ private:
 
     void initCompareFuncs();
 
-    void setBoundaryValue();
+    void appendFlat(const std::vector<common::ValueVector*>& keyVectors,
+        const std::vector<common::ValueVector*>& payloadVectors);
 
-    bool compareBoundaryValue(const std::vector<common::ValueVector*>& keyVectors);
+    void setBoundaryValue();
 
     bool isBoundaryNull(common::idx_t keyIdx) const;
 

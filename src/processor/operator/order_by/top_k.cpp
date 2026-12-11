@@ -71,13 +71,27 @@ void TopKBuffer::init(storage::MemoryManager* memoryManager_, uint64_t skipNumbe
 
 void TopKBuffer::append(const std::vector<common::ValueVector*>& keyVectors,
     const std::vector<common::ValueVector*>& payloadVectors) {
-    auto originalSelState = keyVectors[0]->state->getSelVectorShared();
-    if (hasBoundaryValue && !compareBoundaryValue(keyVectors)) {
-        keyVectors[0]->state->setSelVector(originalSelState);
+    if (keyVectors[0]->state->isFlat()) {
+        appendFlat(keyVectors, payloadVectors);
         return;
+    }
+    auto originalSelState = keyVectors[0]->state->getSelVectorShared();
+    if (hasBoundaryValue) {
+        compareUnflatKeys(0 /* startKeyVectorIdxToCompare */, keyVectors);
+        if (keyVectors[0]->state->getSelVector().getSelSize() == 0) {
+            keyVectors[0]->state->setSelVector(originalSelState);
+            return;
+        }
     }
     sortState->append(keyVectors, payloadVectors);
     keyVectors[0]->state->setSelVector(originalSelState);
+}
+
+void TopKBuffer::appendFlat(const std::vector<common::ValueVector*>& keyVectors,
+    const std::vector<common::ValueVector*>& payloadVectors) {
+    if (!hasBoundaryValue || compareFlatKeys(0 /* vectorIdxToCompare */, keyVectors)) {
+        sortState->append(keyVectors, payloadVectors);
+    }
 }
 
 void TopKBuffer::reduce() {
@@ -189,15 +203,6 @@ void TopKBuffer::setBoundaryValue() {
         boundaryVec->copyFromVectorData(boundaryVec->state->getSelVector()[0], srcVector,
             srcSelVector[srcSelVector.getSelSize() - 1]);
         hasBoundaryValue = true;
-    }
-}
-
-bool TopKBuffer::compareBoundaryValue(const std::vector<common::ValueVector*>& keyVectors) {
-    if (keyVectors[0]->state->isFlat()) {
-        return compareFlatKeys(0 /* startKeyVectorIdxToCompare */, keyVectors);
-    } else {
-        compareUnflatKeys(0 /* startKeyVectorIdxToCompare */, keyVectors);
-        return keyVectors[0]->state->getSelVector().getSelSize() > 0;
     }
 }
 
