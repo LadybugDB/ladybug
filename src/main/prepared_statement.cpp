@@ -4,6 +4,7 @@
 #include "binder/expression/parameter_expression.h" // IWYU pragma: keep
 #include "common/arrow/arrow_converter.h"
 #include "common/exception/binder.h"
+#include "common/types/types.h"
 #include "common/types/value/value.h"
 #include "main/prepared_statement_manager.h"
 #include "planner/operator/logical_plan.h" // IWYU pragma: keep
@@ -76,6 +77,57 @@ std::unique_ptr<ArrowSchema> PreparedStatement::getArrowSchema() const {
         false /* fallbackExtensionTypes */);
 }
 
+// LogicalType equality ignores STRUCT field names, but a plan reads struct fields by the position
+// their names had when it was bound. UNION, NODE and REL are structs physically, and MAP is a list
+// of structs.
+static bool hasSameTypeAndFieldNames(const LogicalType& left, const LogicalType& right) {
+    if (left != right) {
+        return false;
+    }
+    switch (left.getPhysicalType()) {
+    case PhysicalTypeID::STRUCT: {
+        const auto& leftFields = StructType::getFields(left);
+        const auto& rightFields = StructType::getFields(right);
+        for (auto i = 0u; i < leftFields.size(); i++) {
+            if (leftFields[i].getName() != rightFields[i].getName() ||
+                !hasSameTypeAndFieldNames(leftFields[i].getType(), rightFields[i].getType())) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case PhysicalTypeID::LIST:
+        return hasSameTypeAndFieldNames(ListType::getChildType(left),
+            ListType::getChildType(right));
+    case PhysicalTypeID::ARRAY:
+        return hasSameTypeAndFieldNames(ArrayType::getChildType(left),
+            ArrayType::getChildType(right));
+    case PhysicalTypeID::ANY:
+    case PhysicalTypeID::BOOL:
+    case PhysicalTypeID::INT64:
+    case PhysicalTypeID::INT32:
+    case PhysicalTypeID::INT16:
+    case PhysicalTypeID::INT8:
+    case PhysicalTypeID::UINT64:
+    case PhysicalTypeID::UINT32:
+    case PhysicalTypeID::UINT16:
+    case PhysicalTypeID::UINT8:
+    case PhysicalTypeID::INT128:
+    case PhysicalTypeID::DOUBLE:
+    case PhysicalTypeID::FLOAT:
+    case PhysicalTypeID::INTERVAL:
+    case PhysicalTypeID::INTERNAL_ID:
+    case PhysicalTypeID::ALP_EXCEPTION_FLOAT:
+    case PhysicalTypeID::ALP_EXCEPTION_DOUBLE:
+    case PhysicalTypeID::UINT128:
+    case PhysicalTypeID::STRING:
+    case PhysicalTypeID::JSON:
+    case PhysicalTypeID::POINTER:
+        return true;
+    }
+    return false;
+}
+
 bool PreparedStatement::canReuseCachedPlanWith(
     const std::unordered_map<std::string, std::unique_ptr<Value>>& inputParams) const {
     if (!unknownParameters.empty() && !unknownParametersBound) {
@@ -85,7 +137,7 @@ bool PreparedStatement::canReuseCachedPlanWith(
         if (!parameterMap.contains(key)) {
             return false;
         }
-        if (parameterMap.at(key)->getDataType() != value->getDataType()) {
+        if (!hasSameTypeAndFieldNames(parameterMap.at(key)->getDataType(), value->getDataType())) {
             return false;
         }
     }
@@ -127,7 +179,7 @@ void PreparedStatement::setParameter(const std::string& name, Value value) {
         throw BinderException(std::format("Parameter {} not found.", name));
     }
     auto& oldValue = parameterMap.at(name);
-    if (oldValue->getDataType() != value.getDataType()) {
+    if (!hasSameTypeAndFieldNames(oldValue->getDataType(), value.getDataType())) {
         throw BinderException(std::format("Cannot update parameter {} with type {}. Expected {}.",
             name, value.getDataType().toString(), oldValue->getDataType().toString()));
     }
