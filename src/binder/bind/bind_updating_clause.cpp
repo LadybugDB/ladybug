@@ -568,8 +568,14 @@ BoundSetPropertyInfo Binder::bindSetPropertyInfo(const ParsedExpression* column,
     auto boundSetItem = bindSetItem(column, columnData);
     auto boundColumn = boundSetItem.first;
     auto boundColumnData = boundSetItem.second;
+    // n.rowid binds to a function over the internal ID, not to a stored property.
+    if (boundColumn->expressionType != ExpressionType::PROPERTY) {
+        throw BinderException(std::format(
+            "Cannot set expression {} with type {}. Expect node or rel property.",
+            boundColumn->toString(), ExpressionTypeUtil::toString(boundColumn->expressionType)));
+    }
     auto& nodeOrRel = expr->constCast<NodeOrRelExpression>();
-    auto& property = boundSetItem.first->constCast<PropertyExpression>();
+    auto& property = boundColumn->constCast<PropertyExpression>();
     // Check secondary index constraint
     auto catalog = Catalog::Get(*clientContext);
     auto transaction = transaction::Transaction::Get(*clientContext);
