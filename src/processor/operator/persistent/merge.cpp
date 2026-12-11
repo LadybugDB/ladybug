@@ -19,6 +19,7 @@ std::string MergePrintInfo::toString() const {
 }
 
 void Merge::initLocalStateInternal(ResultSet* resultSet_, ExecutionContext* context) {
+    pendingValues->resetForQuery(context->queryID);
     for (auto& executor : nodeInsertExecutors) {
         executor.init(resultSet, context);
     }
@@ -36,6 +37,9 @@ void Merge::initLocalStateInternal(ResultSet* resultSet_, ExecutionContext* cont
     }
     for (auto& executor : onMatchRelSetExecutors) {
         executor->init(resultSet, context);
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.init(*resultSet);
     }
     for (auto& evaluator : info.keyEvaluators) {
         evaluator->init(*resultSet_, context->clientContext);
@@ -66,10 +70,19 @@ bool MergeLocalState::patternExists() const {
 
 void Merge::executeOnMatch(ExecutionContext* context) {
     for (auto& executor : onMatchNodeSetExecutors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(*pendingValues);
+        }
+        executor->set(context, pendingValues.get());
     }
     for (auto& executor : onMatchRelSetExecutors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(*pendingValues);
+        }
+        executor->set(context, pendingValues.get());
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(*pendingValues);
     }
 }
 
@@ -90,13 +103,26 @@ void Merge::executeOnCreatedPattern(PatternCreationInfo& patternCreationInfo,
         auto& executor = onMatchNodeSetExecutors[i];
         auto nodeIDToSet = patternCreationInfo.getPatternID(i);
         executor->setNodeID(nodeIDToSet);
-        executor->set(context);
     }
     for (auto i = 0u; i < onMatchRelSetExecutors.size(); i++) {
         auto& executor = onMatchRelSetExecutors[i];
         auto relIDToSet = patternCreationInfo.getPatternID(i + onMatchNodeSetExecutors.size());
         executor->setRelID(relIDToSet);
-        executor->set(context);
+    }
+    for (auto& executor : onMatchNodeSetExecutors) {
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(*pendingValues);
+        }
+        executor->set(context, pendingValues.get());
+    }
+    for (auto& executor : onMatchRelSetExecutors) {
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(*pendingValues);
+        }
+        executor->set(context, pendingValues.get());
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(*pendingValues);
     }
 }
 
@@ -116,10 +142,19 @@ void Merge::executeOnNewPattern(PatternCreationInfo& patternCreationInfo,
             info.storeInsertedPatternIDs, relID);
     }
     for (auto& executor : onCreateNodeSetExecutors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(*pendingValues);
+        }
+        executor->set(context, pendingValues.get());
     }
     for (auto& executor : onCreateRelSetExecutors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(*pendingValues);
+        }
+        executor->set(context, pendingValues.get());
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(*pendingValues);
     }
 }
 

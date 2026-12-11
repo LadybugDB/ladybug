@@ -54,6 +54,7 @@ private:
     void visitInsertInfo(const planner::LogicalInsertInfo& info);
 
     void collectExpressionsInUse(std::shared_ptr<binder::Expression> expression);
+    void collectInternalIDsForPropertiesInUse(const planner::Schema* schema);
 
     binder::expression_vector pruneExpressions(const binder::expression_vector& expressions);
 

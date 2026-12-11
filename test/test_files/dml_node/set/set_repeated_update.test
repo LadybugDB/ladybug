@@ -1,0 +1,278 @@
+-DATASET CSV empty
+--
+
+-CASE SetNodeRepeatedIncrementIssue1817
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, c1 INT64, c2 INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:B {id: 10, c1: 0, c2: 0});
+---- ok
+-STATEMENT MATCH (a:A), (b:B {id: 10}) CREATE (a)-[:E]->(b);
+---- ok
+-STATEMENT MATCH (a:A)-[:E]->(b:B) SET b.c1 = b.c1 + 1 RETURN max(b.c1) AS c;
+---- 1
+2
+-STATEMENT MATCH (b:B) RETURN b.c1;
+---- 1
+2
+-STATEMENT MATCH (a:A)-[:E]->(b:B) WITH b, count(*) AS cnt SET b.c2 = b.c2 + cnt RETURN b.c2 AS c;
+---- 1
+2
+
+-CASE SetNodeRepeatedIncrementAcrossBatches
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, c1 INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B);
+---- ok
+-STATEMENT COPY A FROM (UNWIND range(1, 3000) AS i RETURN i);
+---- ok
+-STATEMENT CREATE (:B {id: 10, c1: 0});
+---- ok
+-STATEMENT MATCH (a:A), (b:B {id: 10}) CREATE (a)-[:E]->(b);
+---- ok
+-STATEMENT MATCH (a:A)-[:E]->(b:B) SET b.c1 = b.c1 + 1 RETURN max(b.c1) AS c;
+---- 1
+3000
+-STATEMENT MATCH (b:B) RETURN b.c1;
+---- 1
+3000
+
+-CASE SetNodeMultipleAssignmentsInSameClause
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, c1 INT64, c2 INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:A {id: 3}), (:B {id: 10, c1: 0, c2: 0});
+---- ok
+-STATEMENT MATCH (a:A), (b:B {id: 10}) CREATE (a)-[:E]->(b);
+---- ok
+# Out-of-order dependency: c2 reads c1 which is updated by the second assignment
+-STATEMENT MATCH (a:A)-[:E]->(b:B) SET b.c2 = b.c1 + 10, b.c1 = b.c1 + 1 RETURN max(b.c1), max(b.c2);
+---- 1
+3|12
+-STATEMENT MATCH (b:B) RETURN b.c1, b.c2;
+---- 1
+3|12
+# In-order dependency: c1 updated first, then c2 reads updated c1
+-STATEMENT MATCH (a:A)-[:E]->(b:B) SET b.c1 = b.c1 + 1, b.c2 = b.c1 * 10 RETURN max(b.c1), max(b.c2);
+---- 1
+6|60
+-STATEMENT MATCH (b:B) RETURN b.c1, b.c2;
+---- 1
+6|60
+
+-CASE SetNodeConsecutiveSetClauses
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, c1 INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:B {id: 10, c1: 0});
+---- ok
+-STATEMENT MATCH (a:A), (b:B {id: 10}) CREATE (a)-[:E]->(b);
+---- ok
+# First SET runs over 2 rows: 0 -> 1 -> 2. Second SET runs over 2 rows starting from 2: 2 -> 12 -> 22.
+-STATEMENT MATCH (a:A)-[:E]->(b:B) SET b.c1 = b.c1 + 1 SET b.c1 = b.c1 + 10 RETURN max(b.c1);
+---- 1
+22
+-STATEMENT MATCH (b:B) RETURN b.c1;
+---- 1
+22
+
+-CASE SetNodeAliasedVariablesSameNode
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, c1 INT64);
+---- ok
+-STATEMENT CREATE (:B {id: 10, c1: 0});
+---- ok
+-STATEMENT MATCH (a:B), (b:B) WHERE a.id = b.id SET a.c1 = a.c1 + 1, b.c1 = b.c1 + 1 RETURN a.c1, b.c1;
+---- 1
+2|2
+-STATEMENT MATCH (b:B) RETURN b.c1;
+---- 1
+2
+
+-CASE SetNodeStringListAndNullTransitions
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, s STRING, l INT64[], c INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:A {id: 3}), (:B {id: 10, s: 'x', l: [], c: NULL});
+---- ok
+-STATEMENT MATCH (a:A), (b:B {id: 10}) CREATE (a)-[:E]->(b);
+---- ok
+-STATEMENT MATCH (a:A)-[:E]->(b:B) SET b.s = b.s + 'a', b.l = list_append(b.l, 1), b.c = CASE WHEN b.c IS NULL THEN 1 ELSE b.c + 1 END RETURN max(b.c);
+---- 1
+3
+-STATEMENT MATCH (b:B) RETURN b.s, b.l, b.c;
+---- 1
+xaaa|[1,1,1]|3
+# Transition non-NULL -> NULL -> non-NULL -> NULL across 3 rows
+-STATEMENT MATCH (a:A)-[:E]->(b:B) SET b.c = CASE WHEN b.c IS NULL THEN 100 ELSE NULL END RETURN b.c;
+---- 3
+
+100
+
+-STATEMENT MATCH (b:B) RETURN b.c;
+---- 1
+
+
+-CASE SetNodeOptionalMatchWithNull
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, c1 INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:A {id: 3}), (:B {id: 10, c1: 0});
+---- ok
+-STATEMENT MATCH (a:A), (b:B {id: 10}) WHERE a.id <= 2 CREATE (a)-[:E]->(b);
+---- ok
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:B) SET b.c1 = b.c1 + 1;
+---- ok
+-STATEMENT MATCH (b:B) RETURN b.c1;
+---- 1
+2
+
+-CASE SetNodeMultiLabelRepeatedIncrement
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B1(id INT64 PRIMARY KEY, c1 INT64);
+---- ok
+-STATEMENT CREATE NODE TABLE B2(id INT64 PRIMARY KEY, extra STRING, c1 INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B1, FROM A TO B2);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:B1 {id: 10, c1: 0}), (:B2 {id: 20, extra: 'hi', c1: 10});
+---- ok
+-STATEMENT MATCH (a:A), (b:B1 {id: 10}) CREATE (a)-[:E]->(b);
+---- ok
+-STATEMENT MATCH (a:A), (b:B2 {id: 20}) CREATE (a)-[:E]->(b);
+---- ok
+-STATEMENT MATCH (a:A)-[:E]->(b:B1:B2) SET b.c1 = b.c1 + 1;
+---- ok
+-STATEMENT MATCH (b:B1) RETURN b.c1;
+---- 1
+2
+-STATEMENT MATCH (b:B2) RETURN b.c1;
+---- 1
+12
+
+-CASE SetRelRepeatedIncrement
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B, w INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:A {id: 3}), (:B {id: 10});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 10}) CREATE (a)-[:E {w: 0}]->(b);
+---- ok
+-STATEMENT MATCH (a:A)-[e:E]->(b:B), (x:A) SET e.w = e.w + 1 RETURN max(e.w);
+---- 1
+3
+-STATEMENT MATCH ()-[e:E]->() RETURN e.w;
+---- 1
+3
+
+-CASE SetRelMultiLabelRepeatedIncrement
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE E1(FROM A TO B, w INT64);
+---- ok
+-STATEMENT CREATE REL TABLE E2(FROM A TO B, tag STRING, w INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:B {id: 10});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 10}) CREATE (a)-[:E1 {w: 0}]->(b), (a)-[:E2 {tag: 't', w: 10}]->(b);
+---- ok
+-STATEMENT MATCH (a:A)-[e:E1|E2]->(b:B), (x:A) SET e.w = e.w + 1;
+---- ok
+-STATEMENT MATCH ()-[e:E1]->() RETURN e.w;
+---- 1
+2
+-STATEMENT MATCH ()-[e:E2]->() RETURN e.w;
+---- 1
+12
+
+-CASE MergeOnCreateAndOnMatchSetIncrement
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, c1 INT64);
+---- ok
+-STATEMENT UNWIND [1, 2, 3] AS x MERGE (b:B {id: 10}) ON CREATE SET b.c1 = 1 ON MATCH SET b.c1 = b.c1 + 1 RETURN b.c1;
+---- 3
+1
+2
+3
+-STATEMENT MATCH (b:B) RETURN b.c1;
+---- 1
+3
+
+-CASE SetNodeAliasedReadModifyWriteWithFanOut
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, c1 INT64, c2 INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:A {id: 3}), (:B {id: 10, c1: 0, c2: 0});
+---- ok
+# Single-assignment SET reading through a different alias b.c1 with fan-out
+-STATEMENT MATCH (x:A), (a:B), (b:B) WHERE a.id = b.id SET a.c1 = b.c1 + 1 RETURN a.c1, b.c1;
+---- 3
+1|1
+2|2
+3|3
+-STATEMENT MATCH (b:B) RETURN b.c1;
+---- 1
+3
+# Cross-property write reading b.c1 updated via alias a.c1
+-STATEMENT MATCH (x:A), (a:B), (b:B) WHERE a.id = b.id SET a.c1 = a.c1 + 1, b.c2 = b.c1 + 10 RETURN a.c1, b.c1, b.c2;
+---- 3
+4|4|14
+5|5|15
+6|6|16
+-STATEMENT MATCH (b:B) RETURN b.c1, b.c2;
+---- 1
+6|16
+# RETURN of an unwritten alias sees updated value on every row
+-STATEMENT MATCH (x:A), (a:B), (b:B) WHERE a.id = b.id SET a.c1 = a.c1 + 1 RETURN b.c1;
+---- 3
+7
+8
+9
+# Consecutive SET clauses with aliased variables
+-STATEMENT MATCH (x:A), (a:B), (b:B) WHERE a.id = b.id SET a.c1 = a.c1 + 1 SET b.c2 = b.c1 + 100 RETURN max(a.c1), max(b.c1), max(b.c2);
+---- 1
+12|12|112
+-STATEMENT MATCH (b:B) RETURN b.c1, b.c2;
+---- 1
+12|112
+
+-CASE SetRelAliasedReadModifyWriteWithFanOut
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO B, w INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:B {id: 10});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 10}) CREATE (a)-[:E {w: 0}]->(b);
+---- ok
+-STATEMENT MATCH (x:A), (a:A)-[e1:E]->(b:B), (a2:A)-[e2:E]->(b2:B) WHERE a.id = a2.id AND b.id = b2.id SET e1.w = e2.w + 1 RETURN e1.w, e2.w;
+---- 2
+1|1
+2|2
+-STATEMENT MATCH ()-[e:E]->() RETURN e.w;
+---- 1
+2

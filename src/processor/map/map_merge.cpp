@@ -119,7 +119,8 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapMerge(const LogicalOperator* lo
         existenceMarkPos};
     return std::make_unique<Merge>(std::move(nodeInsertExecutors), std::move(relInsertExecutors),
         std::move(onCreateNodeSetExecutors), std::move(onCreateRelSetExecutors),
-        std::move(onMatchNodeSetExecutors), std::move(onMatchRelSetExecutors), std::move(mergeInfo),
+        std::move(onMatchNodeSetExecutors), std::move(onMatchRelSetExecutors),
+        getPropertyRefreshInfos(*inSchema), getOrCreatePendingSetValueMap(), std::move(mergeInfo),
         std::move(prevOperator), getOperatorID(), std::move(printInfo));
 }
 

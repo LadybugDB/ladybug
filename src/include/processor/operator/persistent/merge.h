@@ -77,7 +77,9 @@ public:
         std::vector<std::unique_ptr<NodeSetExecutor>> onCreateNodeSetExecutors,
         std::vector<std::unique_ptr<RelSetExecutor>> onCreateRelSetExecutors,
         std::vector<std::unique_ptr<NodeSetExecutor>> onMatchNodeSetExecutors,
-        std::vector<std::unique_ptr<RelSetExecutor>> onMatchRelSetExecutors, MergeInfo info,
+        std::vector<std::unique_ptr<RelSetExecutor>> onMatchRelSetExecutors,
+        std::vector<PropertyRefreshInfo> propertyRefreshInfos,
+        std::shared_ptr<PendingSetValueMap> pendingValues, MergeInfo info,
         std::unique_ptr<PhysicalOperator> child, uint32_t id,
         std::unique_ptr<OPPrintInfo> printInfo)
         : PhysicalOperator{type_, std::move(child), id, std::move(printInfo)},
@@ -86,7 +88,9 @@ public:
           onCreateNodeSetExecutors{std::move(onCreateNodeSetExecutors)},
           onCreateRelSetExecutors{std::move(onCreateRelSetExecutors)},
           onMatchNodeSetExecutors{std::move(onMatchNodeSetExecutors)},
-          onMatchRelSetExecutors{std::move(onMatchRelSetExecutors)}, info{std::move(info)} {}
+          onMatchRelSetExecutors{std::move(onMatchRelSetExecutors)},
+          propertyRefreshInfos{std::move(propertyRefreshInfos)},
+          pendingValues{std::move(pendingValues)}, info{std::move(info)} {}
 
     bool isParallel() const override { return false; }
 
@@ -98,8 +102,8 @@ public:
         return std::make_unique<Merge>(copyVector(nodeInsertExecutors),
             copyVector(relInsertExecutors), copyVector(onCreateNodeSetExecutors),
             copyVector(onCreateRelSetExecutors), copyVector(onMatchNodeSetExecutors),
-            copyVector(onMatchRelSetExecutors), info.copy(), children[0]->copy(), id,
-            printInfo->copy());
+            copyVector(onMatchRelSetExecutors), copyVector(propertyRefreshInfos), pendingValues,
+            info.copy(), children[0]->copy(), id, printInfo->copy());
     }
 
 private:
@@ -121,6 +125,8 @@ private:
     std::vector<std::unique_ptr<NodeSetExecutor>> onMatchNodeSetExecutors;
     std::vector<std::unique_ptr<RelSetExecutor>> onMatchRelSetExecutors;
 
+    std::vector<PropertyRefreshInfo> propertyRefreshInfos;
+    std::shared_ptr<PendingSetValueMap> pendingValues;
     MergeInfo info;
     MergeLocalState localState;
 };

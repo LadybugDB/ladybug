@@ -279,12 +279,38 @@ void ProjectionPushDownOptimizer::visitMerge(LogicalOperator* op) {
     for (auto& info : merge.getOnMatchSetRelInfos()) {
         visitSetInfo(info);
     }
+    collectInternalIDsForPropertiesInUse(op->getChild(0)->getSchema());
 }
 
 void ProjectionPushDownOptimizer::visitSetProperty(LogicalOperator* op) {
     auto& set = op->constCast<LogicalSetProperty>();
     for (auto& info : set.getInfos()) {
         visitSetInfo(info);
+    }
+    collectInternalIDsForPropertiesInUse(op->getChild(0)->getSchema());
+}
+
+void ProjectionPushDownOptimizer::collectInternalIDsForPropertiesInUse(
+    const planner::Schema* schema) {
+    std::unordered_set<std::string> varNames;
+    for (auto& expr : propertiesInUse) {
+        if (expr->expressionType == ExpressionType::PROPERTY) {
+            auto& prop = expr->constCast<PropertyExpression>();
+            if (!prop.isInternalID()) {
+                varNames.insert(prop.getVariableName());
+            }
+        }
+    }
+    if (varNames.empty()) {
+        return;
+    }
+    for (auto& expr : schema->getExpressionsInScope()) {
+        if (expr->expressionType == ExpressionType::PROPERTY) {
+            auto& prop = expr->constCast<PropertyExpression>();
+            if (prop.isInternalID() && varNames.contains(prop.getVariableName())) {
+                collectExpressionsInUse(expr);
+            }
+        }
     }
 }
 
