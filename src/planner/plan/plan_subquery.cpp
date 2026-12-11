@@ -2190,6 +2190,41 @@ static bool boundExpandOuterOrderReaches(const planner::LogicalOperator* op) {
     return false;
 }
 
+// Whether the outer yields each bound node at most once: a DISTINCT or GROUP BY keyed on
+// that node alone (its ID, plus any of its properties), with nothing above it that could
+// repeat a row.
+static bool boundExpandOuterHasUniqueBoundNode(const planner::LogicalOperator* op,
+    const binder::PropertyExpression& boundNodeID) {
+    using T = planner::LogicalOperatorType;
+    binder::expression_vector keys;
+    switch (op->getOperatorType()) {
+    case T::PROJECTION:
+    case T::FLATTEN:
+    case T::FILTER:
+    case T::MULTIPLICITY_REDUCER:
+    case T::LIMIT:
+        return boundExpandOuterHasUniqueBoundNode(op->getChild(0).get(), boundNodeID);
+    case T::DISTINCT:
+        keys = op->constCast<planner::LogicalDistinct>().getKeys();
+        break;
+    case T::AGGREGATE:
+        keys = op->constCast<planner::LogicalAggregate>().getKeys();
+        break;
+    default:
+        return false;
+    }
+    auto hasBoundNodeID = false;
+    for (auto& key : keys) {
+        if (key->expressionType != ExpressionType::PROPERTY ||
+            key->constCast<PropertyExpression>().getVariableName() !=
+                boundNodeID.getVariableName()) {
+            return false;
+        }
+        hasBoundNodeID |= key->getUniqueName() == boundNodeID.getUniqueName();
+    }
+    return hasBoundNodeID;
+}
+
 // Bound expand: single-hop regular MATCH with exactly one bound endpoint, planned as
 // a correlated index-nested-loop over CSR instead of scan + hash join.
 // Generalizes the lookup-join idea (small-outer INLJ) from PK lookups to adjacency
@@ -2197,7 +2232,9 @@ static bool boundExpandOuterOrderReaches(const planner::LogicalOperator* op) {
 // - small flat trusted outer (same LOOKUP_JOIN_MAX_OUTER_CARDINALITY cap, checked
 //   before and after flattening, since an unflat outer understates the probe count;
 //   credibility analysis and extend-depth cap as in tryPlanLookupJoin);
-// - cost comparison of the worst-case fan-out against the eliminated scan, skipped
+// - cost comparison of the worst-case fan-out against the eliminated scan. An outer
+//   with one row per bound node (DISTINCT or GROUP BY on it) needs no trust and no
+//   worst case, and compares the rels read from either end instead. Both are skipped
 //   only when the outer carries a literal LIMIT within the cap (a user-constrained
 //   driving side where the INLJ win is largest, even though a deep LIMIT does not
 //   prove the outer small);
@@ -2275,7 +2312,33 @@ bool Planner::tryPlanBoundExpand(const QueryGraphCollection& queryGraphCollectio
     // the cap anywhere in the outer skips both checks as a user-constrained-driving-side
     // heuristic (see boundExpandOuterHasLimitWithinCap); the pre/post-flatten caps above
     // still guard the estimate.
-    if (!boundExpandOuterHasLimitWithinCap(workingPlan.getLastOperator().get())) {
+    const auto hasLimitWithinCap =
+        boundExpandOuterHasLimitWithinCap(workingPlan.getLastOperator().get());
+    if (!hasLimitWithinCap && boundExpandOuterHasUniqueBoundNode(leftPlan.getLastOperator().get(),
+                                  *boundNode->getInternalID())) {
+        // One row per bound node: each rel list is read at most once, as a rel scan from
+        // the bound side would. The hash join can only read less by starting from the
+        // neighbours when a predicate leaves few of them: compare the estimated rels read
+        // from either end.
+        LogicalPlan nbrPlan;
+        appendScanNodeTable(nbrNode->getInternalID(), nbrNode->getTableIDs(),
+            getProperties(*nbrNode), nbrPlan, nbrNode.get());
+        for (auto& pred : predicates) {
+            if (boundExpandPredicateOnlyOnTarget(pred, *nbrNode)) {
+                appendFilter(pred, nbrPlan);
+            }
+        }
+        auto* transaction = transaction::Transaction::Get(*clientContext);
+        const auto relsFromBound =
+            static_cast<double>(numProbes) *
+            cardinalityEstimator.getExtensionRate(*rel, *boundNode, dir, transaction);
+        const auto relsFromNbr = static_cast<double>(nbrPlan.getCardinality()) *
+                                 cardinalityEstimator.getExtensionRate(*rel, *nbrNode,
+                                     chainExtendDirection(*rel, *nbrNode), transaction);
+        if (relsFromBound > relsFromNbr) {
+            return false;
+        }
+    } else if (!hasLimitWithinCap) {
         BoundExpandOuterAnalysis analysis;
         analyzeBoundExpandOuterPlan(workingPlan.getLastOperator().get(), cardinalityEstimator, 0,
             analysis);

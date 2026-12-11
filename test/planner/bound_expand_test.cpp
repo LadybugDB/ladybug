@@ -65,13 +65,51 @@ TEST_F(BoundExpandTest, DistinctLimitKeepsFlatten) {
     EXPECT_TRUE(hasOp(plan->getLastOperator().get(), planner::LogicalOperatorType::FLATTEN));
 }
 
-TEST_F(BoundExpandTest, GroupByWithoutLimitFallsBack) {
-    // The outer's AGGREGATE is not on the credibility allowlist, so the trust check
-    // fails closed before the cost comparison is even reached: the GROUP BY outer
-    // stays on the hash-join path.
-    auto plan = getRoot("MATCH (a:person)-[:knows]->(x:person) WITH a, count(*) AS c "
-                        "MATCH (a)-[:knows]->(b:person) RETURN count(*)");
+TEST_F(BoundExpandTest, OuterWithOneRowPerBoundNodeNeedsNoLimit) {
+    // DISTINCT and GROUP BY are not on the credibility allowlist, but keyed on the
+    // bound node alone they yield it once, so the extend reads each rel list at most
+    // once and takes the bound-expand path without the trust and worst-case checks.
+    // The node's own properties as further keys, and a filter above, keep it unique.
+    for (const auto* outer : {"WITH DISTINCT a", "WITH a, count(*) AS c",
+             "WITH DISTINCT a, a.fName AS n", "WITH a, a.fName AS n, count(*) AS c",
+             "WITH DISTINCT a WHERE a.age > 20", "WITH DISTINCT a LIMIT 5000"}) {
+        auto plan = getRoot(std::string("MATCH (a:person)-[:knows]->(x:person) ") + outer +
+                            " MATCH (a)-[:knows]->(b:person) RETURN count(*)");
+        EXPECT_TRUE(hasBoundFlattenExtend(plan->getLastOperator().get())) << outer;
+    }
+}
+
+TEST_F(BoundExpandTest, OuterRepeatingBoundNodeFallsBack) {
+    // A second key or an UNWIND above lets the bound node repeat, so the outer is
+    // untrusted again and the trust check fails closed: the hash-join path stays.
+    for (const auto* outer :
+        {"WITH DISTINCT a, x", "WITH a, x, count(*) AS c", "WITH DISTINCT a UNWIND [1, 2] AS i"}) {
+        auto plan = getRoot(std::string("MATCH (a:person)-[:knows]->(x:person) ") + outer +
+                            " MATCH (a)-[:knows]->(b:person) RETURN count(*)");
+        EXPECT_FALSE(hasBoundFlattenExtend(plan->getLastOperator().get())) << outer;
+    }
+}
+
+TEST_F(BoundExpandTest, SelectiveNeighbourPredicateFallsBack) {
+    // One row per bound node, but the predicate leaves few neighbours: a hash join
+    // starting from them reads fewer rels than an extend from every outer node.
+    auto plan = getRoot("MATCH (a:person)-[:knows]->(x:person) WITH DISTINCT a "
+                        "MATCH (a)-[:knows]->(b:person) WHERE b.fName = 'Alice' RETURN count(*)");
     EXPECT_FALSE(hasBoundFlattenExtend(plan->getLastOperator().get()));
+}
+
+TEST_F(BoundExpandTest, WeakNeighbourPredicateKeepsBoundExpand) {
+    // The predicate keeps an estimated tenth of 100 neighbours, still more than the
+    // outer's one node.
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE ring (ID INT64, PRIMARY KEY (ID));")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE REL TABLE nextTo (FROM ring TO ring);")->isSuccess());
+    ASSERT_TRUE(conn->query("UNWIND range(0, 99) AS i CREATE (:ring {ID: i});")->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (a:ring), (b:ring) WHERE b.ID = (a.ID + 1) % 100 "
+                            "CREATE (a)-[:nextTo]->(b);")
+                    ->isSuccess());
+    auto plan = getRoot("MATCH (a:ring)-[:nextTo]->(x:ring) WHERE x.ID = 5 WITH DISTINCT a "
+                        "MATCH (a)-[:nextTo]->(b:ring) WHERE b.ID > 50 RETURN count(*)");
+    EXPECT_TRUE(hasBoundFlattenExtend(plan->getLastOperator().get()));
 }
 
 TEST_F(BoundExpandTest, CostComparisonFiresOnSmallTrustedOuter) {
@@ -189,6 +227,9 @@ TEST_F(BoundExpandMultithreadTest, FactorizedOuterReadsBackCorrectCounts) {
          "MATCH (a)-[:knows]->(b:person) WITH a, c, count(*) AS n WHERE c <> n "
          "RETURN count(*)",
             "0"},
+        {"MATCH (a:person)-[:knows]->(x:person) WITH DISTINCT a "
+         "MATCH (a)-[:knows]->(b:person) RETURN count(*)",
+            "14"},
     };
     for (const uint64_t threads : {1u, 8u, 16u}) {
         conn->setMaxNumThreadForExec(threads);
