@@ -1,5 +1,6 @@
 #include "binder/expression/property_expression.h"
 #include "binder/expression/rel_expression.h"
+#include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "main/client_context.h"
 #include "planner/operator/persistent/logical_set.h"
@@ -9,6 +10,7 @@
 #include "storage/partition_storage_registry.h"
 #include "storage/storage_manager.h"
 #include "storage/table/table.h"
+#include "transaction/transaction.h"
 
 using namespace lbug::binder;
 using namespace lbug::common;
@@ -102,6 +104,81 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapSetProperty(
     }
 }
 
+std::shared_ptr<PendingSetValueMap> PlanMapper::getOrCreatePendingSetValueMap() {
+    if (!pendingSetValues) {
+        pendingSetValues = std::make_shared<PendingSetValueMap>();
+    }
+    return pendingSetValues;
+}
+
+std::vector<PropertyRefreshInfo> PlanMapper::getPropertyRefreshInfos(const Schema& schema) const {
+    std::unordered_map<std::string, DataPos> varNameToIDPos;
+    for (auto& expr : schema.getExpressionsInScope()) {
+        if (expr->expressionType == ExpressionType::PROPERTY) {
+            auto& prop = expr->constCast<PropertyExpression>();
+            if (prop.isInternalID()) {
+                varNameToIDPos.emplace(prop.getVariableName(), getDataPos(*expr, schema));
+            }
+        }
+    }
+    std::vector<PropertyRefreshInfo> refreshInfos;
+    if (varNameToIDPos.empty()) {
+        return refreshInfos;
+    }
+    auto* catalog = Catalog::Get(*clientContext);
+    auto* txn = Transaction::Get(*clientContext);
+    for (auto& expr : schema.getExpressionsInScope()) {
+        if (expr->expressionType != ExpressionType::PROPERTY) {
+            continue;
+        }
+        auto& prop = expr->constCast<PropertyExpression>();
+        if (prop.isInternalID()) {
+            continue;
+        }
+        auto idIt = varNameToIDPos.find(prop.getVariableName());
+        if (idIt == varNameToIDPos.end()) {
+            continue;
+        }
+        auto propPos = getDataPos(*expr, schema);
+        if (prop.isSingleLabel()) {
+            auto tableID = prop.getSingleTableID();
+            if (!catalog->containsTable(txn, tableID)) {
+                continue;
+            }
+            auto* entry = catalog->getTableCatalogEntry(txn, tableID);
+            if (!entry->containsProperty(prop.getPropertyName())) {
+                continue;
+            }
+            refreshInfos.emplace_back(idIt->second, propPos,
+                entry->getColumnID(prop.getPropertyName()));
+        } else {
+            table_id_map_t<column_id_t> tableIDToColumnID;
+            for (auto& [tableID, singleInfo] : prop.getInfos()) {
+                if (!singleInfo.exists || !catalog->containsTable(txn, tableID)) {
+                    continue;
+                }
+                auto* entry = catalog->getTableCatalogEntry(txn, tableID);
+                if (!entry->containsProperty(prop.getPropertyName())) {
+                    continue;
+                }
+                auto colID = entry->getColumnID(prop.getPropertyName());
+                if (entry->getType() == CatalogEntryType::REL_GROUP_ENTRY) {
+                    auto& relGroupEntry = entry->constCast<RelGroupCatalogEntry>();
+                    for (auto& relEntryInfo : relGroupEntry.getRelEntryInfos()) {
+                        tableIDToColumnID.emplace(relEntryInfo.oid, colID);
+                    }
+                } else {
+                    tableIDToColumnID.emplace(tableID, colID);
+                }
+            }
+            if (!tableIDToColumnID.empty()) {
+                refreshInfos.emplace_back(idIt->second, propPos, std::move(tableIDToColumnID));
+            }
+        }
+    }
+    return refreshInfos;
+}
+
 std::unique_ptr<PhysicalOperator> PlanMapper::mapSetNodeProperty(
     const LogicalOperator* logicalOperator) {
     auto set = logicalOperator->constPtrCast<LogicalSetProperty>();
@@ -116,8 +193,9 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapSetNodeProperty(
         expressions.emplace_back(info.column, info.columnData);
     }
     auto printInfo = std::make_unique<SetPropertyPrintInfo>(expressions);
-    return std::make_unique<SetNodeProperty>(std::move(executors), std::move(prevOperator),
-        getOperatorID(), std::move(printInfo));
+    return std::make_unique<SetNodeProperty>(std::move(executors),
+        getPropertyRefreshInfos(*inSchema), getOrCreatePendingSetValueMap(),
+        std::move(prevOperator), getOperatorID(), std::move(printInfo));
 }
 
 std::unique_ptr<RelSetExecutor> PlanMapper::getRelSetExecutor(const BoundSetPropertyInfo& boundInfo,
@@ -174,8 +252,9 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapSetRelProperty(
         expressions.emplace_back(info.column, info.columnData);
     }
     auto printInfo = std::make_unique<SetPropertyPrintInfo>(expressions);
-    return std::make_unique<SetRelProperty>(std::move(executors), std::move(prevOperator),
-        getOperatorID(), std::move(printInfo));
+    return std::make_unique<SetRelProperty>(std::move(executors),
+        getPropertyRefreshInfos(*inSchema), getOrCreatePendingSetValueMap(),
+        std::move(prevOperator), getOperatorID(), std::move(printInfo));
 }
 
 } // namespace processor

@@ -28,10 +28,12 @@ class SetNodeProperty final : public PhysicalOperator {
 
 public:
     SetNodeProperty(std::vector<std::unique_ptr<NodeSetExecutor>> executors,
-        std::unique_ptr<PhysicalOperator> child, uint32_t id,
-        std::unique_ptr<OPPrintInfo> printInfo)
+        std::vector<PropertyRefreshInfo> propertyRefreshInfos,
+        std::shared_ptr<PendingSetValueMap> pendingValues, std::unique_ptr<PhysicalOperator> child,
+        uint32_t id, std::unique_ptr<OPPrintInfo> printInfo)
         : PhysicalOperator{type_, std::move(child), id, std::move(printInfo)},
-          executors{std::move(executors)} {}
+          executors{std::move(executors)}, propertyRefreshInfos{std::move(propertyRefreshInfos)},
+          pendingValues{std::move(pendingValues)} {}
 
     bool isParallel() const override { return false; }
 
@@ -40,12 +42,15 @@ public:
     bool getNextTuplesInternal(ExecutionContext* context) override;
 
     std::unique_ptr<PhysicalOperator> copy() override {
-        return std::make_unique<SetNodeProperty>(copyVector(executors), children[0]->copy(), id,
+        return std::make_unique<SetNodeProperty>(copyVector(executors),
+            copyVector(propertyRefreshInfos), pendingValues, children[0]->copy(), id,
             printInfo->copy());
     }
 
 private:
     std::vector<std::unique_ptr<NodeSetExecutor>> executors;
+    std::vector<PropertyRefreshInfo> propertyRefreshInfos;
+    std::shared_ptr<PendingSetValueMap> pendingValues;
 };
 
 class SetRelProperty final : public PhysicalOperator {
@@ -53,10 +58,12 @@ class SetRelProperty final : public PhysicalOperator {
 
 public:
     SetRelProperty(std::vector<std::unique_ptr<RelSetExecutor>> executors,
-        std::unique_ptr<PhysicalOperator> child, uint32_t id,
-        std::unique_ptr<OPPrintInfo> printInfo)
+        std::vector<PropertyRefreshInfo> propertyRefreshInfos,
+        std::shared_ptr<PendingSetValueMap> pendingValues, std::unique_ptr<PhysicalOperator> child,
+        uint32_t id, std::unique_ptr<OPPrintInfo> printInfo)
         : PhysicalOperator{type_, std::move(child), id, std::move(printInfo)},
-          executors{std::move(executors)} {}
+          executors{std::move(executors)}, propertyRefreshInfos{std::move(propertyRefreshInfos)},
+          pendingValues{std::move(pendingValues)} {}
 
     bool isParallel() const override { return false; }
 
@@ -65,12 +72,15 @@ public:
     bool getNextTuplesInternal(ExecutionContext* context) override;
 
     std::unique_ptr<PhysicalOperator> copy() override {
-        return std::make_unique<SetRelProperty>(copyVector(executors), children[0]->copy(), id,
+        return std::make_unique<SetRelProperty>(copyVector(executors),
+            copyVector(propertyRefreshInfos), pendingValues, children[0]->copy(), id,
             printInfo->copy());
     }
 
 private:
     std::vector<std::unique_ptr<RelSetExecutor>> executors;
+    std::vector<PropertyRefreshInfo> propertyRefreshInfos;
+    std::shared_ptr<PendingSetValueMap> pendingValues;
 };
 
 } // namespace processor

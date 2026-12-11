@@ -5,6 +5,8 @@
 namespace lbug {
 namespace binder {
 
+class RelExpression;
+
 // Collect all property expressions for a given statement.
 class LBUG_API PropertyCollector final : public BoundStatementVisitor {
 public:
@@ -36,6 +38,8 @@ private:
 
 private:
     expression_set properties;
+    std::vector<std::shared_ptr<RelExpression>> matchedRels;
+    bool hasRelSet = false;
 };
 
 } // namespace binder

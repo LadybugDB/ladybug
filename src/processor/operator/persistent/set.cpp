@@ -6,8 +6,12 @@ namespace lbug {
 namespace processor {
 
 void SetNodeProperty::initLocalStateInternal(ResultSet* resultSet, ExecutionContext* context) {
+    pendingValues->resetForQuery(context->queryID);
     for (auto& executor : executors) {
         executor->init(resultSet, context);
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.init(*resultSet);
     }
 }
 
@@ -16,14 +20,24 @@ bool SetNodeProperty::getNextTuplesInternal(ExecutionContext* context) {
         return false;
     }
     for (auto& executor : executors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(*pendingValues);
+        }
+        executor->set(context, pendingValues.get());
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(*pendingValues);
     }
     return true;
 }
 
 void SetRelProperty::initLocalStateInternal(ResultSet* resultSet, ExecutionContext* context) {
+    pendingValues->resetForQuery(context->queryID);
     for (auto& executor : executors) {
         executor->init(resultSet, context);
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.init(*resultSet);
     }
 }
 
@@ -32,7 +46,13 @@ bool SetRelProperty::getNextTuplesInternal(ExecutionContext* context) {
         return false;
     }
     for (auto& executor : executors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(*pendingValues);
+        }
+        executor->set(context, pendingValues.get());
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(*pendingValues);
     }
     return true;
 }

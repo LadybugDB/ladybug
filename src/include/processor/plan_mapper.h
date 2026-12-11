@@ -48,6 +48,8 @@ class NodeInsertExecutor;
 class RelInsertExecutor;
 class NodeSetExecutor;
 class RelSetExecutor;
+class PendingSetValueMap;
+struct PropertyRefreshInfo;
 class NodeDeleteExecutor;
 class RelDeleteExecutor;
 struct NodeTableDeleteInfo;
@@ -275,6 +277,9 @@ public:
         logicalOpToPhysicalOpMap.erase(logicalOp);
     }
 
+    std::shared_ptr<PendingSetValueMap> getOrCreatePendingSetValueMap();
+    std::vector<PropertyRefreshInfo> getPropertyRefreshInfos(const planner::Schema& schema) const;
+
 public:
     ExecutionContext* executionContext;
     main::ClientContext* clientContext;
@@ -283,6 +288,7 @@ private:
     std::unordered_map<const planner::LogicalOperator*, PhysicalOperator*> logicalOpToPhysicalOpMap;
     physical_op_id physicalOperatorID;
     std::vector<extension::MapperExtension*> mapperExtensions;
+    std::shared_ptr<PendingSetValueMap> pendingSetValues;
 };
 
 } // namespace processor
