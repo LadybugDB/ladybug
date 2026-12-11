@@ -312,23 +312,6 @@ void SPFrontierPair::beginNewIterationInternalNoLock() {
     }
 }
 
-offset_t SPFrontierPair::getNumActiveNodesInCurrentFrontier(NodeOffsetMaskMap& mask) {
-    auto result = 0u;
-    for (auto& [tableID, maxNumNodes] : denseFrontier->nodeMaxOffsetMap) {
-        currentFrontier->pinTableID(tableID);
-        if (!mask.containsTableID(tableID)) {
-            continue;
-        }
-        auto offsetMask = mask.getOffsetMask(tableID);
-        for (auto offset = 0u; offset < maxNumNodes; ++offset) {
-            if (isActiveOnCurrentFrontier(offset)) {
-                result += offsetMask->isMasked(offset);
-            }
-        }
-    }
-    return result;
-}
-
 std::unordered_set<offset_t> SPFrontierPair::getActiveNodesOnCurrentFrontier() {
     DASSERT(state == GDSDensityState::SPARSE);
     std::unordered_set<offset_t> result;
@@ -426,16 +409,34 @@ void DenseFrontierPair::resetValue(ExecutionContext* context, Graph* graph, iter
     nextDenseFrontier->resetValue(context, graph, val);
 }
 
-static constexpr uint64_t EARLY_TERM_NUM_NODES_THRESHOLD = 100;
-
 bool SPEdgeCompute::terminate(NodeOffsetMaskMap& maskMap) {
-    auto targetNumNodes = maskMap.getNumMaskedNode();
-    if (targetNumNodes > EARLY_TERM_NUM_NODES_THRESHOLD) {
-        // Skip checking if it's unlikely to early terminate.
-        return false;
+    if (targetMasks.empty()) {
+        targetMasks = maskMap.getMaskList();
     }
-    numNodesReached += frontierPair->getNumActiveNodesInCurrentFrontier(maskMap);
-    return numNodesReached == targetNumNodes;
+    for (; targetMaskIdx < targetMasks.size(); ++targetMaskIdx) {
+        const auto& target = targetMasks[targetMaskIdx];
+        const auto tableID = target.first;
+        const auto* mask = target.second;
+        if (!mask->isEnabled()) {
+            // A mask that is not enabled admits every node of its table.
+            return false;
+        }
+        const auto maxOffset = frontierPair->getMaxOffset(tableID);
+        if (maxOffset > 0) {
+            frontierPair->pinCurrentFrontier(tableID);
+        }
+        // The search never visits a node past the offsets its frontier tracks, and a dense
+        // frontier holds no iteration number for one.
+        const auto isUnvisited = [&](offset_t offset) {
+            return offset >= maxOffset || !frontierPair->isVisited(offset);
+        };
+        firstUncheckedOffset = mask->findMaskedNode(firstUncheckedOffset, isUnvisited);
+        if (firstUncheckedOffset != INVALID_OFFSET) {
+            return false;
+        }
+        firstUncheckedOffset = 0;
+    }
+    return true;
 }
 
 } // namespace function

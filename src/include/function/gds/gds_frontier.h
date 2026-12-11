@@ -228,8 +228,17 @@ public:
 
     void beginNewIterationInternalNoLock() override;
 
-    // Get number of active nodes in current frontier. Used for shortest path early termination.
-    common::offset_t getNumActiveNodesInCurrentFrontier(common::NodeOffsetMaskMap& mask);
+    // The number of offsets the frontier tracks for a table: 0 for a table outside the search.
+    common::offset_t getMaxOffset(common::table_id_t tableID) const {
+        const auto it = denseFrontier->nodeMaxOffsetMap.find(tableID);
+        return it == denseFrontier->nodeMaxOffsetMap.end() ? 0 : it->second;
+    }
+    // Whether a node of the table pinned on the current frontier was visited in any iteration.
+    // Current and next frontier share their data, so a visited node keeps its iteration number.
+    // REQUIRES: offset < getMaxOffset() of the pinned table.
+    bool isVisited(common::offset_t offset) const {
+        return currentFrontier->getIteration(offset) != FRONTIER_UNVISITED;
+    }
 
     std::unordered_set<common::offset_t> getActiveNodesOnCurrentFrontier() override;
 
@@ -301,17 +310,36 @@ private:
 
 class SPEdgeCompute : public EdgeCompute {
 public:
-    explicit SPEdgeCompute(SPFrontierPair* frontierPair)
-        : frontierPair{frontierPair}, numNodesReached{0} {}
+    explicit SPEdgeCompute(SPFrontierPair* frontierPair) : frontierPair{frontierPair} {}
 
-    void resetSingleThreadState() override { numNodesReached = 0; }
+    void resetSingleThreadState() override {
+        targetMasks.clear();
+        targetMaskIdx = 0;
+        firstUncheckedOffset = 0;
+    }
 
+    // True only when every node the output masks admit is visited; a mask that is not enabled
+    // admits every node of its table and keeps it false. A node gets its iteration number
+    // when the search first reaches it, in an iteration that goes on to process every edge out of
+    // its frontier. So once that iteration is over the node has all its shortest-path parents and
+    // multiplicities, and no later one adds a shortest path to it.
+    // The calls of one search go through the masked nodes in one fixed order. Each returns at the
+    // first unvisited node; a visited node stays visited, so the next call resumes there.
+    // REQUIRES: called between iterations, with the same masks on every call since
+    // resetSingleThreadState().
     bool terminate(common::NodeOffsetMaskMap& maskMap) override;
 
 protected:
     SPFrontierPair* frontierPair;
-    // States that should be only modified with single thread
-    common::offset_t numNodesReached;
+
+private:
+    // States that should be only modified with single thread.
+    // The output masks in the order terminate() goes through them, set by its first call.
+    std::vector<std::pair<common::table_id_t, const common::SemiMask*>> targetMasks;
+    // Every masked node of the masks before this one is visited, and so is every masked node of
+    // this one below firstUncheckedOffset.
+    uint64_t targetMaskIdx = 0;
+    common::offset_t firstUncheckedOffset = 0;
 };
 
 } // namespace function
