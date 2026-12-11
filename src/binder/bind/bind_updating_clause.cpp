@@ -22,6 +22,7 @@
 #include "common/vector/value_vector.h"
 #include "main/client_context.h"
 #include "main/database_manager.h"
+#include "parser/expression/parsed_property_expression.h"
 #include "parser/query/updating_clause/delete_clause.h"
 #include "parser/query/updating_clause/insert_clause.h"
 #include "parser/query/updating_clause/merge_clause.h"
@@ -111,17 +112,11 @@ std::unique_ptr<BoundUpdatingClause> Binder::bindMergeClause(const UpdatingClaus
         std::make_unique<BoundMergeClause>(columnDataExprs, std::move(existenceMark),
             std::move(distinctMark), std::move(boundGraphPattern.queryGraphCollection),
             std::move(boundGraphPattern.where), std::move(createInfos));
-    if (mergeClause.hasOnMatchSetItems()) {
-        for (auto& [lhs, rhs] : mergeClause.getOnMatchSetItemsRef()) {
-            auto setPropertyInfo = bindSetPropertyInfo(lhs.get(), rhs.get());
-            boundMergeClause->addOnMatchSetPropertyInfo(std::move(setPropertyInfo));
-        }
+    for (auto& setPropertyInfo : bindSetItems(mergeClause.getOnMatchSetItemsRef())) {
+        boundMergeClause->addOnMatchSetPropertyInfo(std::move(setPropertyInfo));
     }
-    if (mergeClause.hasOnCreateSetItems()) {
-        for (auto& [lhs, rhs] : mergeClause.getOnCreateSetItemsRef()) {
-            auto setPropertyInfo = bindSetPropertyInfo(lhs.get(), rhs.get());
-            boundMergeClause->addOnCreateSetPropertyInfo(std::move(setPropertyInfo));
-        }
+    for (auto& setPropertyInfo : bindSetItems(mergeClause.getOnCreateSetItemsRef())) {
+        boundMergeClause->addOnCreateSetPropertyInfo(std::move(setPropertyInfo));
     }
     return boundMergeClause;
 }
@@ -549,25 +544,120 @@ expression_vector Binder::bindInsertColumnDataExprs(
 std::unique_ptr<BoundUpdatingClause> Binder::bindSetClause(const UpdatingClause& updatingClause) {
     auto& setClause = updatingClause.constCast<SetClause>();
     auto boundSetClause = std::make_unique<BoundSetClause>();
-    for (auto& setItem : setClause.getSetItemsRef()) {
-        boundSetClause->addInfo(bindSetPropertyInfo(setItem.first.get(), setItem.second.get()));
+    for (auto& info : bindSetItems(setClause.getSetItemsRef())) {
+        boundSetClause->addInfo(std::move(info));
     }
     return boundSetClause;
 }
 
+std::vector<BoundSetPropertyInfo> Binder::bindSetItems(
+    const std::vector<parsed_expr_pair>& setItems) {
+    std::vector<BoundSetPropertyInfo> infos;
+    for (auto& [lhs, rhs] : setItems) {
+        if (lhs->getExpressionType() == ExpressionType::PROPERTY) {
+            infos.push_back(bindSetPropertyInfo(lhs.get(), rhs.get()));
+            continue;
+        }
+        DASSERT(lhs->getExpressionType() == ExpressionType::VARIABLE);
+        for (auto& info : bindSetPropertyInfos(*lhs, *rhs)) {
+            infos.push_back(std::move(info));
+        }
+    }
+    return infos;
+}
+
 BoundSetPropertyInfo Binder::bindSetPropertyInfo(const ParsedExpression* column,
     const ParsedExpression* columnData) {
-    auto expr = expressionBinder.bindExpression(*column->getChild(0));
-    auto isNode = ExpressionUtil::isNodePattern(*expr);
-    auto isRel = ExpressionUtil::isRelPattern(*expr);
-    if (!isNode && !isRel) {
+    auto expr = bindSetPattern(*column->getChild(0));
+    auto boundSetItem = bindSetItem(column, columnData);
+    return createSetPropertyInfo(std::move(expr), boundSetItem.first, boundSetItem.second);
+}
+
+// `type` with each untyped part replaced by the part of `target` at the same place.
+static LogicalType fillAny(const LogicalType& type, const LogicalType& target) {
+    if (type.getLogicalTypeID() == LogicalTypeID::ANY) {
+        return target.copy();
+    }
+    if (type.getLogicalTypeID() == LogicalTypeID::LIST &&
+        target.getLogicalTypeID() == LogicalTypeID::LIST) {
+        return LogicalType::LIST(
+            fillAny(ListType::getChildType(type), ListType::getChildType(target)));
+    }
+    if (type.getLogicalTypeID() == LogicalTypeID::STRUCT &&
+        target.getLogicalTypeID() == LogicalTypeID::STRUCT &&
+        StructType::getNumFields(type) == StructType::getNumFields(target)) {
+        std::vector<StructField> fields;
+        for (auto i = 0u; i < StructType::getNumFields(type); i++) {
+            auto& field = StructType::getField(type, i);
+            fields.emplace_back(field.getName(),
+                fillAny(field.getType(), StructType::getField(target, i).getType()));
+        }
+        return LogicalType::STRUCT(std::move(fields));
+    }
+    return type.copy();
+}
+
+// `SET n += properties` sets one property of n per field of the STRUCT, so the field names must
+// be known here: a MAP, whose keys are data, cannot be used. A changed set of fields in a
+// parameter is a changed parameter type, which binds a prepared statement again.
+std::vector<BoundSetPropertyInfo> Binder::bindSetPropertyInfos(const ParsedExpression& pattern,
+    const ParsedExpression& properties) {
+    auto expr = bindSetPattern(pattern);
+    auto boundProperties = expressionBinder.bindExpression(properties);
+    std::vector<BoundSetPropertyInfo> infos;
+    const auto& type = boundProperties->getDataType();
+    // An untyped NULL, or a parameter of a statement prepared without values: that statement is
+    // bound again with the value's type before it first runs. The two cannot be told apart here,
+    // so an untyped NULL sets nothing instead of being an error.
+    if (type.getLogicalTypeID() == LogicalTypeID::ANY) {
+        return infos;
+    }
+    if (type.getLogicalTypeID() != LogicalTypeID::STRUCT) {
+        throw BinderException(std::format(
+            "Cannot set properties of {} from expression {} with data type {}. Expect STRUCT.",
+            expr->toString(), boundProperties->toString(), type.toString()));
+    }
+    const auto fieldNames = StructType::getFieldNames(type);
+    expression_vector boundColumns;
+    std::vector<StructField> typedFields;
+    for (auto& field : StructType::getFields(type)) {
+        auto column = ParsedPropertyExpression(field.getName(), pattern.copy(),
+            pattern.toString() + "." + field.getName());
+        auto boundColumn = expressionBinder.bindExpression(column);
+        typedFields.emplace_back(field.getName(),
+            fillAny(field.getType(), boundColumn->getDataType()));
+        boundColumns.push_back(std::move(boundColumn));
+    }
+    // An untyped NULL or an empty list in a field has no type of its own to cast from, e.g. in a
+    // parameter built from a Python dict with None values: it takes the type its property has
+    // there. The typed parts keep their types and are cast per field below.
+    if (type.containsAny()) {
+        boundProperties = expressionBinder.implicitCastIfNecessary(boundProperties,
+            LogicalType::STRUCT(std::move(typedFields)));
+    }
+    for (auto i = 0u; i < fieldNames.size(); i++) {
+        auto boundColumnData =
+            expressionBinder.bindStructPropertyExpression(boundProperties, fieldNames[i]);
+        boundColumnData =
+            expressionBinder.implicitCastIfNecessary(boundColumnData, boundColumns[i]->dataType);
+        infos.push_back(createSetPropertyInfo(expr, boundColumns[i], std::move(boundColumnData)));
+    }
+    return infos;
+}
+
+std::shared_ptr<Expression> Binder::bindSetPattern(const ParsedExpression& pattern) {
+    auto expr = expressionBinder.bindExpression(pattern);
+    if (!ExpressionUtil::isNodePattern(*expr) && !ExpressionUtil::isRelPattern(*expr)) {
         throw BinderException(
             std::format("Cannot set expression {} with type {}. Expect node or rel pattern.",
                 expr->toString(), ExpressionTypeUtil::toString(expr->expressionType)));
     }
-    auto boundSetItem = bindSetItem(column, columnData);
-    auto boundColumn = boundSetItem.first;
-    auto boundColumnData = boundSetItem.second;
+    return expr;
+}
+
+BoundSetPropertyInfo Binder::createSetPropertyInfo(std::shared_ptr<Expression> expr,
+    std::shared_ptr<Expression> boundColumn, std::shared_ptr<Expression> boundColumnData) {
+    auto isNode = ExpressionUtil::isNodePattern(*expr);
     // n.rowid binds to a function over the internal ID, not to a stored property.
     if (boundColumn->expressionType != ExpressionType::PROPERTY) {
         throw BinderException(std::format(

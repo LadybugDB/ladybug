@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "parser/expression/parsed_variable_expression.h"
 #include "parser/query/updating_clause/delete_clause.h"
 #include "parser/query/updating_clause/insert_clause.h"
 #include "parser/query/updating_clause/merge_clause.h"
@@ -51,22 +52,39 @@ std::unique_ptr<UpdatingClause> Transformer::transformSet(CypherParser::OC_SetCo
 std::vector<parsed_expr_pair> Transformer::transformSetItems(CypherParser::OC_SetContext& ctx) {
     std::vector<parsed_expr_pair> setItems;
     if (ctx.iC_Properties()) {
-        auto child = transformAtom(*ctx.oC_Atom());
-        for (auto i = 0u; i < ctx.iC_Properties()->oC_PropertyKeyName().size(); ++i) {
-            auto propertyKeyName = createPropertyExpression(
-                *ctx.iC_Properties()->oC_PropertyKeyName(i), child->copy());
-            auto expression = transformExpression(*ctx.iC_Properties()->oC_Expression(i));
-            setItems.emplace_back(std::move(propertyKeyName), std::move(expression));
-        }
-    } else {
-        for (auto& setItem : ctx.oC_SetItem()) {
+        appendSetItems(*transformAtom(*ctx.oC_Atom()), *ctx.iC_Properties(), setItems);
+        return setItems;
+    }
+    for (auto& setItem : ctx.oC_SetItem()) {
+        if (setItem->iC_Properties()) {
+            appendSetItems(*transformSetVariable(*setItem->oC_Variable()),
+                *setItem->iC_Properties(), setItems);
+        } else {
             setItems.push_back(transformSetItem(*setItem));
         }
     }
     return setItems;
 }
 
+// A map literal is one `pattern.key = value` item per key.
+void Transformer::appendSetItems(const ParsedExpression& pattern,
+    CypherParser::IC_PropertiesContext& ctx, std::vector<parsed_expr_pair>& setItems) {
+    for (auto i = 0u; i < ctx.oC_PropertyKeyName().size(); ++i) {
+        setItems.emplace_back(createPropertyExpression(*ctx.oC_PropertyKeyName(i), pattern.copy()),
+            transformExpression(*ctx.oC_Expression(i)));
+    }
+}
+
+std::unique_ptr<ParsedExpression> Transformer::transformSetVariable(
+    CypherParser::OC_VariableContext& ctx) {
+    return std::make_unique<ParsedVariableExpression>(transformVariable(ctx), ctx.getText());
+}
+
 parsed_expr_pair Transformer::transformSetItem(CypherParser::OC_SetItemContext& ctx) {
+    if (ctx.oC_Variable()) {
+        return make_pair(transformSetVariable(*ctx.oC_Variable()),
+            transformExpression(*ctx.oC_Expression()));
+    }
     return make_pair(transformProperty(*ctx.oC_PropertyExpression()),
         transformExpression(*ctx.oC_Expression()));
 }

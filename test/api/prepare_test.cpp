@@ -1807,3 +1807,138 @@ TEST_F(ApiTest, DestroyPreparedStatementWhileAnotherExecutes) {
     destroyer.join();
     ASSERT_EQ(firstWrong, "");
 }
+
+static std::unordered_map<std::string, std::unique_ptr<Value>> makeDocParams(std::string key,
+    std::unique_ptr<Value> props) {
+    std::unordered_map<std::string, std::unique_ptr<Value>> params;
+    params["key_0"] = std::make_unique<Value>(LogicalType::STRING(), std::move(key));
+    params["props"] = std::move(props);
+    return params;
+}
+
+static Value stringValue(std::string val) {
+    return Value(LogicalType::STRING(), std::move(val));
+}
+
+static std::vector<std::string> docRows(Connection& conn) {
+    return TestHelper::convertResultToString(
+        *conn.query("MATCH (n:Doc) RETURN n.filename, n.title, n.count ORDER BY n.filename"),
+        true /* checkOutputOrder */);
+}
+
+// https://github.com/LadybugDB/ladybug/issues/1512: `SET n += $props` sets the properties named
+// by the fields of a STRUCT parameter.
+TEST_F(ApiTest, SetPropertiesFromStructParameter) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, "
+                            "count INT32, note STRING, tags STRING[], "
+                            "meta STRUCT(a INT64, b INT32))")
+                    ->isSuccess());
+    const std::string query = "MERGE (n:Doc {filename: $key_0}) SET n += $props";
+    auto titleAndCount = [](std::string title, int64_t count) {
+        return makeStructValue({{"title", stringValue(std::move(title))}, {"count", Value(count)}});
+    };
+    auto stmt = conn->prepareWithParams(query, makeDocParams("a", titleAndCount("Hi", 1)));
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto run = [&](std::string key, std::unique_ptr<Value> props) {
+        auto result =
+            conn->executeWithParams(stmt.get(), makeDocParams(std::move(key), std::move(props)));
+        return result->isSuccess() ? std::string() : result->getErrorMessage();
+    };
+    ASSERT_EQ(run("a", titleAndCount("Hi", 1)), "");
+    ASSERT_EQ(docRows(*conn), std::vector<std::string>{"a|Hi|1"});
+    // The same field types reuse the plan.
+    ASSERT_EQ(run("b", titleAndCount("B", 5)), "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|Hi|1", "b|B|5"}));
+
+    // Other fields are another parameter type: the statement binds again and sets only those.
+    ASSERT_EQ(run("a", makeStructValue({{"count", Value((int64_t)2)}})), "");
+    ASSERT_EQ(run("b", makeStructValue({{"title", stringValue("B2")}})), "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|Hi|2", "b|B2|5"}));
+    // Fields of an untyped NULL and of an empty list, as None and [] in a Python dict.
+    auto emptyList =
+        Value(LogicalType::LIST(LogicalType::ANY()), std::vector<std::unique_ptr<Value>>{});
+    ASSERT_EQ(run("b", makeStructValue({{"title", Value::createNullValue()},
+                           {"count", Value((int64_t)6)}, {"tags", emptyList}})),
+        "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|Hi|2", "b||6"}));
+    ASSERT_EQ((std::vector<std::string>{"", "[]"}),
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc) RETURN n.tags ORDER BY n.filename"),
+            true /* checkOutputOrder */));
+    // A struct inside the parameter with one field untyped and one of another integer width.
+    auto meta = makeStructValue({{"a", Value::createNullValue()}, {"b", Value((int64_t)7)}});
+    ASSERT_EQ(run("b", makeStructValue({{"meta", *meta}})), "");
+    ASSERT_EQ(std::vector<std::string>{"{a: , b: 7}"},
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc {filename: 'b'}) RETURN n.meta")));
+    // An untyped NULL parameter sets nothing.
+    ASSERT_EQ(run("b", std::make_unique<Value>(Value::createNullValue())), "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|Hi|2", "b||6"}));
+
+    // A field that names no property, or the primary key, fails that execution only.
+    ASSERT_EQ(run("a", makeStructValue({{"bogus", Value((int64_t)1)}})),
+        "Binder exception: Cannot find property bogus for n.");
+    for (auto attempt = 0u; attempt < 2; attempt++) {
+        ASSERT_EQ(run("a", makeStructValue({{"filename", stringValue("z")}})),
+            "Binder exception: Cannot set property filename in table Doc because it is used as "
+            "primary key. Try delete and then insert.");
+    }
+    ASSERT_EQ(run("a", std::make_unique<Value>((int64_t)1)),
+        "Binder exception: Cannot set properties of n from expression $props with data type "
+        "INT64. Expect STRUCT.");
+    ASSERT_EQ(run("a", titleAndCount("ok", 3)), "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|ok|3", "b||6"}));
+    // Fields of the same types under other names set other properties.
+    ASSERT_EQ(run("a", makeStructValue({{"note", stringValue("n")}, {"count", Value((int64_t)4)}})),
+        "");
+    ASSERT_EQ(std::vector<std::string>{"ok|n|4"},
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc {filename: 'a'}) RETURN n.title, n.note, n.count")));
+
+    // A plan that sets a dropped property is not reused.
+    ASSERT_TRUE(conn->query("ALTER TABLE Doc DROP count")->isSuccess());
+    ASSERT_EQ(run("a", titleAndCount("ok", 5)),
+        "Binder exception: Cannot find property count for n.");
+    ASSERT_EQ(run("a", makeStructValue({{"title", stringValue("kept")}})), "");
+    ASSERT_EQ(std::vector<std::string>{"kept"},
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc {filename: 'a'}) RETURN n.title")));
+}
+
+// A statement prepared without parameter values, as the C API prepares, does not know the
+// fields of $props until it first runs.
+TEST_F(ApiTest, SetPropertiesFromStructParameterPreparedWithoutValues) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT32)")
+            ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {filename: 'a', title: 'old', count: 1})")->isSuccess());
+    auto stmt = conn->prepare("MATCH (n:Doc) WHERE n.filename = $key_0 SET n += $props");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    for (auto count = 2; count < 4; count++) {
+        auto result = conn->executeWithParams(stmt.get(),
+            makeDocParams("a", makeStructValue({{"count", Value((int64_t)count)}})));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(docRows(*conn), std::vector<std::string>{"a|old|" + std::to_string(count)});
+    }
+    auto result = conn->executeWithParams(stmt.get(),
+        makeDocParams("a", makeStructValue({{"bogus", Value((int64_t)1)}})));
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_EQ(result->getErrorMessage(), "Binder exception: Cannot find property bogus for n.");
+}
+
+TEST_F(ApiTest, MergeActionsSetPropertiesFromStructParameters) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT32)")
+            ->isSuccess());
+    auto stmt = conn->prepare("MERGE (n:Doc {filename: $key_0}) ON CREATE SET n += $props "
+                              "ON MATCH SET n += $matched");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    for (auto run = 0u; run < 3; run++) {
+        auto params = makeDocParams("a",
+            makeStructValue({{"title", stringValue("created")}, {"count", Value((int64_t)0)}}));
+        params["matched"] = makeStructValue({{"count", Value((int64_t)run)}});
+        auto result = conn->executeWithParams(stmt.get(), std::move(params));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(docRows(*conn), std::vector<std::string>{"a|created|" + std::to_string(run)});
+    }
+}
