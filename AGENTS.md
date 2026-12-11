@@ -4,6 +4,16 @@
 
 Prefer Ninja over make when possible.
 
+### ccache
+
+Reuse the existing system `ccache` (`~/.ccache`) instead of creating
+a temporary or read-only cache (`CCACHE_TEMPDIR`, `CCACHE_DIR`,
+`CCACHE_READONLY`). If a build command fails because `~/.ccache` is
+read-only in the sandbox, re-run the build with sandbox bypass so it
+can read from and write to `~/.ccache`. When building from a separate
+git worktree, set `CCACHE_BASEDIR=<worktree>` and `CCACHE_NOHASHDIR=1`
+so existing cached objects are reused.
+
 ```bash
 # Release build (fastest, for production/testing)
 make release
