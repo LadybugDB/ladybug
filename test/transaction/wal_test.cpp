@@ -10,6 +10,9 @@
 
 #include "api_test/api_test.h"
 #include "binder/ddl/bound_alter_info.h"
+#include "catalog/catalog.h"
+#include "catalog/catalog_entry/index_catalog_entry.h"
+#include "catalog/catalog_entry/table_catalog_entry.h"
 #include "common/checksum.h"
 #include "common/exception/buffer_manager.h"
 #include "common/exception/io.h"
@@ -2754,4 +2757,40 @@ TEST_F(FrozenWALRecoveryTest, RelDropPropertyReplayedFromWALThenCheckpointThenAd
 
     createDBAndConn();
     EXPECT_EQ(queryCount("MATCH (a:P)-[k:K]->(b:P) WHERE k.w = 1 RETURN COUNT(k);"), 3);
+}
+
+struct ExtensionIndexAuxInfo final : lbug::catalog::IndexAuxInfo {
+    std::unique_ptr<lbug::catalog::IndexAuxInfo> copy() override {
+        return std::make_unique<ExtensionIndexAuxInfo>();
+    }
+    std::string toCypher(const lbug::catalog::IndexCatalogEntry&,
+        const lbug::catalog::ToCypherInfo&) const override {
+        return "";
+    }
+};
+
+// An index entry of an extension index type is replayed with its auxiliary info still serialized.
+TEST_F(WalTest, ReplayIndexEntryOfUnloadedExtension) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    conn->query("CALL force_checkpoint_on_close=false");
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE test(id INT64 PRIMARY KEY, name STRING);")->isSuccess());
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    auto* catalog = lbug::catalog::Catalog::Get(*getClientContext(*conn));
+    auto* transaction = Transaction::Get(*getClientContext(*conn));
+    auto* tableEntry = catalog->getTableCatalogEntry(transaction, "test");
+    catalog->createIndex(transaction,
+        std::make_unique<lbug::catalog::IndexCatalogEntry>("EXT", tableEntry->getTableID(), "idx",
+            std::vector{tableEntry->getPropertyID("name")},
+            std::make_unique<ExtensionIndexAuxInfo>()));
+    ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+    createDBAndConn();
+    auto res = conn->query("CALL show_indexes() WHERE table_name = 'test' RETURN table_name, "
+                           "index_name, index_type, extension_loaded ORDER BY index_name;");
+    ASSERT_TRUE(res->isSuccess()) << res->toString();
+    ASSERT_EQ(res->getNumTuples(), 2);
+    ASSERT_EQ(res->getNext()->toString(), "test|_PK|HASH|True\n");
+    ASSERT_EQ(res->getNext()->toString(), "test|idx|EXT|False\n");
 }

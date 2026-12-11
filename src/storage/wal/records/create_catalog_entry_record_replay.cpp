@@ -179,15 +179,16 @@ void WALReplayer::replayCreateCatalogEntryRecord(WALRecord& walRecord) const {
     } break;
     case CatalogEntryType::INDEX_ENTRY: {
         auto* indexEntry = record.ownedCatalogEntry->ptrCast<IndexCatalogEntry>();
-        indexEntry->setTableID(
-            getReplayedEntryID(CatalogEntryType::NODE_TABLE_ENTRY, indexEntry->getTableID()));
-        auto indexEntryCopy = indexEntry->copy();
+        const auto tableID =
+            getReplayedEntryID(CatalogEntryType::NODE_TABLE_ENTRY, indexEntry->getTableID());
+        indexEntry->setTableID(tableID);
+        const auto indexName = indexEntry->getIndexName();
         const auto recordedIndexID = indexEntry->getOID();
         const auto replayedIndexID =
             catalog->createIndex(transaction, std::move(record.ownedCatalogEntry));
         recordReplayedEntryID(CatalogEntryType::INDEX_ENTRY, recordedIndexID, replayedIndexID);
         rebuildArtIndexFromCatalog(clientContext, storageManager, catalog, transaction,
-            *indexEntryCopy);
+            *catalog->getIndex(transaction, tableID, indexName));
     } break;
     case CatalogEntryType::GRAPH_ENTRY: {
         auto& graphEntry = record.ownedCatalogEntry->constCast<GraphCatalogEntry>();
