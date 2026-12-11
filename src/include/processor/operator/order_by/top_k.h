@@ -1,8 +1,10 @@
 #pragma once
 
 #include <mutex>
+#include <optional>
 
 #include "binder/expression/expression.h"
+#include "order_by_key_encoder.h"
 #include "processor/operator/sink.h"
 #include "sort_state.h"
 
@@ -60,6 +62,39 @@ private:
     storage::MemoryManager* memoryManager;
 };
 
+// The encoded sort keys of the best rows seen so far, at most `capacity` of them, the worst on
+// top. A flat row that does not get in cannot reach the result, so its payload is not copied.
+class TopKKeyHeap {
+public:
+    TopKKeyHeap(const std::vector<common::LogicalType>& keyTypes, std::vector<bool> isAscOrder,
+        uint64_t capacity);
+
+    // Only fixed-size keys: memcmp of their encodings is the order RadixSort and KeyBlockMerger
+    // sort them in.
+    static bool canUse(const std::vector<common::LogicalType>& keyTypes, uint64_t skip,
+        uint64_t limit);
+
+    // Returns whether the row of the flat key vectors sorts before the `capacity`-th best row
+    // seen so far, and records it if so. Every row gets in until the heap is full. A row whose
+    // key equals that of the `capacity`-th best does not: the sort is stable, so it would end
+    // up behind it.
+    bool tryInsert(const std::vector<common::ValueVector*>& keyVectors);
+
+private:
+    uint8_t* getKey(uint64_t slot) { return keys.data() + slot * keySize; }
+
+    std::vector<bool> isAscOrder;
+    std::vector<encode_function_t> encodeFunctions;
+    std::vector<uint32_t> encodingSizes;
+    uint32_t keySize;
+    uint64_t capacity;
+    bool swapBytes;
+    // `capacity` + 1 fixed-size slots of encoded keys, the last one for the row being checked.
+    // `heap` orders the indices of the filled slots as a max-heap.
+    std::vector<uint8_t> keys;
+    std::vector<uint32_t> heap;
+};
+
 class TopKBuffer {
     using vector_select_comparison_func = std::function<bool(common::ValueVector&,
         common::ValueVector&, common::SelectionVector&, void* dataPtr)>;
@@ -101,6 +136,13 @@ private:
     void appendFlat(const std::vector<common::ValueVector*>& keyVectors,
         const std::vector<common::ValueVector*>& payloadVectors);
 
+    void appendThroughKeyHeap(const std::vector<common::ValueVector*>& keyVectors,
+        const std::vector<common::ValueVector*>& payloadVectors);
+
+    uint64_t getReduceThreshold() const;
+
+    void reduceToTopK();
+
     void setBoundaryValue();
 
     bool isBoundaryNull(common::idx_t keyIdx) const;
@@ -132,6 +174,11 @@ private:
     std::vector<std::unique_ptr<common::ValueVector>> tmpVectors;
     std::vector<std::unique_ptr<common::ValueVector>> boundaryVecs;
     std::unique_ptr<common::SelectionVector> flatKeySelVector;
+    bool useKeyHeap = false;
+    // Filters the first getReduceThreshold() flat rows. Built on the first flat row: the shared
+    // buffer only merges and never needs one.
+    std::optional<TopKKeyHeap> keyHeap;
+    uint64_t numRowsThroughKeyHeap = 0;
 
     std::vector<common::ValueVector*> payloadVecsToScan;
     std::vector<common::ValueVector*> keyVecsToScan;
