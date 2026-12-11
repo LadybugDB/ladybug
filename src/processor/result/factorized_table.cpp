@@ -230,6 +230,7 @@ void FactorizedTable::lookup(std::vector<ValueVector*>& vectors, const Selection
     std::vector<ft_col_idx_t>& colIdxesToScan, uint8_t* tupleToRead) const {
     DASSERT(vectors.size() == colIdxesToScan.size());
     for (auto i = 0u; i < colIdxesToScan.size(); i++) {
+        vectors[i]->resetAuxiliaryBuffer();
         ft_col_idx_t colIdx = colIdxesToScan[i];
         if (tableSchema.getColumn(colIdx)->isFlat()) {
             readFlatCol(&tupleToRead, colIdx, *vectors[i], 1);
