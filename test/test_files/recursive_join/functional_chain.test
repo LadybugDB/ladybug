@@ -1,0 +1,181 @@
+-DATASET CSV empty
+
+--
+
+# R gives every node at most one neighbour, which the recursive join's functional-chain path
+# handles. With few masked sources it scans only the nodes their walks read; otherwise it scans
+# the whole table. Both ways and the general search return the same rows, so these cases guard
+# the results and cannot tell which one ran.
+-CASE FunctionalChainMaskedSources
+-STATEMENT CREATE NODE TABLE V(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM V TO V);
+---- ok
+-STATEMENT UNWIND range(0, 99) AS i CREATE (:V {id: i});
+---- ok
+-STATEMENT UNWIND range(0, 98) AS i MATCH (a:V {id: i}), (b:V {id: i + 1}) CREATE (a)-[:R]->(b);
+---- ok
+-LOG BoundSourceAndTarget
+-STATEMENT MATCH (a:V {id:0})-[r:R*1..30]->(b:V) WHERE b.id=29 RETURN count(*);
+---- 1
+1
+-LOG BoundSource
+-STATEMENT MATCH (a:V {id: 0})-[:R*1..30]->(b:V) RETURN count(*), min(b.id), max(b.id);
+---- 1
+30|1|30
+-LOG LowerBound
+-STATEMENT MATCH (a:V {id: 0})-[:R*3..5]->(b:V) RETURN b.id;
+---- 3
+3
+4
+5
+-LOG ZeroLengthAndChainEnd
+-STATEMENT MATCH (a:V {id: 97})-[:R*0..30]->(b:V) RETURN b.id;
+---- 3
+97
+98
+99
+-LOG WalksShareNodes
+-STATEMENT MATCH (a:V)-[:R*1..4]->(b:V) WHERE a.id < 3 RETURN count(*), sum(b.id);
+---- 1
+12|42
+-LOG Limit
+-STATEMENT MATCH (a:V {id: 0})-[:R*1..30]->(b:V) WITH b LIMIT 3 RETURN count(*);
+---- 1
+3
+-LOG NoSource
+-STATEMENT MATCH (a:V {id: 1000})-[:R*1..30]->(b:V) RETURN count(*);
+---- 1
+0
+# 10 sources times 30 hops is more than half of the table's 100 nodes.
+-LOG ManySourcesScanTheTable
+-STATEMENT MATCH (a:V)-[:R*1..30]->(b:V) WHERE a.id >= 90 RETURN count(*), sum(b.id);
+---- 1
+45|4335
+-STATEMENT MATCH (a:V)-[:R*1..30]->(b:V) RETURN count(*);
+---- 1
+2535
+
+-LOG UncommittedBranch
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:V {id: 10}), (b:V {id: 50}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:V {id: 0})-[:R*1..30]->(b:V) RETURN count(*), max(b.id);
+---- 1
+50|69
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (a:V {id: 0})-[:R*1..30]->(b:V) RETURN count(*), max(b.id);
+---- 1
+30|30
+
+# Node 60 gets a second neighbour.
+-STATEMENT MATCH (a:V {id: 60}), (b:V {id: 80}) CREATE (a)-[:R]->(b);
+---- ok
+-LOG BranchOutOfReach
+-STATEMENT MATCH (a:V {id: 0})-[:R*1..30]->(b:V) RETURN count(*), min(b.id), max(b.id);
+---- 1
+30|1|30
+# The walk ends at node 60 without reading its neighbours.
+-LOG BranchAtLastNode
+-STATEMENT MATCH (a:V {id: 50})-[:R*1..10]->(b:V) RETURN count(*), min(b.id), max(b.id);
+---- 1
+10|51|60
+-LOG BranchOneHopBeforeLastNode
+-STATEMENT MATCH (a:V {id: 50})-[:R*1..11]->(b:V) RETURN count(*), min(b.id), max(b.id);
+---- 1
+12|51|80
+-LOG BranchMidWalk
+-STATEMENT MATCH (a:V {id: 40})-[:R*1..30]->(b:V) RETURN count(*), sum(b.id);
+---- 1
+40|2510
+# The walk from node 0 is written before the one from node 40 reads node 60.
+-LOG BranchAfterAnotherWalk
+-STATEMENT MATCH (a:V)-[:R*1..24]->(b:V) WHERE a.id = 0 OR a.id = 40 RETURN count(*), sum(b.id);
+---- 1
+52|1886
+-STATEMENT MATCH (a:V)-[:R*1..24]->(b:V) WHERE a.id = 0 OR a.id = 40 WITH b LIMIT 35 RETURN count(*);
+---- 1
+35
+-STATEMENT MATCH (a:V)-[:R*1..24]->(b:V) WHERE (a.id = 0 OR a.id = 40) AND b.id = 80 RETURN count(*);
+---- 1
+1
+-LOG LimitBeforeBranch
+-STATEMENT MATCH (a:V)-[:R*1..24]->(b:V) WHERE a.id = 0 OR a.id = 40 WITH b LIMIT 10 RETURN count(*);
+---- 1
+10
+-LOG ManySourcesBranchMidWalk
+-STATEMENT MATCH (a:V)-[:R*1..30]->(b:V) WHERE a.id < 3 OR a.id = 40 RETURN count(*);
+---- 1
+130
+
+# 97 -> 98 -> 99 -> 97.
+-STATEMENT MATCH (a:V {id: 99}), (b:V {id: 97}) CREATE (a)-[:R]->(b);
+---- ok
+-LOG Cycle
+-STATEMENT MATCH (a:V {id: 97})-[:R*1..7]->(b:V) RETURN b.id;
+---- 7
+97
+97
+98
+98
+98
+99
+99
+
+# 99 -> 90: the walk from 97 reads node 90 after node 99, before and after the rels are checkpointed.
+-CASE FunctionalChainWalkBackwards
+-STATEMENT CREATE NODE TABLE V(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM V TO V);
+---- ok
+-STATEMENT UNWIND range(0, 99) AS i CREATE (:V {id: i});
+---- ok
+-STATEMENT UNWIND range(0, 98) AS i MATCH (a:V {id: i}), (b:V {id: i + 1}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:V {id: 99}), (b:V {id: 90}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:V {id: 97})-[:R*1..7]->(b:V) RETURN b.id;
+---- 7
+90
+91
+92
+93
+94
+98
+99
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (a:V {id: 97})-[:R*1..7]->(b:V) RETURN b.id;
+---- 7
+90
+91
+92
+93
+94
+98
+99
+
+# 100 sources on an 8,000-node chain. The 81 walks before the one from node 81 write 2,430 rows,
+# more than a vector holds, so some are in the result table when that walk reads node 110.
+-CASE FunctionalChainBranchAfterWrittenRows
+-STATEMENT CREATE NODE TABLE V(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM V TO V);
+---- ok
+-STATEMENT UNWIND range(0, 7999) AS i CREATE (:V {id: i});
+---- ok
+-STATEMENT UNWIND range(0, 7998) AS i MATCH (a:V {id: i}), (b:V {id: i + 1}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:V)-[:R*1..30]->(b:V) WHERE a.id < 100 RETURN count(*), max(b.id);
+---- 1
+3000|129
+-STATEMENT MATCH (a:V {id: 110}), (b:V {id: 2000}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:V)-[:R*1..30]->(b:V) WHERE a.id < 100 RETURN count(*), max(b.id);
+---- 1
+3190|2018
+-STATEMENT MATCH (a:V)-[:R*1..30]->(b:V) WHERE a.id < 100 WITH b LIMIT 2500 RETURN count(*);
+---- 1
+2500
