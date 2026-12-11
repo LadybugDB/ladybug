@@ -130,6 +130,9 @@ void MultiLabelNodeSetExecutor::set(ExecutionContext* context, PendingSetValueMa
     DASSERT(nodeIDSelVector.getSelSize() == 1);
     auto nodeIDPos = nodeIDSelVector[0];
     if (info.nodeIDVector->isNull(nodeIDPos)) {
+        if (info.columnVectorPos.isValid()) {
+            info.columnVector->setNull(info.columnVector->state->getSelVector()[0], true);
+        }
         return;
     }
     auto& nodeID = info.nodeIDVector->getValue<internalID_t>(nodeIDPos);
@@ -193,6 +196,9 @@ void MultiLabelRelSetExecutor::set(ExecutionContext* context, PendingSetValueMap
     DASSERT(idSelVector.getSelSize() == 1);
     auto relIDPos = idSelVector[0];
     if (info.relIDVector->isNull(relIDPos)) {
+        if (info.columnVectorPos.isValid()) {
+            info.columnVector->setNull(info.columnVector->state->getSelVector()[0], true);
+        }
         return;
     }
     auto relID = info.relIDVector->getValue<internalID_t>(relIDPos);
