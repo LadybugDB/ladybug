@@ -88,9 +88,9 @@ bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
         // ShadowFile::PairedReadScope, so the hash index takes its paired-read lock once per chunk
         // instead of once per key. Chunking shortens how long a pending checkpoint apply waits
         // for this reader (it blocks all new paired readers while it waits) and how long one
-        // resolved index pointer is used, but it does not make that pointer safe: NodeTable's
-        // indexes have no mutex and reclaimDroppedIndexes runs outside applyMtx, so a concurrent
-        // DROP INDEX + CHECKPOINT can still free the index while a chunk probes it.
+        // resolved index pointer is used. A dropped index stays alive while this transaction is
+        // open, but NodeTable's indexes have no mutex, so resolving it can race a concurrent
+        // DROP INDEX.
         // The target and scope never outlive this loop: neither spans a getNextTuple call or the
         // return, and lookupMultiple below runs outside any scope.
         for (sel_t chunkStart = 0; chunkStart < numRows; chunkStart += PK_LOOKUP_CHUNK_SIZE) {

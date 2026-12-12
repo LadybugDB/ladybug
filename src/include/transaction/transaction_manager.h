@@ -193,6 +193,9 @@ private:
     uint64_t checkpointWaitTimeoutInMicros = common::DEFAULT_CHECKPOINT_WAIT_TIMEOUT_IN_MICROS;
 
     init_checkpointer_func_t initCheckpointerFunc;
+    // Test seam: runs once, at the start of the next beginTransaction, before any lock is taken.
+    // Set it only while no other transaction begins.
+    std::function<void()> beforeNextBegin;
 };
 } // namespace transaction
 } // namespace lbug

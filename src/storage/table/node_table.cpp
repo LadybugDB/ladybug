@@ -1050,11 +1050,19 @@ void NodeTable::finalizeCheckpoint(main::ClientContext& context) {
     }
 }
 
-void NodeTable::reclaimDroppedIndexes(PageAllocator& pageAllocator) {
+void NodeTable::reclaimDroppedIndexes(PageAllocator& pageAllocator, idx_t numToFree) {
+    DASSERT(numToFree <= droppedIndexes.size());
+    const auto end = droppedIndexes.begin() + numToFree;
+    for (auto it = droppedIndexes.begin(); it != end; ++it) {
+        it->reclaimStorage(pageAllocator);
+    }
+    droppedIndexes.erase(droppedIndexes.begin(), end);
+}
+
+void NodeTable::collectDroppedIndexPages(PageAllocator& pageAllocator) const {
     for (const auto& index : droppedIndexes) {
         index.reclaimStorage(pageAllocator);
     }
-    droppedIndexes.clear();
 }
 
 bool NodeTable::vacuumInMemoryUpdates(transaction_t horizon) {
