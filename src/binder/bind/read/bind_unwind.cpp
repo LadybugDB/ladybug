@@ -15,6 +15,12 @@ static bool skipDataTypeValidation(const Expression& expr) {
            expr.getDataType().getLogicalTypeID() == LogicalTypeID::ANY;
 }
 
+// Elements that are untyped as a whole take STRING at once.
+static bool hasElementsWithUntypedParts(const Expression& list) {
+    return ExpressionUtil::hasUntypedParts(list) &&
+           ListType::getChildType(list.getDataType()).getLogicalTypeID() != LogicalTypeID::ANY;
+}
+
 std::unique_ptr<BoundReadingClause> Binder::bindUnwindClause(const ReadingClause& readingClause) {
     auto& unwindClause = readingClause.constCast<UnwindClause>();
     auto boundExpression = expressionBinder.bindExpression(*unwindClause.getExpression());
@@ -33,8 +39,12 @@ std::unique_ptr<BoundReadingClause> Binder::bindUnwindClause(const ReadingClause
                 LogicalType::LIST(LogicalType::STRING()));
         } else {
             ExpressionUtil::validateDataType(*boundExpression, LogicalTypeID::LIST);
-            boundExpression = expressionBinder.implicitCastIfNecessary(boundExpression,
-                LogicalTypeUtils::purgeAny(boundExpression->dataType, LogicalType::STRING()));
+            // The untyped parts of the elements stay untyped in the alias, so that a read of
+            // the alias can type them. UnwindTypeSolver types what is left.
+            if (!hasElementsWithUntypedParts(*boundExpression)) {
+                boundExpression = expressionBinder.implicitCastIfNecessary(boundExpression,
+                    LogicalTypeUtils::purgeAny(boundExpression->dataType, LogicalType::STRING()));
+            }
             alias = createVariable(aliasName, ListType::getChildType(boundExpression->dataType));
         }
     } else {

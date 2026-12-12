@@ -199,5 +199,69 @@ TEST_F(UntypedParameterTest, PreparedStatementWithChangingParts) {
         run(statement.get(), "p", doc(Value("bad"), Value("z"))));
 }
 
+TEST_F(UntypedParameterTest, UnwindRowsWithUntypedFields) {
+    auto row = [](const char* filename, Value count) {
+        return structValue(
+            {{"f", Value(filename)}, {"count", std::move(count)}, {"tags", emptyList()}});
+    };
+    auto rowType = [](LogicalType countType) {
+        std::vector<StructField> fields;
+        fields.emplace_back("f", LogicalType::STRING());
+        fields.emplace_back("count", std::move(countType));
+        fields.emplace_back("tags", LogicalType::LIST(LogicalType::ANY()));
+        return LogicalType::STRUCT(std::move(fields));
+    };
+    auto untypedRows =
+        listValue(rowType(LogicalType::ANY()), {row("a", untypedNull()), row("b", untypedNull())});
+    auto statement =
+        conn->prepare("UNWIND $rows AS row MATCH (n:Doc {filename: row.f}) SET n.count = "
+                      "row.count, n.tags = row.tags RETURN n.filename, n.count, n.tags, row");
+    ASSERT_EQ((Rows{"a||[]|{f: a, count: , tags: []}", "b||[]|{f: b, count: , tags: []}"}),
+        run(statement.get(), "rows", untypedRows));
+    ASSERT_EQ((Rows{"a|5|[]|{f: a, count: 5, tags: []}", "b||[]|{f: b, count: , tags: []}"}),
+        run(statement.get(), "rows",
+            listValue(rowType(LogicalType::INT64()),
+                {row("a", Value((int64_t)5)),
+                    row("b", Value::createNullValue(LogicalType::INT64()))})));
+    ASSERT_EQ((Rows{"a||[]|{f: a, count: , tags: []}", "b||[]|{f: b, count: , tags: []}"}),
+        run(statement.get(), "rows", untypedRows));
+
+    ASSERT_EQ((Rows{"STRUCT(f STRING, count STRING, tags STRING[])",
+                  "STRUCT(f STRING, count STRING, tags STRING[])"}),
+        run("UNWIND $rows AS row RETURN typeof(row)", "rows", untypedRows));
+    ASSERT_EQ((Rows{"|{f: a, count: , tags: []}", "|{f: b, count: , tags: []}"}),
+        run("UNWIND $rows AS row RETURN row.count + 1, row", "rows", untypedRows));
+    ASSERT_EQ((Rows{"{f: b, count: , tags: []}", "{f: a, count: , tags: []}"}),
+        run("UNWIND $rows AS row RETURN row ORDER BY row.count, row.f DESC", "rows", untypedRows));
+    ASSERT_EQ((Rows{"a|", "b|"}),
+        run("UNWIND $rows AS row WITH row WHERE row.count IS NULL RETURN row.f, row.count", "rows",
+            untypedRows));
+    ASSERT_EQ((Rows{"a|0|False", "b|0|False"}),
+        run("UNWIND $rows AS row RETURN row.f, CASE WHEN row.count IS NULL THEN 0 ELSE row.count "
+            "END, row.tags IS NULL",
+            "rows", untypedRows));
+    ASSERT_EQ((Rows{"a|True", "b|True"}),
+        run("UNWIND $rows AS row WITH row WHERE row.tags = [] RETURN row.f, row.tags = row.tags",
+            "rows", untypedRows));
+    // One field read as two types.
+    auto twoTypes = conn->prepare("UNWIND $rows AS row RETURN left(row.count, row.count)");
+    ASSERT_EQ((Rows{"Binder exception: Cannot change variable expression data type from STRUCT(f "
+                    "STRING, count STRING, tags ANY[]) to STRUCT(f STRING, count INT64, tags "
+                    "ANY[])."}),
+        run(twoTypes.get(), "rows", untypedRows));
+    ASSERT_EQ((Rows{"5", ""}),
+        run(twoTypes.get(), "rows",
+            listValue(rowType(LogicalType::INT64()),
+                {row("a", Value((int64_t)5)),
+                    row("b", Value::createNullValue(LogicalType::INT64()))})));
+    auto unionRows = run("UNWIND $rows AS row RETURN row.count + 1 AS x UNION ALL UNWIND $rows AS "
+                         "row RETURN size(row.f) AS x",
+        "rows", untypedRows);
+    std::sort(unionRows.begin(), unionRows.end());
+    ASSERT_EQ((Rows{"", "", "1", "1"}), unionRows);
+    ASSERT_EQ((Rows{""}), run("WITH $rows AS rs UNWIND rs AS row RETURN DISTINCT row.count + 1",
+                              "rows", untypedRows));
+}
+
 } // namespace testing
 } // namespace lbug

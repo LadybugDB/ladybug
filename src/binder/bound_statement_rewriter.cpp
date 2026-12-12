@@ -19,6 +19,9 @@ void BoundStatementRewriter::rewrite(BoundStatement& boundStatement,
     auto matchClausePatternLabelRewriter = MatchClausePatternLabelRewriter(clientContext);
     matchClausePatternLabelRewriter.visitUnsafe(boundStatement);
 
+    auto unwindTypeSolver = UnwindTypeSolver();
+    unwindTypeSolver.visit(boundStatement);
+
     auto defaultTypeSolver = DefaultTypeSolver();
     defaultTypeSolver.visit(boundStatement);
 }
