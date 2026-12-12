@@ -68,6 +68,15 @@ void PageManager::freePageRange(PageRange entry) {
     }
 }
 
+void PageManager::setRetainedFreePages(std::vector<PageRange> entries) {
+    if constexpr (ENABLE_FSM) {
+        common::UniqLock lck{mtx};
+        if (freeSpaceManager->setRetainedFreePages(std::move(entries))) {
+            version.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
 common::page_idx_t PageManager::estimatePagesNeededForSerialize() {
     return freeSpaceManager->getMaxNumPagesForSerialization();
 }
