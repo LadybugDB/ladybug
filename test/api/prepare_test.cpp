@@ -1987,3 +1987,45 @@ TEST_F(ApiTest, MergeActionsSetPropertiesFromStructParameters) {
         ASSERT_EQ(docRows(*conn), std::vector<std::string>{"a|created|" + std::to_string(run)});
     }
 }
+
+// `SET n.data += $props` merges the fields of a STRUCT parameter into a JSON property, whatever
+// their names are.
+TEST_F(ApiTest, MergeIntoJsonPropertyFromParameter) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, data JSON)")->isSuccess());
+    auto stmt =
+        conn->prepare("MERGE (n:Doc {filename: $key_0}) SET n.data += $props RETURN n.data");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto run = [&](std::unique_ptr<Value> props) {
+        auto result = conn->executeWithParams(stmt.get(), makeDocParams("a", std::move(props)));
+        return result->isSuccess() ? TestHelper::convertResultToString(*result)[0] :
+                                     result->getErrorMessage();
+    };
+    auto titleAndCount = [](std::string title, int64_t count) {
+        return makeStructValue({{"title", stringValue(std::move(title))}, {"count", Value(count)}});
+    };
+    ASSERT_EQ(run(titleAndCount("Hi", 1)), R"({"title":"Hi","count":1})");
+    // The same field types reuse the plan.
+    ASSERT_EQ(run(titleAndCount("Ho", 2)), R"({"title":"Ho","count":2})");
+    ASSERT_TRUE(cachedPlanExists(conn.get(), *stmt));
+    // Other fields are another parameter type: the statement binds again.
+    ASSERT_EQ(run(makeStructValue({{"meta", *makeStructValue({{"lang", stringValue("en")}})}})),
+        R"({"title":"Ho","count":2,"meta":{"lang":"en"}})");
+    ASSERT_EQ(run(makeStructValue({{"meta", *makeStructValue({{"pages", Value((int64_t)3)}})}})),
+        R"({"title":"Ho","count":2,"meta":{"lang":"en","pages":3}})");
+    // A field of an untyped NULL, as None in a Python dict, removes its key.
+    ASSERT_EQ(run(makeStructValue({{"title", Value::createNullValue()}})),
+        R"({"count":2,"meta":{"lang":"en","pages":3}})");
+    // JSON text is merged as the object it holds.
+    ASSERT_EQ(run(std::make_unique<Value>(stringValue(R"({"count": 3, "meta": null})"))),
+        R"({"count":3})");
+    // A NULL changes nothing.
+    ASSERT_EQ(run(std::make_unique<Value>(Value::createNullValue())), R"({"count":3})");
+    ASSERT_EQ(run(std::make_unique<Value>(stringValue("[1]"))),
+        "Runtime exception: Cannot merge into a JSON property: the value to merge is not a JSON "
+        "object.");
+    ASSERT_EQ(run(std::make_unique<Value>((int64_t)5)),
+        "Binder exception: Cannot merge expression $props with data type INT64 into n.data. "
+        "Expect STRUCT, MAP, JSON or STRING.");
+    ASSERT_EQ(run(titleAndCount("Hi", 1)), R"({"title":"Hi","count":1})");
+}

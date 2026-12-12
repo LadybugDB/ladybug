@@ -6,6 +6,7 @@ add_library(lbug_utility_function
         constant_or_null.cpp
         count_if.cpp
         error.cpp
+        json_merge_into.cpp
         nullif.cpp
         typeof.cpp)
 

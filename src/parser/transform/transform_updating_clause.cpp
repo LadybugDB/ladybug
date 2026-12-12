@@ -1,4 +1,6 @@
 #include "common/assert.h"
+#include "function/utility/vector_utility_functions.h"
+#include "parser/expression/parsed_function_expression.h"
 #include "parser/expression/parsed_variable_expression.h"
 #include "parser/query/updating_clause/delete_clause.h"
 #include "parser/query/updating_clause/insert_clause.h"
@@ -85,8 +87,14 @@ parsed_expr_pair Transformer::transformSetItem(CypherParser::OC_SetItemContext& 
         return make_pair(transformSetVariable(*ctx.oC_Variable()),
             transformExpression(*ctx.oC_Expression()));
     }
-    return make_pair(transformProperty(*ctx.oC_PropertyExpression()),
-        transformExpression(*ctx.oC_Expression()));
+    auto property = transformProperty(*ctx.oC_PropertyExpression());
+    auto value = transformExpression(*ctx.oC_Expression());
+    if (ctx.iC_MergeOperator()) {
+        // `n.p += value` sets the JSON property n.p to its value merged with `value`.
+        value = std::make_unique<ParsedFunctionExpression>(function::JsonMergeIntoFunction::name,
+            property->copy(), std::move(value), ctx.getText());
+    }
+    return make_pair(std::move(property), std::move(value));
 }
 
 std::unique_ptr<UpdatingClause> Transformer::transformDelete(CypherParser::OC_DeleteContext& ctx) {

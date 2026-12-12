@@ -41,6 +41,15 @@ struct NullIfFunction {
     static function_set getFunctionSet();
 };
 
+// What `SET n.p += value` sets the JSON property n.p to: n.p with the fields of the JSON object
+// `value` merged in, as a JSON merge patch (RFC 7396). A NULL n.p counts as an empty object, a
+// NULL `value` changes nothing.
+struct JsonMergeIntoFunction {
+    static constexpr const char* name = "JSON_MERGE_INTO";
+
+    static function_set getFunctionSet();
+};
+
 struct TypeOfFunction {
     static constexpr const char* name = "TYPEOF";
 

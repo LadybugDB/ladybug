@@ -91,38 +91,39 @@ public:
     RuleOC_YieldItems = 106, RuleIC_InQueryCall = 107, RuleOC_Match = 108, 
     RuleIC_Hint = 109, RuleIC_JoinNode = 110, RuleOC_Unwind = 111, RuleOC_Create = 112, 
     RuleOC_Merge = 113, RuleOC_MergeAction = 114, RuleOC_Set = 115, RuleOC_SetItem = 116, 
-    RuleOC_Delete = 117, RuleOC_With = 118, RuleOC_Return = 119, RuleOC_ProjectionBody = 120, 
-    RuleOC_ProjectionItems = 121, RuleOC_ProjectionItem = 122, RuleOC_Order = 123, 
-    RuleOC_Skip = 124, RuleOC_Limit = 125, RuleOC_SortItem = 126, RuleOC_Where = 127, 
-    RuleOC_Pattern = 128, RuleOC_PatternPart = 129, RuleOC_AnonymousPatternPart = 130, 
-    RuleOC_PatternElement = 131, RuleOC_NodePattern = 132, RuleOC_PatternElementChain = 133, 
-    RuleOC_RelationshipPattern = 134, RuleOC_RelationshipDetail = 135, RuleIC_Properties = 136, 
-    RuleOC_RelationshipTypes = 137, RuleOC_NodeLabels = 138, RuleIC_RecursiveDetail = 139, 
-    RuleIC_RecursiveType = 140, RuleOC_RangeLiteral = 141, RuleIC_RecursiveComprehension = 142, 
-    RuleIC_RecursiveProjectionItems = 143, RuleOC_LowerBound = 144, RuleOC_UpperBound = 145, 
-    RuleOC_LabelName = 146, RuleOC_RelTypeName = 147, RuleOC_Expression = 148, 
-    RuleOC_OrExpression = 149, RuleOC_XorExpression = 150, RuleOC_AndExpression = 151, 
-    RuleOC_NotExpression = 152, RuleOC_ComparisonExpression = 153, RuleIC_ComparisonOperator = 154, 
-    RuleIC_BitwiseOrOperatorExpression = 155, RuleIC_BitwiseAndOperatorExpression = 156, 
-    RuleIC_BitShiftOperatorExpression = 157, RuleIC_BitShiftOperator = 158, 
-    RuleOC_AddOrSubtractExpression = 159, RuleIC_AddOrSubtractOperator = 160, 
-    RuleOC_MultiplyDivideModuloExpression = 161, RuleIC_MultiplyDivideModuloOperator = 162, 
-    RuleOC_PowerOfExpression = 163, RuleOC_StringListNullOperatorExpression = 164, 
-    RuleOC_ListOperatorExpression = 165, RuleOC_StringOperatorExpression = 166, 
-    RuleOC_RegularExpression = 167, RuleOC_NullOperatorExpression = 168, 
-    RuleOC_UnaryAddSubtractOrFactorialExpression = 169, RuleOC_PropertyOrLabelsExpression = 170, 
-    RuleOC_Atom = 171, RuleOC_Quantifier = 172, RuleOC_FilterExpression = 173, 
-    RuleOC_IdInColl = 174, RuleOC_Literal = 175, RuleOC_BooleanLiteral = 176, 
-    RuleOC_ListLiteral = 177, RuleIC_ListEntry = 178, RuleIC_StructLiteral = 179, 
-    RuleIC_StructField = 180, RuleOC_ParenthesizedExpression = 181, RuleOC_FunctionInvocation = 182, 
-    RuleOC_FunctionName = 183, RuleIC_FunctionParameter = 184, RuleIC_LambdaParameter = 185, 
-    RuleIC_LambdaVars = 186, RuleOC_PathPatterns = 187, RuleOC_ExistCountSubquery = 188, 
-    RuleOC_PropertyLookup = 189, RuleOC_CaseExpression = 190, RuleOC_CaseAlternative = 191, 
-    RuleOC_Variable = 192, RuleOC_NumberLiteral = 193, RuleOC_Parameter = 194, 
-    RuleOC_PropertyExpression = 195, RuleOC_PropertyKeyName = 196, RuleOC_IntegerLiteral = 197, 
-    RuleOC_DoubleLiteral = 198, RuleOC_SchemaName = 199, RuleOC_SymbolicName = 200, 
-    RuleIC_NonReservedKeywords = 201, RuleOC_LeftArrowHead = 202, RuleOC_RightArrowHead = 203, 
-    RuleOC_Dash = 204
+    RuleIC_MergeOperator = 117, RuleOC_Delete = 118, RuleOC_With = 119, 
+    RuleOC_Return = 120, RuleOC_ProjectionBody = 121, RuleOC_ProjectionItems = 122, 
+    RuleOC_ProjectionItem = 123, RuleOC_Order = 124, RuleOC_Skip = 125, 
+    RuleOC_Limit = 126, RuleOC_SortItem = 127, RuleOC_Where = 128, RuleOC_Pattern = 129, 
+    RuleOC_PatternPart = 130, RuleOC_AnonymousPatternPart = 131, RuleOC_PatternElement = 132, 
+    RuleOC_NodePattern = 133, RuleOC_PatternElementChain = 134, RuleOC_RelationshipPattern = 135, 
+    RuleOC_RelationshipDetail = 136, RuleIC_Properties = 137, RuleOC_RelationshipTypes = 138, 
+    RuleOC_NodeLabels = 139, RuleIC_RecursiveDetail = 140, RuleIC_RecursiveType = 141, 
+    RuleOC_RangeLiteral = 142, RuleIC_RecursiveComprehension = 143, RuleIC_RecursiveProjectionItems = 144, 
+    RuleOC_LowerBound = 145, RuleOC_UpperBound = 146, RuleOC_LabelName = 147, 
+    RuleOC_RelTypeName = 148, RuleOC_Expression = 149, RuleOC_OrExpression = 150, 
+    RuleOC_XorExpression = 151, RuleOC_AndExpression = 152, RuleOC_NotExpression = 153, 
+    RuleOC_ComparisonExpression = 154, RuleIC_ComparisonOperator = 155, 
+    RuleIC_BitwiseOrOperatorExpression = 156, RuleIC_BitwiseAndOperatorExpression = 157, 
+    RuleIC_BitShiftOperatorExpression = 158, RuleIC_BitShiftOperator = 159, 
+    RuleOC_AddOrSubtractExpression = 160, RuleIC_AddOrSubtractOperator = 161, 
+    RuleOC_MultiplyDivideModuloExpression = 162, RuleIC_MultiplyDivideModuloOperator = 163, 
+    RuleOC_PowerOfExpression = 164, RuleOC_StringListNullOperatorExpression = 165, 
+    RuleOC_ListOperatorExpression = 166, RuleOC_StringOperatorExpression = 167, 
+    RuleOC_RegularExpression = 168, RuleOC_NullOperatorExpression = 169, 
+    RuleOC_UnaryAddSubtractOrFactorialExpression = 170, RuleOC_PropertyOrLabelsExpression = 171, 
+    RuleOC_Atom = 172, RuleOC_Quantifier = 173, RuleOC_FilterExpression = 174, 
+    RuleOC_IdInColl = 175, RuleOC_Literal = 176, RuleOC_BooleanLiteral = 177, 
+    RuleOC_ListLiteral = 178, RuleIC_ListEntry = 179, RuleIC_StructLiteral = 180, 
+    RuleIC_StructField = 181, RuleOC_ParenthesizedExpression = 182, RuleOC_FunctionInvocation = 183, 
+    RuleOC_FunctionName = 184, RuleIC_FunctionParameter = 185, RuleIC_LambdaParameter = 186, 
+    RuleIC_LambdaVars = 187, RuleOC_PathPatterns = 188, RuleOC_ExistCountSubquery = 189, 
+    RuleOC_PropertyLookup = 190, RuleOC_CaseExpression = 191, RuleOC_CaseAlternative = 192, 
+    RuleOC_Variable = 193, RuleOC_NumberLiteral = 194, RuleOC_Parameter = 195, 
+    RuleOC_PropertyExpression = 196, RuleOC_PropertyKeyName = 197, RuleOC_IntegerLiteral = 198, 
+    RuleOC_DoubleLiteral = 199, RuleOC_SchemaName = 200, RuleOC_SymbolicName = 201, 
+    RuleIC_NonReservedKeywords = 202, RuleOC_LeftArrowHead = 203, RuleOC_RightArrowHead = 204, 
+    RuleOC_Dash = 205
   };
 
   explicit CypherParser(antlr4::TokenStream *input);
@@ -259,6 +260,7 @@ public:
   class OC_MergeActionContext;
   class OC_SetContext;
   class OC_SetItemContext;
+  class IC_MergeOperatorContext;
   class OC_DeleteContext;
   class OC_WithContext;
   class OC_ReturnContext;
@@ -2172,6 +2174,7 @@ public:
     OC_ExpressionContext *oC_Expression();
     std::vector<antlr4::tree::TerminalNode *> SP();
     antlr4::tree::TerminalNode* SP(size_t i);
+    IC_MergeOperatorContext *iC_MergeOperator();
     OC_VariableContext *oC_Variable();
     IC_PropertiesContext *iC_Properties();
 
@@ -2179,6 +2182,16 @@ public:
   };
 
   OC_SetItemContext* oC_SetItem();
+
+  class  IC_MergeOperatorContext : public antlr4::ParserRuleContext {
+  public:
+    IC_MergeOperatorContext(antlr4::ParserRuleContext *parent, size_t invokingState);
+    virtual size_t getRuleIndex() const override;
+
+   
+  };
+
+  IC_MergeOperatorContext* iC_MergeOperator();
 
   class  OC_DeleteContext : public antlr4::ParserRuleContext {
   public:
