@@ -15,6 +15,7 @@
 #include "processor/warning_context.h"
 #include "storage/buffer_manager/memory_manager.h"
 #include "storage/index/hash_index.h"
+#include "storage/index/in_mem_pk_hash_index.h"
 #include "storage/shadow_file.h"
 #include "storage/storage_utils.h"
 #include "storage/table/node_group.h"
@@ -29,117 +30,40 @@ namespace processor {
 
 namespace {
 
-template<typename T>
-using StoredPKValue = std::conditional_t<std::same_as<T, string_t>, std::string, T>;
-
-template<typename T>
-StoredPKValue<T> readPKValue(const ValueVector& vector, sel_t pos) {
-    if constexpr (std::same_as<T, string_t>) {
-        return vector.getValue<string_t>(pos).getAsString();
-    } else {
-        return vector.getValue<T>(pos);
-    }
-}
-
-template<typename T>
-struct PKHash {
-    size_t operator()(const T& value) const { return std::hash<T>{}(value); }
-};
-
-template<>
-struct PKHash<int128_t> {
-    size_t operator()(const int128_t& value) const {
-        return std::hash<uint64_t>{}(value.low) ^ (std::hash<int64_t>{}(value.high) << 1);
-    }
-};
-
-template<>
-struct PKHash<uint128_t> {
-    size_t operator()(const uint128_t& value) const {
-        return std::hash<uint64_t>{}(value.low) ^ (std::hash<uint64_t>{}(value.high) << 1);
-    }
-};
-
-template<typename T>
 struct NoIndexLookupCacheImpl final : NoIndexLookupCache {
     void buildIfNeeded(NodeTable* nodeTable, transaction::Transaction* transaction,
         main::ClientContext* context) override {
         std::lock_guard lck{mtx};
-        if (built) {
+        if (index != nullptr) {
             return;
         }
-        offsets.reserve(nodeTable->getNumTotalRows(transaction));
-        std::vector<LogicalType> dataTypes;
-        dataTypes.push_back(nodeTable->getColumn(nodeTable->getPKColumnID()).getDataType().copy());
-        auto dataChunk =
-            Table::constructDataChunk(MemoryManager::Get(*context), std::move(dataTypes));
-        std::vector<ValueVector*> outVectors = {&dataChunk.getValueVectorMutable(0)};
-        auto scanState =
-            std::make_unique<NodeTableScanState>(nullptr, std::move(outVectors), dataChunk.state);
-        scanState->source = TableScanSource::COMMITTED;
-        scanState->setToTable(transaction, nodeTable, {nodeTable->getPKColumnID()}, {});
-        // The snapshot bounds the scan: a concurrent commit may grow the collection meanwhile.
-        const auto numNodeGroups = nodeTable->getNumNodeGroups();
-        for (node_group_idx_t nodeGroupIdx = 0; nodeGroupIdx < numNodeGroups; ++nodeGroupIdx) {
-            // Pinned under the collection lock; a concurrent rollback may have dropped trailing
-            // groups since the snapshot, which committed scans never need, so null ends the scan.
-            const auto pinnedGroup = nodeTable->getNodeGroupShared(nodeGroupIdx);
-            if (pinnedGroup == nullptr) {
-                break;
-            }
-            auto* nodeGroup = pinnedGroup.get();
-            if (nodeGroup->getNumChunkedGroups() == 0) {
-                continue;
-            }
-            scanState->nodeGroup = nodeGroup;
-            scanState->nodeGroupIdx = nodeGroupIdx;
-            nodeGroup->initializeScanState(transaction, *scanState);
-            while (true) {
-                const auto scanResult = nodeGroup->scan(transaction, *scanState);
-                if (scanResult == NODE_GROUP_SCAN_EMPTY_RESULT) {
-                    break;
-                }
-                auto* scannedVector = scanState->outputVectors[0];
-                for (idx_t i = 0; i < scannedVector->state->getSelSize(); ++i) {
-                    const auto pos = scannedVector->state->getSelVector()[i];
-                    if (scannedVector->isNull(pos)) {
-                        continue;
-                    }
-                    const auto offset = StorageUtils::getStartOffsetOfNodeGroup(nodeGroupIdx) +
-                                        scanResult.startRow + pos;
-                    if (nodeTable->isVisibleNoLock(transaction, offset)) {
-                        offsets.emplace(readPKValue<T>(*scannedVector, pos), offset);
-                    }
-                }
-            }
+        table = nodeTable;
+        trx = transaction;
+        if (nodeTable->canUseInMemPKIndex()) {
+            index = nodeTable->getOrBuildInMemPKIndex(transaction, context);
         }
-        built = true;
+        if (index == nullptr) {
+            index = InMemPKHashIndex::build(*nodeTable, MemoryManager::Get(*context), transaction,
+                context, 0 /* version */, transaction->getStartTS());
+        }
     }
 
     bool lookup(ValueVector* keyVector, sel_t pos, offset_t& result) const override {
-        auto entry = offsets.find(readPKValue<T>(*keyVector, pos));
-        if (entry == offsets.end()) {
+        if (index == nullptr) {
             return false;
         }
-        result = entry->second;
-        return true;
+        return index->lookup(keyVector, pos, result,
+            [&](offset_t offset) { return table->isVisibleNoLock(trx, offset); });
     }
 
     std::mutex mtx;
-    bool built = false;
-    // Temporary in-memory lookup index for no-hash-index rel COPY. This can be replaced by an
-    // on-disk persistent index in the future; until then, rel ingest is limited by the node PKs
-    // that fit in RAM.
-    std::unordered_map<StoredPKValue<T>, offset_t, PKHash<StoredPKValue<T>>> offsets;
+    NodeTable* table = nullptr;
+    transaction::Transaction* trx = nullptr;
+    std::shared_ptr<InMemPKHashIndex> index;
 };
 
-std::shared_ptr<NoIndexLookupCache> createNoIndexLookupCache(const LogicalType& pkType) {
-    return TypeUtils::visit(
-        pkType,
-        []<IndexHashable T>(T) -> std::shared_ptr<NoIndexLookupCache> {
-            return std::make_shared<NoIndexLookupCacheImpl<T>>();
-        },
-        [](auto) -> std::shared_ptr<NoIndexLookupCache> { UNREACHABLE_CODE; });
+std::shared_ptr<NoIndexLookupCache> createNoIndexLookupCache(const LogicalType&) {
+    return std::make_shared<NoIndexLookupCacheImpl>();
 }
 
 std::optional<WarningSourceData> getWarningSourceData(
@@ -279,18 +203,25 @@ IndexLookup::IndexLookup(std::vector<IndexLookupInfo> infos,
 // workers share one cache. Each execution gets a new cache, so a pooled plan never reuses a map
 // built from an earlier state of the node table; finalizeInternal drops the last reference when
 // the pipeline ends.
-void IndexLookup::initGlobalStateInternal(ExecutionContext* /*context*/) {
+void IndexLookup::initGlobalStateInternal(ExecutionContext* context) {
     std::unordered_map<NodeTable*, std::shared_ptr<NoIndexLookupCache>> noIndexLookupCaches;
+    auto* transaction = transaction::Transaction::Get(*context->clientContext);
     for (auto& info : infos) {
         info.noIndexLookupCache = nullptr;
-        if (!info.nodeTable->tryGetPrimaryKeyIndex()) {
-            auto& cache = noIndexLookupCaches[info.nodeTable];
-            if (!cache) {
-                cache = createNoIndexLookupCache(
-                    info.nodeTable->getColumn(info.nodeTable->getPKColumnID()).getDataType());
-            }
-            info.noIndexLookupCache = cache;
+        if (info.nodeTable->tryGetPrimaryKeyIndex()) {
+            continue;
         }
+        if (info.nodeTable->canUseInMemPKIndex()) {
+            info.nodeTable->getOrBuildInMemPKIndex(transaction, context->clientContext);
+            continue;
+        }
+        auto& cache = noIndexLookupCaches[info.nodeTable];
+        if (!cache) {
+            cache = createNoIndexLookupCache(
+                info.nodeTable->getColumn(info.nodeTable->getPKColumnID()).getDataType());
+            cache->buildIfNeeded(info.nodeTable, transaction, context->clientContext);
+        }
+        info.noIndexLookupCache = cache;
     }
 }
 

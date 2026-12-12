@@ -22,7 +22,8 @@ static ConfigurationOption options[] = { // NOLINT(cert-err58-cpp):
     GET_CONFIGURATION(RecursivePatternFactorSetting), GET_CONFIGURATION(EnableMultiWritesSetting),
     GET_CONFIGURATION(CheckpointThresholdSetting), GET_CONFIGURATION(AutoCheckpointSetting),
     GET_CONFIGURATION(ForceCheckpointClosingDBSetting),
-    GET_CONFIGURATION(EnableDefaultHashIndexSetting), GET_CONFIGURATION(SpillToDiskSetting),
+    GET_CONFIGURATION(EnableDefaultHashIndexSetting),
+    GET_CONFIGURATION(EnableInMemoryHashIndexSetting), GET_CONFIGURATION(SpillToDiskSetting),
     GET_CONFIGURATION(PKValidatorSpillThresholdSetting), GET_CONFIGURATION(EnableOptimizerSetting),
     GET_CONFIGURATION(EnableInternalCatalogSetting),
     GET_CONFIGURATION(EnablePackedPathExtendSetting),
@@ -40,7 +41,8 @@ DBConfig::DBConfig(const SystemConfig& systemConfig)
       throwOnWalReplayFailure(systemConfig.throwOnWalReplayFailure),
       enableChecksums(systemConfig.enableChecksums),
       enableDefaultHashIndex{systemConfig.enableDefaultHashIndex}, enableSpillingToDisk{true},
-      physicalPlanPoolPerThread{systemConfig.physicalPlanPoolPerThread} {
+      physicalPlanPoolPerThread{systemConfig.physicalPlanPoolPerThread},
+      enableInMemoryHashIndex{true} {
 #if defined(__APPLE__)
     this->threadQos = systemConfig.threadQos;
 #endif

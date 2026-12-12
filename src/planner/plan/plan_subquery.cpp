@@ -87,7 +87,7 @@ bool Planner::findCorrelatedPrimaryKeyLookupKey(const QueryGraphCollection& quer
     auto tableID = tableIDs[0];
     auto* table =
         storage::StorageManager::tryGetNativeNodeTable(*clientContext, *node->getEntry(0));
-    if (!table || !table->tryGetPrimaryKeyIndex()) {
+    if (!table || !table->hasUsablePrimaryKeyIndex()) {
         return false;
     }
     std::unordered_set<std::string> corrNames;
@@ -267,7 +267,7 @@ bool Planner::tryPlanQueryPrimaryKeyLookup(const QueryGraphCollection& queryGrap
         }
         auto* table =
             storage::StorageManager::tryGetNativeNodeTable(*clientContext, *node->getEntry(0));
-        if (!table || !table->tryGetPrimaryKeyIndex()) {
+        if (!table || !table->hasUsablePrimaryKeyIndex()) {
             return false;
         }
         auto key = findQueryPrimaryKeyLookupKey(*node, tableIDs[0], predicates, *plan.getSchema(),
@@ -995,7 +995,7 @@ bool Planner::tryPlanPropertySeededChain(const QueryGraphCollection& queryGraphC
     }
     auto* seedTable =
         storage::StorageManager::tryGetNativeNodeTable(*clientContext, *seedNode->getEntry(0));
-    if (!seedTable || !seedTable->tryGetPrimaryKeyIndex()) {
+    if (!seedTable || !seedTable->hasUsablePrimaryKeyIndex()) {
         return false;
     }
     // Anchor: a constant PK equality on another single-table node (at most one), and no
@@ -1315,7 +1315,7 @@ bool Planner::tryPlanScalarSeededChain(const QueryGraphCollection& queryGraphCol
     auto seedTableID = seedNode->getTableIDs()[0];
     auto* seedTable =
         storage::StorageManager::tryGetNativeNodeTable(*clientContext, *seedNode->getEntry(0));
-    if (!seedTable || !seedTable->tryGetPrimaryKeyIndex()) {
+    if (!seedTable || !seedTable->hasUsablePrimaryKeyIndex()) {
         return false;
     }
     // Every other predicate must be a (possibly deferred) filter: no hidden constructs,

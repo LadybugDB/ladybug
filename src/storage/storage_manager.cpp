@@ -87,6 +87,18 @@ StorageManager::~StorageManager() {
     ColumnarTableHookRegistry::unbindStorageManagerTables(this);
 }
 
+void StorageManager::setInMemoryHashIndexEnabled(bool enabled) {
+    enableInMemoryHashIndex = enabled;
+    if (!enabled) {
+        std::shared_lock lck{mtx};
+        for (auto& [_, table] : tables) {
+            if (table && table->getTableType() == TableType::NODE) {
+                table->ptrCast<NodeTable>()->invalidateInMemPKIndex();
+            }
+        }
+    }
+}
+
 void StorageManager::initDataFileHandle(VirtualFileSystem* vfs, main::ClientContext* context) {
     if (dataFH != nullptr && dataFH->getFileInfo() != nullptr) {
         return;

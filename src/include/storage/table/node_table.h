@@ -1,12 +1,15 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <vector>
 
 #include "common/types/types.h"
 #include "storage/index/hash_index.h"
+#include "storage/index/in_mem_pk_hash_index.h"
 #include "storage/predicate/column_predicate.h"
 #include "storage/table/node_group_collection.h"
 #include "storage/table/table.h"
@@ -184,8 +187,9 @@ public:
     // reclaimDroppedIndexes runs outside applyMtx, so callers keep the window short (see the
     // chunking in QueryPrimaryKeyLookup).
     struct PKLookupTarget {
-        // nullptr falls back to scanning the primary-key column.
+        // nullptr falls back to inMemPKIndex or scanning the primary-key column.
         Index* pkIndex = nullptr;
+        std::shared_ptr<InMemPKHashIndex> inMemPKIndex;
         // Set only for a HASH primary-key index and a non-CHECKPOINT transaction. A caller
         // probing a batch holds one ShadowFile::PairedReadScope on it around the probes (see
         // QueryPrimaryKeyLookup); the hash index re-enters it per key.
@@ -232,6 +236,12 @@ public:
     common::column_id_t getPKColumnID() const { return pkColumnID; }
     Index* tryGetPrimaryKeyIndex() const;
     PrimaryKeyIndex* tryGetPKIndex() const;
+    bool canUseInMemPKIndex() const;
+    bool hasUsablePrimaryKeyIndex() const;
+    std::shared_ptr<InMemPKHashIndex> getOrBuildInMemPKIndex(
+        const transaction::Transaction* transaction,
+        main::ClientContext* clientContext = nullptr) const;
+    void invalidateInMemPKIndex(common::transaction_t commitTS = common::INVALID_TRANSACTION) const;
     PrimaryKeyIndex* getPKIndex() const {
         auto* index = tryGetPKIndex();
         DASSERT(index);
@@ -377,6 +387,11 @@ private:
     // freed by reclaimDroppedIndexes() during checkpoint (after the dropping tx is durable).
     std::vector<IndexHolder> droppedIndexes;
     NodeTableVersionRecordHandler versionRecordHandler;
+    mutable std::shared_mutex inMemPKIndexMtx;
+    mutable std::mutex inMemPKBuildMtx;
+    mutable std::shared_ptr<InMemPKHashIndex> inMemPKIndex;
+    mutable std::atomic<uint64_t> inMemPKMutationVersion{0};
+    mutable std::atomic<common::transaction_t> inMemPKLastMutationCommitTS{0};
 };
 
 // Answers NodeTable::isVisible for one transaction on one thread. For each node group it asks

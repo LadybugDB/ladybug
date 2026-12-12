@@ -91,6 +91,8 @@ public:
     bool isInMemory() const { return inMemory; }
     bool defaultHashIndexEnabled() const { return enableDefaultHashIndex; }
     void setDefaultHashIndexEnabled(bool enabled) { enableDefaultHashIndex = enabled; }
+    bool inMemoryHashIndexEnabled() const { return enableInMemoryHashIndex; }
+    void setInMemoryHashIndexEnabled(bool enabled);
 
     std::optional<PlannerTableStats> getCachedPlannerTableStats(common::table_id_t tableID) const;
     void setCachedPlannerTableStats(PlannerTableStats stats);
@@ -173,6 +175,7 @@ private:
     std::unordered_map<common::table_id_t, PlannerTableStats> plannerStatsCache;
     std::unordered_map<common::table_id_t, std::string> tableNameCache;
     common::VirtualFileSystem* vfs_; // non-owning, owned by Database
+    bool enableInMemoryHashIndex = true;
 };
 
 } // namespace storage

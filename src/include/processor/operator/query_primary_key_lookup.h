@@ -51,6 +51,7 @@ public:
         DASSERT(this->tables.size() == this->tableInfos.size());
     }
 
+    void initGlobalStateInternal(ExecutionContext* context) override;
     void initLocalStateInternal(ResultSet* resultSet, ExecutionContext* context) override;
     bool getNextTuplesInternal(ExecutionContext* context) final;
 
