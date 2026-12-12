@@ -533,7 +533,7 @@ lbug_state lbug_value_create_struct(uint64_t num_fields, const char** field_name
     if (out_value == nullptr) {
         return LbugError;
     }
-    if (num_fields == 0 || field_names == nullptr || field_values == nullptr) {
+    if (num_fields > 0 && (field_names == nullptr || field_values == nullptr)) {
         return LbugError;
     }
     auto* c_value = (lbug_value*)calloc(1, sizeof(lbug_value));

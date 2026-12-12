@@ -951,12 +951,49 @@ TEST_F(CApiValueTest, CreateStruct) {
     lbug_prepared_statement_destroy(&stmt);
 }
 
-TEST(CApiValueTestEmptyDB, CreateStructEmpty) {
-    const char* fieldNames[] = {(char*)"name"}; // Must be non-empty
-    lbug_value* values[] = {nullptr};           // Must be non-empty
+TEST_F(CApiValueTest, CreateStructEmpty) {
+    auto connection = getConnection();
     lbug_value* value = nullptr;
-    lbug_state state = lbug_value_create_struct(0, fieldNames, values, &value);
-    ASSERT_EQ(state, LbugError);
+    ASSERT_EQ(lbug_value_create_struct(0, nullptr, nullptr, &value), LbugSuccess);
+    ASSERT_FALSE(value->_is_owned_by_cpp);
+    lbug_prepared_statement stmt;
+    ASSERT_EQ(lbug_connection_prepare(connection, (char*)"RETURN $1", &stmt), LbugSuccess);
+    ASSERT_EQ(lbug_prepared_statement_bind_value(&stmt, "1", value), LbugSuccess);
+    lbug_query_result result;
+    ASSERT_EQ(lbug_connection_execute(connection, &stmt, &result), LbugSuccess);
+    ASSERT_TRUE(lbug_query_result_is_success(&result));
+    lbug_flat_tuple flatTuple;
+    ASSERT_EQ(lbug_query_result_get_next(&result, &flatTuple), LbugSuccess);
+    lbug_value outValue;
+    ASSERT_EQ(lbug_flat_tuple_get_value(&flatTuple, 0, &outValue), LbugSuccess);
+    uint64_t size = 1;
+    ASSERT_EQ(lbug_value_get_struct_num_fields(&outValue, &size), LbugSuccess);
+    ASSERT_EQ(size, 0);
+    auto str = lbug_value_to_string(&outValue);
+    ASSERT_STREQ(str, "{}");
+    lbug_destroy_string(str);
+    lbug_value_destroy(&outValue);
+    lbug_value_destroy(value);
+    lbug_flat_tuple_destroy(&flatTuple);
+    lbug_query_result_destroy(&result);
+    lbug_prepared_statement_destroy(&stmt);
+}
+
+TEST(CApiValueTestEmptyDB, CreateStructFieldArrays) {
+    lbug_value* field = lbug_value_create_int64(1);
+    const char* fieldNames[] = {(char*)"a"};
+    lbug_value* values[] = {field};
+    lbug_value* value = nullptr;
+    ASSERT_EQ(lbug_value_create_struct(1, nullptr, values, &value), LbugError);
+    ASSERT_EQ(lbug_value_create_struct(1, fieldNames, nullptr, &value), LbugError);
+    ASSERT_EQ(value, nullptr);
+    // With no fields the arrays are not read.
+    ASSERT_EQ(lbug_value_create_struct(0, fieldNames, values, &value), LbugSuccess);
+    uint64_t size = 1;
+    ASSERT_EQ(lbug_value_get_struct_num_fields(value, &size), LbugSuccess);
+    ASSERT_EQ(size, 0);
+    lbug_value_destroy(value);
+    lbug_value_destroy(field);
 }
 
 TEST_F(CApiValueTest, CreateMap) {
