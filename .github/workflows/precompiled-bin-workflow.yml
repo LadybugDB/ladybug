@@ -106,29 +106,32 @@ jobs:
 
       - name: Setup ccache (Windows)
         if: runner.os == 'Windows'
-        shell: cmd
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          pwsh -NoProfile -File scripts\choco-install.ps1 ccache || exit /b 1
-          REM windows-11-arm runners do not reliably provide a D: drive, so ARM uses C:.
-          if "${{ matrix.arch }}"=="arm64" (
-            set "LB_CCACHE_DIR=C:\c"
-            set "LB_CCACHE_TEMPDIR=C:\t"
-          ) else (
-            set "LB_CCACHE_DIR=D:\c"
-            set "LB_CCACHE_TEMPDIR=D:\t"
-          )
-          echo CCACHE_DIR=%LB_CCACHE_DIR%>> %GITHUB_ENV%
-          echo CCACHE_TEMPDIR=%LB_CCACHE_TEMPDIR%>> %GITHUB_ENV%
-          if not exist "%LB_CCACHE_DIR%" mkdir "%LB_CCACHE_DIR%"
-          if not exist "%LB_CCACHE_TEMPDIR%" mkdir "%LB_CCACHE_TEMPDIR%"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -File scripts\choco-install.ps1 ccache
+          # windows-11-arm runners do not reliably provide a D: drive, so ARM uses C:.
+          if ($env:ARCH -eq "arm64") {
+            $ccacheDir = "C:\c"
+            $ccacheTempDir = "C:\t"
+          } else {
+            $ccacheDir = "D:\c"
+            $ccacheTempDir = "D:\t"
+          }
+          "CCACHE_DIR=$ccacheDir" >> $env:GITHUB_ENV
+          "CCACHE_TEMPDIR=$ccacheTempDir" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force -Path $ccacheDir, $ccacheTempDir | Out-Null
           ccache --set-config=max_size=2G
           ccache --set-config=compression=true
-          ccache --set-config=cache_dir=%LB_CCACHE_DIR%
-          ccache --set-config=temporary_dir=%LB_CCACHE_TEMPDIR%
+          ccache --set-config=cache_dir=$ccacheDir
+          ccache --set-config=temporary_dir=$ccacheTempDir
 
       - name: Cache ccache directory (Windows)
         if: runner.os == 'Windows'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ matrix.arch == 'arm64' && 'C:/c' || 'D:/c' }}
           key: precompiled-bin-${{ runner.os }}-${{ matrix.arch }}-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
