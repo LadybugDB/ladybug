@@ -61,6 +61,13 @@ struct LBUG_API ExpressionUtil {
     // INT64[] but it can be cast to any other list type at compile time.
     static bool canCastStatically(const Expression& expr, const common::LogicalType& targetType);
 
+    // Typing by use follows field reads only, so the function is told apart by its name.
+    static bool isFieldOfStruct(const Expression& expr);
+    // A field, of a parameter, a variable or a literal, that still has a part with no type.
+    static bool isUntypedFieldRead(const Expression& expr);
+    // Gives the untyped parts STRING, after taking the types other reads of the value gave them.
+    static void typeUntypedParts(Expression& expr);
+
     static bool canEvaluateAsLiteral(const Expression& expr);
     static common::Value evaluateAsLiteralValue(const Expression& expr);
     // Freezes a skip/limit value into the plan. Marks PARAMETER expressions as baked (see

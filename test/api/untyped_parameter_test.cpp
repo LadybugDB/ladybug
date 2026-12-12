@@ -1,0 +1,171 @@
+#include <algorithm>
+
+#include "graph_test/private_graph_test.h"
+#include "test_helper/test_helper.h"
+
+using namespace lbug::common;
+
+namespace lbug {
+namespace testing {
+
+static Value untypedNull() {
+    return Value::createNullValue();
+}
+
+static Value listValue(LogicalType elementType, std::vector<Value> elements) {
+    std::vector<std::unique_ptr<Value>> children;
+    for (auto& element : elements) {
+        children.push_back(element.copy());
+    }
+    return Value(LogicalType::LIST(std::move(elementType)), std::move(children));
+}
+
+static Value emptyList() {
+    return listValue(LogicalType::ANY(), {});
+}
+
+static Value structValue(std::vector<std::pair<std::string, Value>> fields) {
+    std::vector<StructField> structFields;
+    std::vector<std::unique_ptr<Value>> children;
+    for (auto& [name, value] : fields) {
+        structFields.emplace_back(name, value.getDataType().copy());
+        children.push_back(value.copy());
+    }
+    return Value(LogicalType::STRUCT(std::move(structFields)), std::move(children));
+}
+
+static bool hasCachedPlan(main::Connection& conn, const main::PreparedStatement& statement) {
+    const auto& manager = conn.getClientContext()->getCachedPreparedStatementManager();
+    return manager.containsStatement(statement.getName()) &&
+           manager.getCachedStatement(statement.getName())->physicalPlanCache != nullptr;
+}
+
+// A parameter whose value holds a NULL or an empty LIST with no type, as a driver sends a dict
+// with a None or a [] value.
+class UntypedParameterTest : public EmptyDBTest {
+protected:
+    void SetUp() override {
+        EmptyDBTest::SetUp();
+        createDBAndConn();
+        ASSERT_TRUE(conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, "
+                                "count INT64, day DATE, tags STRING[], sizes INT64[]);")
+                        ->isSuccess());
+        ASSERT_TRUE(conn->query("CREATE (:Doc {filename: 'a', title: 't', count: 1, day: "
+                                "date('2020-01-01'), tags: ['x'], sizes: [1]}), (:Doc {filename: "
+                                "'b', title: 'u', count: 2, day: date('2020-01-02'), tags: ['y'], "
+                                "sizes: [2]});")
+                        ->isSuccess());
+    }
+
+    // The rows of the result in order, or the error message.
+    std::vector<std::string> run(main::PreparedStatement* statement, const std::string& name,
+        Value value) {
+        auto result = conn->execute(statement, std::make_pair(name, std::move(value)));
+        if (!result->isSuccess()) {
+            return {result->getErrorMessage()};
+        }
+        return TestHelper::convertResultToString(*result, true /* checkOutputOrder */);
+    }
+
+    std::vector<std::string> run(const std::string& query, const std::string& name, Value value) {
+        return run(conn->prepare(query).get(), name, std::move(value));
+    }
+
+    using Rows = std::vector<std::string>;
+};
+
+TEST_F(UntypedParameterTest, ReturnValueWithUntypedParts) {
+    auto doc = structValue({{"a", Value((int64_t)1)}, {"title", untypedNull()}});
+    ASSERT_EQ((Rows{"{a: 1, title: }"}), run("RETURN $p", "p", doc));
+    ASSERT_EQ((Rows{"|1"}), run("RETURN $p.title, $p.a", "p", doc));
+    ASSERT_EQ((Rows{"{tags: []}"}), run("RETURN $p", "p", structValue({{"tags", emptyList()}})));
+    ASSERT_EQ((Rows{"[]"}), run("RETURN $p", "p", listValue(LogicalType::ANY(), {untypedNull()})));
+    ASSERT_EQ((Rows{"[]"}), run("RETURN $p", "p", emptyList()));
+    auto row = structValue({{"a", untypedNull()}});
+    ASSERT_EQ((Rows{"[{a: },{a: }]"}),
+        run("RETURN $p", "p", listValue(row.getDataType().copy(), {row, row})));
+    ASSERT_EQ((Rows{"{x: , y: 1}|"}),
+        run("RETURN $p.inner, $p.inner.x", "p",
+            structValue(
+                {{"inner", structValue({{"x", untypedNull()}, {"y", Value((int64_t)1)}})}})));
+}
+
+TEST_F(UntypedParameterTest, UntypedFieldTakesTheTypeItsReaderAsksFor) {
+    auto doc = structValue({{"f", Value("a")}, {"title", untypedNull()}, {"count", untypedNull()},
+        {"day", untypedNull()}, {"tags", emptyList()},
+        {"sizes", listValue(LogicalType::ANY(), {untypedNull()})}});
+    ASSERT_EQ((Rows{"|||[]|[]"}),
+        run("MATCH (n:Doc {filename: $p.f}) SET n.title = $p.title, n.count = $p.count, n.day = "
+            "$p.day, n.tags = $p.tags, n.sizes = $p.sizes RETURN n.title, n.count, n.day, "
+            "n.tags, n.sizes",
+            "p", doc));
+    ASSERT_EQ((Rows{"a||||[]|[]", "b|u|2|2020-01-02|[y]|[2]"}),
+        TestHelper::convertResultToString(*conn->query(
+            "MATCH (n:Doc) RETURN n.filename, n.title, n.count, n.day, n.tags, n.sizes ORDER BY "
+            "n.filename")));
+    ASSERT_EQ((Rows{"c||"}), run("CREATE (n:Doc {filename: 'c', count: $p.count, day: $p.day}) "
+                                 "RETURN n.filename, n.count, n.day",
+                                 "p", doc));
+    ASSERT_EQ((Rows{"|INT64|{f: a, title: , count: , day: , tags: [], sizes: []}"}),
+        run("RETURN $p.count + 1, typeof($p.count), $p", "p", doc));
+    ASSERT_EQ((Rows{"{f: a, title: , count: , day: , tags: [], sizes: []}|"}),
+        run("RETURN $p, $p.count + 1", "p", doc));
+    ASSERT_EQ((Rows{"|DOUBLE"}),
+        run("RETURN $p.inner.x + 1.5, typeof($p.inner.x)", "p",
+            structValue({{"inner", structValue({{"x", untypedNull()}})}})));
+    ASSERT_EQ((Rows{"3"}),
+        run("MATCH (n:Doc) WHERE n.count = $p.count OR $p.count IS NULL RETURN count(*)", "p",
+            doc));
+    ASSERT_EQ((Rows{"0"}),
+        run("MATCH (n:Doc) WHERE n.count IN $p.sizes RETURN count(*)", "p", doc));
+    ASSERT_EQ((Rows{"0"}), run("RETURN size($p.tags)", "p", doc));
+    // One field read as two types.
+    ASSERT_EQ((Rows{"Binder exception: Cannot change parameter expression data type from STRUCT(b "
+                    "STRING) to STRUCT(b INT64)."}),
+        run("RETURN substring($p.b, $p.b, 1)", "p", structValue({{"b", untypedNull()}})));
+}
+
+// IS NULL reads a field of any type, so it leaves the type to the other reads.
+TEST_F(UntypedParameterTest, NullCheckDoesNotTypeAField) {
+    auto doc = structValue({{"count", untypedNull()}, {"tags", emptyList()}});
+    ASSERT_EQ((Rows{"True|"}), run("RETURN $p.count IS NULL, $p.count + 1", "p", doc));
+    ASSERT_EQ((Rows{"0"}),
+        run("RETURN CASE WHEN $p.count IS NULL THEN 0 ELSE $p.count END", "p", doc));
+    ASSERT_EQ((Rows{"2"}),
+        run("MATCH (n:Doc) WHERE $p.count IS NULL OR n.count = $p.count RETURN count(*)", "p",
+            doc));
+    ASSERT_EQ((Rows{"True|False|True"}),
+        run("RETURN $p.count IS NULL, $p.tags IS NULL, $p.tags IS NOT NULL", "p", doc));
+    ASSERT_EQ((Rows{"False"}), run("WITH $p AS q RETURN q.tags IS NULL", "p", doc));
+    ASSERT_EQ((Rows{"0"}), run("RETURN COUNT { MATCH (n:Doc) WHERE $p.tags IS NULL }", "p", doc));
+    ASSERT_EQ((Rows{"True"}), run("RETURN $p.inner.x IS NULL", "p",
+                                  structValue({{"inner", structValue({{"x", untypedNull()}})}})));
+}
+
+// A statement bound for a value with untyped parts is bound again for a value that types them,
+// and the other way around.
+TEST_F(UntypedParameterTest, PreparedStatementWithChangingParts) {
+    auto statement = conn->prepare("MATCH (n:Doc {filename: 'a'}) SET n.count = $p.count, n.title "
+                                   "= $p.title RETURN n.count, n.title, $p");
+    auto doc = [](Value count, Value title) {
+        return structValue({{"count", std::move(count)}, {"title", std::move(title)}});
+    };
+    ASSERT_EQ((Rows{"||{count: , title: }"}),
+        run(statement.get(), "p", doc(untypedNull(), untypedNull())));
+    // The plan bound for the untyped fields is the one a value of the types they took reuses.
+    ASSERT_TRUE(hasCachedPlan(*conn, *statement));
+    ASSERT_EQ((Rows{"5|x|{count: 5, title: x}"}),
+        run(statement.get(), "p", doc(Value((int64_t)5), Value("x"))));
+    ASSERT_EQ((Rows{"|y|{count: , title: y}"}),
+        run(statement.get(), "p", doc(untypedNull(), Value("y"))));
+    ASSERT_EQ((Rows{"6||{count: 6, title: }"}),
+        run(statement.get(), "p", doc(Value((int64_t)6), untypedNull())));
+    ASSERT_EQ((Rows{"7|z|{count: 7, title: z}"}),
+        run(statement.get(), "p", doc(Value((int64_t)7), Value("z"))));
+    ASSERT_EQ((Rows{"Binder exception: Expression STRUCT_EXTRACT($p,count) has data type STRING "
+                    "but expected INT64. Implicit cast is not supported."}),
+        run(statement.get(), "p", doc(Value("bad"), Value("z"))));
+}
+
+} // namespace testing
+} // namespace lbug

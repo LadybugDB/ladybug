@@ -678,6 +678,8 @@ struct LBUG_API LogicalTypeUtils {
 
     // makes a copy of the type with any occurences of ANY replaced with replacement
     static LogicalType purgeAny(const LogicalType& type, const LogicalType& replacement);
+    // makes a copy of the type with each ANY replaced with what source has at the same place
+    static LogicalType fillAny(const LogicalType& type, const LogicalType& source);
 
 private:
     static bool tryGetMaxLogicalTypeID(const LogicalTypeID& left, const LogicalTypeID& right,

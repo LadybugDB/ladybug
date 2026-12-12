@@ -148,8 +148,13 @@ std::shared_ptr<Expression> ExpressionBinder::bindScalarFunctionExpression(
         function->name == function::GenRandomUUIDFunction::name) {
         uniqueExpressionName = binder->getUniqueExpressionName(uniqueExpressionName);
     }
-    return std::make_shared<ScalarFunctionExpression>(ExpressionType::FUNCTION, std::move(function),
-        std::move(bindData), std::move(childrenAfterCast), uniqueExpressionName);
+    auto result =
+        std::make_shared<ScalarFunctionExpression>(ExpressionType::FUNCTION, std::move(function),
+            std::move(bindData), std::move(childrenAfterCast), uniqueExpressionName);
+    if (ExpressionUtil::isUntypedFieldRead(*result)) {
+        untypedFieldReads.push_back(result);
+    }
+    return result;
 }
 
 std::shared_ptr<Expression> ExpressionBinder::bindRewriteFunctionExpression(
