@@ -16,6 +16,7 @@
 #include "function/cast/vector_cast_functions.h"
 #include "function/rewrite_function.h"
 #include "function/scalar_macro_function.h"
+#include "function/struct/vector_struct_functions.h"
 #include "function/uuid/vector_uuid_functions.h"
 #include "parser/expression/parsed_expression_visitor.h"
 #include "parser/expression/parsed_function_expression.h"
@@ -84,11 +85,25 @@ static std::vector<LogicalType> getTypes(const expression_vector& exprs) {
     return result;
 }
 
+static void typeUntypedParts(const expression_vector& children) {
+    for (auto& child : children) {
+        ExpressionUtil::typeUntypedParts(*child);
+    }
+}
+
+// The field read from a STRUCT is not counted: its own reader may still type it.
+static bool hasUntypedParts(const expression_vector& children, const std::string& functionName) {
+    return functionName != StructExtractFunctions::name &&
+           std::any_of(children.begin(), children.end(),
+               [](const auto& child) { return ExpressionUtil::hasUntypedParts(*child); });
+}
+
 std::shared_ptr<Expression> ExpressionBinder::bindScalarFunctionExpression(
     const expression_vector& children, const std::string& functionName,
     std::vector<std::string> optionalArguments) {
     auto catalog = Catalog::Get(*context);
     auto transaction = transaction::Transaction::Get(*context);
+    auto bindAgain = hasUntypedParts(children, functionName);
     auto childrenTypes = getTypes(children);
 
     auto entry = catalog->getFunctionEntry(transaction, functionName);
@@ -101,12 +116,14 @@ std::shared_ptr<Expression> ExpressionBinder::bindScalarFunctionExpression(
         if (!function->isListLambda) {
             throw BinderException(std::format("{} does not support lambda input.", functionName));
         }
+        // The lambda is bound once, on the element type the LIST has here.
+        typeUntypedParts(children);
+        bindAgain = false;
         bindLambdaExpression(*children[0], *children[1]);
     }
     expression_vector childrenAfterCast;
     std::unique_ptr<FunctionBindData> bindData;
-    auto bindInput =
-        ScalarBindFuncInput{children, function.get(), context, std::move(optionalArguments)};
+    auto bindInput = ScalarBindFuncInput{children, function.get(), context, optionalArguments};
     if (functionName == CastAnyFunction::name) {
         bindData = function->bindFunc(bindInput);
         if (bindData == nullptr) { // No need to cast.
@@ -139,6 +156,13 @@ std::shared_ptr<Expression> ExpressionBinder::bindScalarFunctionExpression(
                 childrenAfterCast.push_back(implicitCastIfNecessary(children[i], type));
             }
         }
+    }
+    if (bindAgain) {
+        // The casts above typed what the function asks for. What is still untyped takes STRING,
+        // and the function is bound on the types its arguments have then. No argument has an
+        // untyped part after that, so the function is bound twice at most.
+        typeUntypedParts(children);
+        return bindScalarFunctionExpression(children, functionName, std::move(optionalArguments));
     }
     auto uniqueExpressionName =
         ScalarFunctionExpression::getUniqueName(function->name, childrenAfterCast);
@@ -225,6 +249,7 @@ std::shared_ptr<Expression> ExpressionBinder::bindAggregateFunctionExpression(
                 child = std::move(internalID);
             }
         }
+        ExpressionUtil::typeUntypedParts(*child);
         childrenTypes.push_back(child->dataType.copy());
         children.push_back(std::move(child));
     }

@@ -65,6 +65,10 @@ struct LBUG_API ExpressionUtil {
     static bool isFieldOfStruct(const Expression& expr);
     // A field, of a parameter, a variable or a literal, that still has a part with no type.
     static bool isUntypedFieldRead(const Expression& expr);
+    // A NULL or an empty LIST nested in a parameter, a variable or a literal has no type until
+    // something reads it. An expression that is untyped as a whole is not counted: its reader
+    // types it.
+    static bool hasUntypedParts(const Expression& expr);
     // Gives the untyped parts STRING, after taking the types other reads of the value gave them.
     static void typeUntypedParts(Expression& expr);
 

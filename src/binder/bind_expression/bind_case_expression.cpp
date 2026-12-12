@@ -48,6 +48,10 @@ std::shared_ptr<Expression> ExpressionBinder::bindCaseExpression(
             resultType = results.back()->getDataType().copy();
         }
     }
+    if (resultType.getLogicalTypeID() != LogicalTypeID::ANY) {
+        // Results that all leave the same nested part untyped.
+        resultType = LogicalTypeUtils::purgeAny(resultType, LogicalType::STRING());
+    }
     auto name = binder->getUniqueExpressionName(parsedExpression.getRawName());
     // bind ELSE ...
     std::shared_ptr<Expression> elseExpression;

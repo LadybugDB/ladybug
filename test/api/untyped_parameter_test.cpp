@@ -76,11 +76,13 @@ protected:
 
 TEST_F(UntypedParameterTest, ReturnValueWithUntypedParts) {
     auto doc = structValue({{"a", Value((int64_t)1)}, {"title", untypedNull()}});
-    ASSERT_EQ((Rows{"{a: 1, title: }"}), run("RETURN $p", "p", doc));
+    ASSERT_EQ((Rows{"{a: 1, title: }|STRUCT(a INT64, title STRING)"}),
+        run("RETURN $p, typeof($p)", "p", doc));
     ASSERT_EQ((Rows{"|1"}), run("RETURN $p.title, $p.a", "p", doc));
     ASSERT_EQ((Rows{"{tags: []}"}), run("RETURN $p", "p", structValue({{"tags", emptyList()}})));
-    ASSERT_EQ((Rows{"[]"}), run("RETURN $p", "p", listValue(LogicalType::ANY(), {untypedNull()})));
-    ASSERT_EQ((Rows{"[]"}), run("RETURN $p", "p", emptyList()));
+    ASSERT_EQ((Rows{"[]|STRING[]"}),
+        run("RETURN $p, typeof($p)", "p", listValue(LogicalType::ANY(), {untypedNull()})));
+    ASSERT_EQ((Rows{"[]|STRING[]"}), run("RETURN $p, typeof($p)", "p", emptyList()));
     auto row = structValue({{"a", untypedNull()}});
     ASSERT_EQ((Rows{"[{a: },{a: }]"}),
         run("RETURN $p", "p", listValue(row.getDataType().copy(), {row, row})));
@@ -125,21 +127,51 @@ TEST_F(UntypedParameterTest, UntypedFieldTakesTheTypeItsReaderAsksFor) {
         run("RETURN substring($p.b, $p.b, 1)", "p", structValue({{"b", untypedNull()}})));
 }
 
+TEST_F(UntypedParameterTest, FunctionsReadUntypedPartsAsString) {
+    auto doc = structValue({{"a", Value((int64_t)1)}, {"b", untypedNull()}});
+    ASSERT_EQ((Rows{"[{a: 1, b: }]|STRUCT(a INT64, b STRING)[]"}),
+        run("RETURN [$p], typeof([$p])", "p", doc));
+    ASSERT_EQ((Rows{"{x: {a: 1, b: }}"}), run("RETURN {x: $p}", "p", doc));
+    ASSERT_EQ((Rows{"[{a: 1, b: }]|0"}), run("RETURN collect($p), count($p.b)", "p", doc));
+    ASSERT_EQ((Rows{"{a: 1, b: }"}),
+        run("RETURN CASE WHEN $p.a = 1 THEN $p ELSE NULL END", "p", doc));
+    ASSERT_EQ((Rows{"x"}), run("RETURN concat($p.b, 'x')", "p", doc));
+    ASSERT_EQ((Rows{"[]"}), run("RETURN list_transform($p, x -> upper(x))", "p", emptyList()));
+}
+
 // IS NULL reads a field of any type, so it leaves the type to the other reads.
 TEST_F(UntypedParameterTest, NullCheckDoesNotTypeAField) {
     auto doc = structValue({{"count", untypedNull()}, {"tags", emptyList()}});
-    ASSERT_EQ((Rows{"True|"}), run("RETURN $p.count IS NULL, $p.count + 1", "p", doc));
+    ASSERT_EQ((Rows{"True||STRUCT(count INT64, tags STRING[])"}),
+        run("RETURN $p.count IS NULL, $p.count + 1, typeof($p)", "p", doc));
     ASSERT_EQ((Rows{"0"}),
         run("RETURN CASE WHEN $p.count IS NULL THEN 0 ELSE $p.count END", "p", doc));
     ASSERT_EQ((Rows{"2"}),
         run("MATCH (n:Doc) WHERE $p.count IS NULL OR n.count = $p.count RETURN count(*)", "p",
             doc));
-    ASSERT_EQ((Rows{"True|False|True"}),
-        run("RETURN $p.count IS NULL, $p.tags IS NULL, $p.tags IS NOT NULL", "p", doc));
+    ASSERT_EQ((Rows{"True|False|True|STRUCT(count STRING, tags STRING[])"}),
+        run("RETURN $p.count IS NULL, $p.tags IS NULL, $p.tags IS NOT NULL, typeof($p)", "p", doc));
     ASSERT_EQ((Rows{"False"}), run("WITH $p AS q RETURN q.tags IS NULL", "p", doc));
     ASSERT_EQ((Rows{"0"}), run("RETURN COUNT { MATCH (n:Doc) WHERE $p.tags IS NULL }", "p", doc));
     ASSERT_EQ((Rows{"True"}), run("RETURN $p.inner.x IS NULL", "p",
                                   structValue({{"inner", structValue({{"x", untypedNull()}})}})));
+}
+
+TEST_F(UntypedParameterTest, ComparisonReadsUntypedPartsAsString) {
+    auto doc = structValue({{"tags", emptyList()}});
+    ASSERT_EQ((Rows{"True|True|STRUCT(tags STRING[])"}),
+        run("RETURN $p.tags = $p.tags, $p.tags = [], typeof($p)", "p", doc));
+    ASSERT_EQ((Rows{"True"}),
+        run("RETURN $p = $p", "p", listValue(LogicalType::ANY(), {untypedNull()})));
+}
+
+TEST_F(UntypedParameterTest, EmptyListTakesTheTypeItsReaderAsksFor) {
+    ASSERT_EQ((Rows{"0"}),
+        run("MATCH (n:Doc) WHERE n.count IN $p RETURN count(*)", "p", emptyList()));
+    ASSERT_EQ((Rows{"[1]"}), run("RETURN list_append($p, 1)", "p", emptyList()));
+    ASSERT_EQ((Rows{"[]"}),
+        run("MATCH (n:Doc {filename: 'a'}) SET n.sizes = $p RETURN n.sizes", "p", emptyList()));
+    ASSERT_EQ((Rows{"0"}), run("RETURN size($p)", "p", emptyList()));
 }
 
 // A statement bound for a value with untyped parts is bound again for a value that types them,
