@@ -1188,8 +1188,7 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         auto key = isConstantExpression(rhs) ?
                        IndexKeyUtil::castToKeyType(rhs, property->getDataType()) :
                        nullptr;
-        if (!isColumnarNodeTable(table) && table->tryGetPrimaryKeyIndex() != nullptr &&
-            key != nullptr) {
+        if (!isColumnarNodeTable(table) && table->hasUsablePrimaryKeyIndex() && key != nullptr) {
             auto extraInfo = std::make_unique<PrimaryKeyScanInfo>(key);
             scan.setScanType(LogicalScanNodeTableType::PRIMARY_KEY_SCAN);
             scan.setExtraInfo(std::move(extraInfo));
@@ -1202,9 +1201,10 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         auto* table = getResolvedTable(tableIDs[0]);
         auto* pkIndex = table->tryGetPrimaryKeyIndex();
         std::shared_ptr<Expression> primaryKeyList = nullptr;
-        if (pkIndex != nullptr && !isColumnarNodeTable(table)) {
-            const auto isHashIndex = pkIndex->getIndexInfo().indexType !=
-                                     storage::ArtPrimaryKeyIndex::getIndexType().typeName;
+        if ((pkIndex != nullptr || table->canUseInMemPKIndex()) && !isColumnarNodeTable(table)) {
+            const auto isHashIndex =
+                pkIndex == nullptr || pkIndex->getIndexInfo().indexType !=
+                                          storage::ArtPrimaryKeyIndex::getIndexType().typeName;
             primaryKeyList = popInListComparison(predicateSet, *nodeID,
                 [&](const PropertyExpression& property, const Expression& list) {
                     if (!property.isPrimaryKey(tableIDs[0])) {

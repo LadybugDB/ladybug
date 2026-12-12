@@ -30,6 +30,7 @@ struct DBConfig {
     bool enableDefaultHashIndex;
     bool enableSpillingToDisk;
     uint64_t physicalPlanPoolPerThread;
+    bool enableInMemoryHashIndex;
 #if defined(__APPLE__)
     uint32_t threadQos;
 #endif

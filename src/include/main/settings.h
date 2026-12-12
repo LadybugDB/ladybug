@@ -131,6 +131,13 @@ struct EnableDefaultHashIndexSetting {
     static common::Value getSetting(const ClientContext* context);
 };
 
+struct EnableInMemoryHashIndexSetting {
+    static constexpr auto name = "enable_in_memory_hash_index";
+    static constexpr auto inputType = common::LogicalTypeID::BOOL;
+    static void setContext(ClientContext* context, const common::Value& parameter);
+    static common::Value getSetting(const ClientContext* context);
+};
+
 struct SpillToDiskSetting {
     static constexpr auto name = "spill_to_disk";
     static constexpr auto inputType = common::LogicalTypeID::BOOL;
