@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <shared_mutex>
 #include <vector>
 
 #include "common/types/types.h"
@@ -308,7 +309,7 @@ private:
     std::vector<std::unique_ptr<FileHandle>> fileHandles;
     std::unique_ptr<Spiller> spiller;
     common::VirtualFileSystem* vfs;
-    std::mutex evictCallbacksMtx;
+    std::shared_mutex evictCallbacksMtx;
     uint64_t nextEvictCallbackID = 1;
     std::vector<std::pair<uint64_t, std::function<bool()>>> evictCallbacks;
 };

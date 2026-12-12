@@ -467,6 +467,35 @@ TEST_F(ApiTest, InMemoryHashIndexGraphInheritsSettingAndBufferPoolAccounted) {
     const auto usedAfterDisable = bm->getUsedMemory();
     EXPECT_LT(usedAfterDisable, usedAfterBuild);
     ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=true;")->isSuccess());
+
+    // Dropping the graph unregisters its eviction callback cleanly.
+    ASSERT_TRUE(conn->query("DROP GRAPH g_inmem_test;")->isSuccess());
+}
+
+TEST_F(ApiTest, InMemoryHashIndexFallsBackGracefullyUnderSmallBufferPool) {
+    SystemConfig smallCfg;
+    smallCfg.bufferPoolSize = 16 * 1024 * 1024;
+    smallCfg.maxNumThreads = 2;
+    smallCfg.enableDefaultHashIndex = false;
+    auto smallDB = std::make_unique<Database>(databasePath + "_small_bp", smallCfg);
+    auto smallConn = std::make_unique<lbug::main::Connection>(smallDB.get());
+    ASSERT_TRUE(
+        smallConn->query("CREATE NODE TABLE BigT(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    // 300k rows * 16B * 3 = ~14.4MB > 75% of 16MB buffer pool -> pre-check gracefully falls back
+    // to column scan instead of OOMing or exceeding the buffer pool.
+    auto copyRes =
+        smallConn->query("COPY BigT FROM (UNWIND range(0, 299999) AS i RETURN i, i * 2);");
+    ASSERT_TRUE(copyRes->isSuccess()) << copyRes->getErrorMessage();
+    auto res = smallConn->query("MATCH (n:BigT {id: 250000}) RETURN n.v;");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    ASSERT_EQ(TestHelper::convertResultToString(*res), std::vector<std::string>{"500000"});
+    auto batchRes = smallConn->query("UNWIND [0, 123456, 299999, 999999] AS k MATCH (n:BigT {id: "
+                                     "k}) RETURN n.id ORDER BY n.id;");
+    ASSERT_TRUE(batchRes->isSuccess()) << batchRes->getErrorMessage();
+    ASSERT_EQ(TestHelper::convertResultToString(*batchRes, true /* checkOrder */),
+        (std::vector<std::string>{"0", "123456", "299999"}));
+    EXPECT_LE(smallDB->getMemoryManager()->getBufferManager()->getUsedMemory(),
+        smallCfg.bufferPoolSize);
 }
 
 // Regression: when the first row(s) of an UNWIND-driven MATCH miss the primary-key index, the

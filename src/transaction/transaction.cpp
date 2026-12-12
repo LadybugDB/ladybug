@@ -365,6 +365,7 @@ void Transaction::markUncommittedNodeCopy(const storage::NodeTable* table) const
     std::lock_guard lck{inMemPKCacheMtx};
     uncommittedCopyNodeTables.insert(table);
     privateInMemPKIndexes.erase(table);
+    failedInMemPKBuildTables.erase(table);
 }
 
 bool Transaction::hasUncommittedNodeCopy(const storage::NodeTable* table) const {
@@ -375,15 +376,30 @@ bool Transaction::hasUncommittedNodeCopy(const storage::NodeTable* table) const 
     return uncommittedCopyNodeTables.contains(table);
 }
 
+void Transaction::markInMemPKBuildFailed(const storage::NodeTable* table) const {
+    if (table == nullptr || isDummy()) {
+        return;
+    }
+    std::lock_guard lck{inMemPKCacheMtx};
+    failedInMemPKBuildTables.insert(table);
+}
+
+bool Transaction::hasInMemPKBuildFailed(const storage::NodeTable* table) const {
+    if (table == nullptr || isDummy()) {
+        return false;
+    }
+    std::lock_guard lck{inMemPKCacheMtx};
+    return failedInMemPKBuildTables.contains(table);
+}
+
 std::shared_ptr<storage::InMemPKHashIndex> Transaction::getPrivateInMemPKIndex(
-    const storage::NodeTable* table, uint64_t expectedVersion) const {
+    const storage::NodeTable* table) const {
     if (table == nullptr || isDummy()) {
         return nullptr;
     }
     std::lock_guard lck{inMemPKCacheMtx};
     const auto it = privateInMemPKIndexes.find(table);
-    if (it != privateInMemPKIndexes.end() && it->second != nullptr &&
-        it->second->getMutationVersion() == expectedVersion) {
+    if (it != privateInMemPKIndexes.end()) {
         return it->second;
     }
     return nullptr;
@@ -406,6 +422,7 @@ void Transaction::clearPrivateInMemPKIndexes() const {
     std::lock_guard lck{inMemPKCacheMtx};
     privateInMemPKIndexes.clear();
     uncommittedCopyNodeTables.clear();
+    failedInMemPKBuildTables.clear();
 }
 
 Transaction DUMMY_TRANSACTION = Transaction(TransactionType::DUMMY);

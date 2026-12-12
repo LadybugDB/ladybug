@@ -964,7 +964,8 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
             existing = inMemPKIndex;
         }
         std::shared_ptr<InMemPKHashIndex> updated;
-        if (existing != nullptr && canUseInMemPKIndex() &&
+        if (existing != nullptr && canUseInMemPKIndex() && commitTS != INVALID_TRANSACTION &&
+            commitTS != 0 &&
             existing->getDeltaSize() + localNodeTable.getNumTotalRows() <=
                 InMemPKHashIndex::MAX_DELTA_ENTRIES) {
             const auto newVersion =
@@ -1315,9 +1316,10 @@ void NodeTable::onCommittedVersionChange(transaction_t commitTS) const {
                                       std::memory_order_acq_rel, std::memory_order_relaxed)) {}
     }
     std::unique_lock lck{inMemPKIndexMtx};
-    // Preserve an index whose delta already includes this commitTS (from NodeTable::commit),
-    // and invalidate any older cached index (e.g. after a committed COPY).
-    if (inMemPKIndex != nullptr && inMemPKIndex->getSnapshotTS() < commitTS) {
+    // Preserve an index whose delta already includes this commitTS (from NodeTable::commit).
+    // Otherwise bump the version (blocking any concurrent in-flight build from publishing) and
+    // drop any stale cached index.
+    if (inMemPKIndex == nullptr || inMemPKIndex->getSnapshotTS() < commitTS) {
         inMemPKMutationVersion.fetch_add(1, std::memory_order_acq_rel);
         inMemPKIndex.reset();
     }
@@ -1334,7 +1336,8 @@ bool NodeTable::tryEvictInMemPKIndex() const {
 
 std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transaction* transaction,
     main::ClientContext* clientContext) const {
-    if (!canUseInMemPKIndex() || transaction == nullptr) {
+    if (!canUseInMemPKIndex() || transaction == nullptr ||
+        transaction->hasInMemPKBuildFailed(this)) {
         return nullptr;
     }
     auto* ctx = clientContext != nullptr ? clientContext : transaction->getClientContext();
@@ -1343,14 +1346,16 @@ std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transa
     // build and reuse a private index using its own transaction so it sees those uncommitted rows
     // without polluting the shared cache.
     if (transaction->hasUncommittedNodeCopy(this)) {
-        const auto version = inMemPKMutationVersion.load(std::memory_order_acquire);
-        if (auto cached = transaction->getPrivateInMemPKIndex(this, version)) {
+        if (auto cached = transaction->getPrivateInMemPKIndex(this)) {
             return cached;
         }
+        const auto version = inMemPKMutationVersion.load(std::memory_order_acquire);
         auto built = InMemPKHashIndex::build(*this, memoryManager, transaction, ctx, version,
             transaction->getStartTS(), true /* useCallerTrx */);
         if (built != nullptr) {
             transaction->setPrivateInMemPKIndex(this, built);
+        } else {
+            transaction->markInMemPKBuildFailed(this);
         }
         return built;
     }
@@ -1365,13 +1370,15 @@ std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transa
     };
 
     auto buildPrivateForOlderSnapshot = [&](uint64_t expectedVersion) {
-        if (auto cached = transaction->getPrivateInMemPKIndex(this, expectedVersion)) {
+        if (auto cached = transaction->getPrivateInMemPKIndex(this)) {
             return cached;
         }
         auto built = InMemPKHashIndex::build(*this, memoryManager, transaction, ctx,
             expectedVersion, transaction->getStartTS(), false /* useCallerTrx */);
         if (built != nullptr) {
             transaction->setPrivateInMemPKIndex(this, built);
+        } else {
+            transaction->markInMemPKBuildFailed(this);
         }
         return built;
     };
@@ -1401,6 +1408,7 @@ std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transa
     auto built = InMemPKHashIndex::build(*this, memoryManager, transaction, ctx, versionBeforeBuild,
         transaction->getStartTS(), false /* useCallerTrx */);
     if (built == nullptr) {
+        transaction->markInMemPKBuildFailed(this);
         return nullptr;
     }
     const auto lastCommitAfterBuild = inMemPKLastMutationCommitTS.load(std::memory_order_acquire);
