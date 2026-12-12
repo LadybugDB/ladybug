@@ -197,6 +197,8 @@ public:
     virtual void rollbackCheckpoint() {
         // DO NOTHING.
     }
+    // Passes every page the index owns to pageAllocator.freePageRange and changes nothing else: a
+    // checkpoint also calls it with a recording allocator while transactions may still use it.
     virtual void reclaimStorage(PageAllocator&) const {
         // DO NOTHING.
     }

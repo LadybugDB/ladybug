@@ -82,8 +82,11 @@ public:
     void dropAll(main::ClientContext* context, const std::vector<common::table_id_t>& tableIDs);
 
     // Checkpoint-time sweep: remove registry entries (and their files) whose catalog entry is
-    // gone — covers dropped partitioned tables and rolled-back dynamic partitions.
-    void dropAllNotInCatalog(main::ClientContext* context, const catalog::Catalog& catalog);
+    // gone — covers dropped partitioned tables and rolled-back dynamic partitions. A child is
+    // removed only once every open transaction began after the snapshot of the first checkpoint
+    // that found it gone (see StorageManager::reclaimDroppedStorage).
+    void dropAllNotInCatalog(main::ClientContext* context, const catalog::Catalog& catalog,
+        common::transaction_t snapshotTS, common::transaction_t retentionHorizon);
 
     // Checkpoint-time fix-up: move child files whose catalog name changed (parent rename).
     void reconcilePaths(main::ClientContext* context, const catalog::Catalog& catalog);
@@ -128,6 +131,8 @@ private:
 
     std::shared_mutex mtx;
     std::unordered_map<common::table_id_t, std::unique_ptr<storage::StorageManager>> managers;
+    // Snapshot of the first checkpoint that found each registered child gone from the catalog.
+    std::unordered_map<common::table_id_t, common::transaction_t> droppedChildrenSeen;
 };
 
 } // namespace storage

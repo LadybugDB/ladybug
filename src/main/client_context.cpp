@@ -425,9 +425,21 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
     // Likewise, a catalog change (e.g. ALTER TABLE ADD) or a checkpoint that renumbered column
     // IDs invalidates the bound logical plan (https://github.com/LadybugDB/ladybug/issues/1158).
     if (useCachedPlan && !cachedStatement->hasBakedParameters && !planStale) {
-        return executeNoLock(preparedStatement, cachedStatement, queryID, {}, true);
+        // The check above ran before the auto transaction began. A DROP committed in between,
+        // followed by a checkpoint, can have freed a table this plan scans. executeNoLock checks
+        // again in the transaction: one that sees the plan's catalog version began before any
+        // later DDL on the main catalog committed (both under the transaction manager's public
+        // mutex), so a checkpoint keeps the tables it may read. DDL inside a named graph does not
+        // change that version.
+        bool planWentStale = false;
+        auto result =
+            executeNoLock(preparedStatement, cachedStatement, queryID, {}, true, &planWentStale);
+        if (!planWentStale) {
+            return result;
+        }
     }
-    // rebind
+    // Rebind. prepareNoLock leaves its auto transaction open and executeNoLock runs in it, so the
+    // plan runs in the transaction that bound it and a later DROP cannot free what it scans.
     auto [newPreparedStatement, newCachedStatement] =
         prepareNoLock(cachedStatement->parsedStatement, false /*shouldCommitNewTransaction*/,
             preparedStatement->parameterMap);
@@ -785,7 +797,7 @@ bool ClientContext::isSubNodeGroupMorselEnabled(bool isWriteStatement) const {
 
 std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* preparedStatement,
     CachedPreparedStatement* cachedStatement, std::optional<uint64_t> queryID,
-    QueryConfig queryConfig, bool cachePhysicalPlan) {
+    QueryConfig queryConfig, bool cachePhysicalPlan, bool* planWentStale) {
     if (!preparedStatement->isSuccess()) {
         return QueryResult::getQueryResultWithError(preparedStatement->errMsg);
     }
@@ -801,6 +813,12 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
         TransactionHelper::runFuncInTransaction(
             *transactionContext,
             [&]() -> void {
+                if (planWentStale != nullptr && !isTransactionStatement &&
+                    cachedStatement->planVersion !=
+                        Transaction::Get(*this)->getCatalogPlanVersion()) {
+                    *planWentStale = true;
+                    return;
+                }
                 const auto profiler = std::make_unique<Profiler>();
                 profiler->enabled = cachedStatement->logicalPlan->isProfile();
                 if (profiler->enabled) {
@@ -891,6 +909,10 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
     } catch (std::exception& e) {
         useInternalCatalogEntry_ = false;
         return handleFailedExecution(queryID, e);
+    }
+    if (planWentStale != nullptr && *planWentStale) {
+        useInternalCatalogEntry_ = false;
+        return nullptr;
     }
     const auto memoryManager = storage::MemoryManager::Get(*this);
     memoryManager->getBufferManager()->getSpillerOrSkip([](auto& spiller) { spiller.clearFile(); });

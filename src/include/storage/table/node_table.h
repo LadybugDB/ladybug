@@ -178,11 +178,11 @@ public:
         common::offset_t offset) const;
 
     // The primary-key lookup state a batch of probes shares, so the index is resolved once per
-    // batch instead of once per key. Valid only within one operator getNextTuplesInternal call:
-    // a concurrent DROP INDEX + CHECKPOINT can free the index, so never cache it longer. Even
-    // within one call the pointer is not guaranteed safe: indexes has no mutex and
-    // reclaimDroppedIndexes runs outside applyMtx, so callers keep the window short (see the
-    // chunking in QueryPrimaryKeyLookup).
+    // batch instead of once per key. Valid only within one operator getNextTuplesInternal call;
+    // callers keep the window short (see the chunking in QueryPrimaryKeyLookup). A dropped index
+    // stays alive while a transaction that may hold it is open (see
+    // StorageManager::reclaimDroppedStorage), but indexes has no mutex, so resolving it can race
+    // a concurrent DROP INDEX.
     struct PKLookupTarget {
         // nullptr falls back to scanning the primary-key column.
         Index* pkIndex = nullptr;
@@ -225,9 +225,12 @@ public:
     void buildIndexAndAdd(main::ClientContext* context, std::unique_ptr<Index> index,
         std::optional<uint64_t> queryID = std::nullopt);
     void dropIndex(const std::string& name);
-    // Reclaim the on-disk pages of indexes dropped since the last checkpoint. Called by the
-    // storage manager at checkpoint time, mirroring reclaimDroppedTables for dropped tables.
-    void reclaimDroppedIndexes(PageAllocator& pageAllocator);
+    // Frees the first numToFree dropped indexes, in drop order. Called by the storage manager at
+    // checkpoint time, as it reclaims dropped tables.
+    void reclaimDroppedIndexes(PageAllocator& pageAllocator, common::idx_t numToFree);
+    // Passes the pages of the dropped indexes to pageAllocator and keeps the indexes.
+    void collectDroppedIndexPages(PageAllocator& pageAllocator) const;
+    common::idx_t getNumDroppedIndexes() const { return droppedIndexes.size(); }
 
     common::column_id_t getPKColumnID() const { return pkColumnID; }
     Index* tryGetPrimaryKeyIndex() const;
@@ -373,8 +376,8 @@ private:
     std::unique_ptr<NodeGroupCollection> nodeGroups;
     common::column_id_t pkColumnID;
     std::vector<IndexHolder> indexes;
-    // Indexes dropped via DROP INDEX but not yet reclaimed at checkpoint. Their pages are
-    // freed by reclaimDroppedIndexes() during checkpoint (after the dropping tx is durable).
+    // Indexes dropped via DROP INDEX, in drop order. A checkpoint frees them with
+    // reclaimDroppedIndexes() once no open transaction may still use them.
     std::vector<IndexHolder> droppedIndexes;
     NodeTableVersionRecordHandler versionRecordHandler;
 };

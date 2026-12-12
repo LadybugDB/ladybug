@@ -98,6 +98,20 @@ replaying, so a standalone write made after that checkpoint would be dropped in 
 upgrading and checkpointing again clears the window. When transactions follow the last `CHECKPOINT`,
 a graph WAL replays regardless of the marker, as in older builds.
 
+A checkpoint also keeps the storage that an open transaction may still scan. A dropped table, index
+or partition is freed by the first checkpoint at which every open transaction began after the
+snapshot of the first checkpoint that saw it dropped; an index dropped before its table goes with
+the table. Such a transaction sees the drop and does not scan the dropped storage: a prepared
+statement compares its plan's catalog version again inside the transaction it runs in, and rebinds
+if DDL changed it. That version is the main catalog's, so the check does not cover DDL inside a
+named graph. A long transaction thus holds back everything dropped while it is open. Until a
+dropped table or index is freed, it stays in memory, and each checkpoint writes its pages to the
+free list on disk as retained ranges, which the running process never reuses, so a crash leaves
+them free. A dropped partition keeps its file until then. A crash before that leaves the file on
+disk, and a partition or named graph created later under the same name reuses the file, keeping
+its old pages allocated. Constraint indexes are freed at the next checkpoint whatever the open transactions: only
+write transactions use them, and none runs during a checkpoint.
+
 ## Failed commits
 
 A transaction whose changes cannot be applied after its `COMMIT` record is durable, for example

@@ -1,9 +1,16 @@
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <fstream>
+#include <thread>
 #include <tuple>
 
 #include "api_test/api_test.h"
 #include "api_test/private_api_test.h"
+#include "catalog/catalog.h"
+#include "catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "common/checksum.h"
 #include "common/exception/connection.h"
 #include "common/exception/runtime.h"
@@ -13,7 +20,11 @@
 #include "graph_test/private_graph_test.h"
 #include "storage/buffer_manager/buffer_manager.h"
 #include "storage/buffer_manager/memory_manager.h"
+#include "storage/file_handle.h"
+#include "storage/page_manager.h"
+#include "storage/storage_manager.h"
 #include "storage/storage_utils.h"
+#include "storage/table/node_table.h"
 #include "storage/wal/wal.h"
 #include "storage/wal/wal_record.h"
 #include "transaction/transaction.h"
@@ -1432,4 +1443,636 @@ TEST_F(FailedCommitTest, KeepsCheckpointedRels) {
     EXPECT_EQ(countRels(), 2);
     ASSERT_TRUE(conn->query("CHECKPOINT")->isSuccess());
     EXPECT_EQ(countRels(), 2);
+}
+
+class DropUnderReaderTest : public EmptyDBTransactionTest {
+protected:
+    void run(lbug::main::Connection& connection, const std::string& statement) {
+        const auto result = connection.query(statement);
+        ASSERT_TRUE(result->isSuccess()) << statement << ": " << result->getErrorMessage();
+    }
+
+    void loadTable(const std::string& name = "t", int64_t factor = 2) {
+        run(*conn, std::format("CREATE NODE TABLE {}(id INT64 PRIMARY KEY, v INT64)", name));
+        run(*conn, std::format("COPY {} FROM (UNWIND range(1, 300000) AS i RETURN i, i * {})", name,
+                       factor));
+    }
+
+    static constexpr auto scanQuery = "MATCH (n:t) RETURN sum(n.v), count(*)";
+
+    std::vector<std::string> scan(lbug::main::Connection& connection) {
+        const auto result = connection.query(scanQuery);
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return TestHelper::convertResultToString(*result);
+    }
+
+    // Whether a scan of a table created by loadTable returned one of its snapshots: empty before
+    // the COPY commits, all rows after.
+    static bool isLoadedTableScan(lbug::main::QueryResult& result) {
+        if (!result.hasNext()) {
+            return false;
+        }
+        const auto row = result.getNext();
+        const auto count = row->getValue(1)->getValue<int64_t>();
+        if (count == 0) {
+            return row->getValue(0)->isNull();
+        }
+        return count == 300000 &&
+               row->getValue(0)->getValue<int128_t>() % int128_t{45000150000} == int128_t{0};
+    }
+
+    table_id_t getTableID(const std::string& name) {
+        const auto result =
+            conn->query(std::format("CALL show_tables() WHERE name = '{}' RETURN id", name));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return result->getNext()->getValue(0)->getValue<uint64_t>();
+    }
+
+    table_id_t getRelPairTableID(const std::string& from, const std::string& to) {
+        const auto* catalog = lbug::catalog::Catalog::Get(*getClientContext(*conn));
+        const auto* entry =
+            catalog->getTableCatalogEntry(&lbug::transaction::DUMMY_CHECKPOINT_TRANSACTION, "e");
+        return entry->constCast<lbug::catalog::RelGroupCatalogEntry>()
+            .getRelEntryInfo(getTableID(from), getTableID(to))
+            ->oid;
+    }
+
+    lbug::storage::PageManager& pageManager() {
+        return *getStorageManager(*database)->getDataFH()->getPageManager();
+    }
+
+    uint64_t numPages() { return getStorageManager(*database)->getDataFH()->getNumPages(); }
+
+    // Fails the test if any two free ranges overlap.
+    uint64_t numFreePages() {
+        auto entries = pageManager().getFreeEntries(0, pageManager().getNumFreeEntries());
+        std::ranges::sort(entries, {}, &lbug::storage::PageRange::startPageIdx);
+        uint64_t total = 0;
+        for (auto i = 0u; i < entries.size(); i++) {
+            total += entries[i].numPages;
+            if (i > 0) {
+                EXPECT_LE(entries[i - 1].startPageIdx + entries[i - 1].numPages,
+                    entries[i].startPageIdx);
+            }
+        }
+        return total;
+    }
+
+    // Closes the database without the closing checkpoint, as a crash would.
+    void crashAndReopen() {
+        run(*conn, "CALL force_checkpoint_on_close=false");
+        conn.reset();
+        database.reset();
+        createDBAndConn();
+    }
+};
+
+TEST_F(DropUnderReaderTest, CheckpointKeepsDroppedTableForOpenReader) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    const auto tableID = getTableID("t");
+    auto* storageManager = getStorageManager(*database);
+    lbug::main::Connection reader{database.get()};
+    run(reader, "BEGIN TRANSACTION READ ONLY");
+    const std::vector<std::string> rows{"90000300000|300000"};
+    ASSERT_EQ(scan(reader), rows);
+
+    run(*conn, "DROP TABLE t");
+    run(*conn, "CHECKPOINT");
+    EXPECT_TRUE(storageManager->containsTable(tableID));
+    EXPECT_EQ(scan(reader), rows);
+
+    run(reader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    EXPECT_FALSE(storageManager->containsTable(tableID));
+}
+
+// Partition children have their own files. Once the parent is dropped, a checkpoint deletes them as
+// it frees a dropped table.
+TEST_F(DropUnderReaderTest, CheckpointKeepsDroppedPartitionsForOpenReader) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    run(*conn,
+        "CREATE NODE TABLE o(id INT64 PRIMARY KEY, v INT64) PARTITION BY HASH (id) PARTITIONS 2");
+    run(*conn, "COPY o FROM (UNWIND range(1, 100000) AS i RETURN i, i * 2)");
+    run(*conn, "CHECKPOINT");
+    lbug::main::Connection reader{database.get()};
+    run(reader, "BEGIN TRANSACTION READ ONLY");
+    const auto scanPartitions = [&]() {
+        const auto result = reader.query("MATCH (n:o) RETURN count(*), sum(n.v)");
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return TestHelper::convertResultToString(*result);
+    };
+    const std::vector<std::string> rows{"100000|10000100000"};
+    ASSERT_EQ(scanPartitions(), rows);
+    const auto childPath = lbug::storage::StorageUtils::getGraphPath(databasePath, "o_p0");
+    ASSERT_TRUE(std::filesystem::exists(childPath));
+    run(*conn, "DROP TABLE o");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(scanPartitions(), rows);
+    EXPECT_TRUE(std::filesystem::exists(childPath));
+
+    lbug::main::Connection newReader{database.get()};
+    run(newReader, "BEGIN TRANSACTION READ ONLY");
+    run(reader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    EXPECT_FALSE(std::filesystem::exists(childPath));
+    run(newReader, "COMMIT");
+    EXPECT_FALSE(conn->query("MATCH (n:o) RETURN count(*)")->isSuccess());
+}
+
+TEST_F(DropUnderReaderTest, ScanDuringDropAndCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    const auto pagesWithTable = numPages();
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> numWrongResults{0};
+    std::atomic<uint64_t> numQueryScans{0};
+    std::atomic<uint64_t> numPreparedScans{0};
+    const auto check = [&](lbug::main::QueryResult& result, std::atomic<uint64_t>& numScans) {
+        if (!result.isSuccess()) {
+            // Between a drop and the next load.
+            if (result.getErrorMessage() != "Binder exception: Table t does not exist.") {
+                ++numWrongResults;
+            }
+        } else if (isLoadedTableScan(result)) {
+            ++numScans;
+        } else {
+            ++numWrongResults;
+        }
+    };
+    // Prepared before the first DROP: a statement prepared after it fails and never scans.
+    lbug::main::Connection preparedReader{database.get()};
+    const auto statement = preparedReader.prepare(scanQuery);
+    ASSERT_TRUE(statement->isSuccess()) << statement->getErrorMessage();
+    std::thread queryThread{[&] {
+        lbug::main::Connection reader{database.get()};
+        while (!stop) {
+            check(*reader.query(scanQuery), numQueryScans);
+        }
+    }};
+    std::thread preparedThread{[&] {
+        while (!stop) {
+            check(*preparedReader.execute(statement.get()), numPreparedScans);
+        }
+    }};
+    for (auto i = 0; i < 20 && !HasFatalFailure(); i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(i % 5));
+        run(*conn, "DROP TABLE t");
+        run(*conn, "CHECKPOINT");
+        loadTable("t", i + 3);
+    }
+    stop = true;
+    queryThread.join();
+    preparedThread.join();
+    EXPECT_EQ(numWrongResults, 0u);
+    EXPECT_GT(numQueryScans, 0u);
+    EXPECT_GT(numPreparedScans, 0u);
+    EXPECT_EQ(scan(*conn), std::vector<std::string>{"990003300000|300000"});
+    // The readers pin almost every checkpoint, but each of their queries starts after the
+    // previous round's drop, so at most one dropped table is kept; the rest is slack for a starved
+    // reader. This bound is what the loop checks: it hits a premature free only now and then.
+    EXPECT_LT(numPages(), pagesWithTable * 4);
+}
+
+// A transaction that began after the checkpoint that saw the drop sees the drop, so it does not
+// hold back the dropped storage.
+TEST_F(DropUnderReaderTest, DroppedStorageFreedOnceOlderTransactionsEnd) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    loadTable("u");
+    run(*conn, "CHECKPOINT");
+    const auto tableID = getTableID("t");
+    auto* storageManager = getStorageManager(*database);
+    auto& u = storageManager->getTable(getTableID("u"))->cast<lbug::storage::NodeTable>();
+    lbug::main::Connection oldReader{database.get()};
+    run(oldReader, "BEGIN TRANSACTION READ ONLY");
+    ASSERT_EQ(scan(oldReader), std::vector<std::string>{"90000300000|300000"});
+    run(*conn, "DROP TABLE t");
+    run(*conn, "DROP INDEX u._PK");
+    run(*conn, "CHECKPOINT");
+    EXPECT_TRUE(storageManager->containsTable(tableID));
+    EXPECT_EQ(u.getNumDroppedIndexes(), 1u);
+
+    lbug::main::Connection newReader{database.get()};
+    run(newReader, "BEGIN TRANSACTION READ ONLY");
+    run(oldReader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    EXPECT_FALSE(storageManager->containsTable(tableID));
+    EXPECT_EQ(u.getNumDroppedIndexes(), 0u);
+    run(newReader, "COMMIT");
+}
+
+// Each dropped index waits for the transactions that began before its own drop.
+TEST_F(DropUnderReaderTest, DroppedIndexesFreedOneByOne) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CREATE ART INDEX t_v FOR (n:t) ON (n.v)");
+    run(*conn, "CHECKPOINT");
+    auto& t =
+        getStorageManager(*database)->getTable(getTableID("t"))->cast<lbug::storage::NodeTable>();
+    lbug::main::Connection oldReader{database.get()};
+    run(oldReader, "BEGIN TRANSACTION READ ONLY");
+    ASSERT_EQ(scan(oldReader), std::vector<std::string>{"90000300000|300000"});
+    run(*conn, "DROP INDEX t.t_v");
+    run(*conn, "CHECKPOINT");
+    lbug::main::Connection newReader{database.get()};
+    run(newReader, "BEGIN TRANSACTION READ ONLY");
+    run(*conn, "DROP INDEX t._PK");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(t.getNumDroppedIndexes(), 2u);
+
+    run(oldReader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(t.getNumDroppedIndexes(), 1u);
+    run(newReader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(t.getNumDroppedIndexes(), 0u);
+}
+
+// A table dropped after its index waits for the transactions that began before the table's drop,
+// not only for those older than the index's.
+TEST_F(DropUnderReaderTest, TableDroppedAfterItsIndexWaitsForItsOwnReaders) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    const auto tableID = getTableID("t");
+    auto* storageManager = getStorageManager(*database);
+    const std::vector<std::string> rows{"90000300000|300000"};
+    lbug::main::Connection oldReader{database.get()};
+    run(oldReader, "BEGIN TRANSACTION READ ONLY");
+    ASSERT_EQ(scan(oldReader), rows);
+    run(*conn, "DROP INDEX t._PK");
+    run(*conn, "CHECKPOINT");
+    lbug::main::Connection newReader{database.get()};
+    run(newReader, "BEGIN TRANSACTION READ ONLY");
+    ASSERT_EQ(scan(newReader), rows);
+    run(*conn, "DROP TABLE t");
+    run(*conn, "CHECKPOINT");
+
+    run(oldReader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    EXPECT_TRUE(storageManager->containsTable(tableID));
+    EXPECT_EQ(scan(newReader), rows);
+    run(newReader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    EXPECT_FALSE(storageManager->containsTable(tableID));
+}
+
+// Checks the retained free list only: freeing the table at the pinned checkpoint passes too.
+TEST_F(DropUnderReaderTest, CrashAfterPinnedCheckpointKeepsDroppedTablePagesFree) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    const auto pagesWithTable = numPages();
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    ASSERT_EQ(scan(*reader), std::vector<std::string>{"90000300000|300000"});
+    run(*conn, "DROP TABLE t");
+    run(*conn, "CHECKPOINT");
+    reader.reset();
+    crashAndReopen();
+    EXPECT_GT(numFreePages(), pagesWithTable / 2);
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    EXPECT_LT(numPages(), pagesWithTable * 3 / 2);
+}
+
+TEST_F(DropUnderReaderTest, DroppedTablePagesReusedOnlyAfterReaderLeaves) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    const auto pagesWithTable = numPages();
+    const auto freeWithTable = numFreePages();
+    lbug::main::Connection reader{database.get()};
+    run(reader, "BEGIN TRANSACTION READ ONLY");
+    const std::vector<std::string> rows{"90000300000|300000"};
+    ASSERT_EQ(scan(reader), rows);
+    run(*conn, "DROP TABLE t");
+    run(*conn, "CHECKPOINT");
+    EXPECT_LT(numFreePages(), freeWithTable + pagesWithTable / 2);
+    loadTable("u");
+    run(*conn, "CHECKPOINT");
+    EXPECT_GT(numPages(), pagesWithTable * 3 / 2);
+    EXPECT_EQ(scan(reader), rows);
+
+    run(reader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    const auto freeAfterReclaim = numFreePages();
+    EXPECT_GT(freeAfterReclaim, freeWithTable + pagesWithTable / 2);
+    // Memory forgets free pages at the end of the file; the file keeps them. Any other difference
+    // means a page was listed twice or lost.
+    const auto pagesInMemory = numPages();
+    crashAndReopen();
+    EXPECT_EQ(numFreePages(), freeAfterReclaim + (numPages() - pagesInMemory));
+}
+
+// Checks the retained free list only: freeing the table at the pinned checkpoint passes too.
+TEST_F(DropUnderReaderTest, RepeatedPinnedCheckpointsAfterDrop) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    const auto pagesWithTable = numPages();
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    ASSERT_EQ(scan(*reader), std::vector<std::string>{"90000300000|300000"});
+    run(*conn, "DROP TABLE t");
+    run(*conn, "CHECKPOINT");
+    run(*conn, "CREATE NODE TABLE x(id INT64 PRIMARY KEY)");
+    run(*conn, "CHECKPOINT");
+    reader.reset();
+    crashAndReopen();
+    EXPECT_GT(numFreePages(), pagesWithTable / 2);
+    const auto pagesAfterReopen = numPages();
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    EXPECT_LT(numPages(), pagesAfterReopen + pagesWithTable / 2);
+}
+
+// The dropped table and the new one share a name but not an ID; only the old ID is reclaimed.
+TEST_F(DropUnderReaderTest, RecreateDroppedTableWhileReaderOpen) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    const std::vector<std::string> oldRows{"90000300000|300000"};
+    ASSERT_EQ(scan(*reader), oldRows);
+    run(*conn, "DROP TABLE t");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(scan(*reader), oldRows);
+    run(*conn, "CREATE NODE TABLE t(id INT64 PRIMARY KEY, v INT64)");
+    run(*conn, "COPY t FROM (UNWIND range(1, 1000) AS i RETURN i, i)");
+    run(*conn, "CHECKPOINT");
+    const std::vector<std::string> newRows{"500500|1000"};
+    EXPECT_EQ(scan(*conn), newRows);
+
+    run(*reader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(scan(*conn), newRows);
+    reader.reset();
+    crashAndReopen();
+    EXPECT_EQ(scan(*conn), newRows);
+}
+
+// Two tables dropped at two pinned checkpoints, one with a STRING primary key whose hash index
+// has overflow pages. Checks the retained free list only: freeing the tables at the pinned
+// checkpoints passes too.
+TEST_F(DropUnderReaderTest, CrashAfterTwoPinnedDropsKeepsBothTablesFree) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CREATE NODE TABLE s(k STRING PRIMARY KEY, v INT64)");
+    run(*conn, "COPY s FROM (UNWIND range(1, 300000) AS i RETURN 'a key longer than twelve bytes "
+               "' + CAST(i AS STRING), i)");
+    run(*conn, "CHECKPOINT");
+    const auto pagesWithTables = numPages();
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    ASSERT_EQ(scan(*reader), std::vector<std::string>{"90000300000|300000"});
+    run(*conn, "DROP TABLE t");
+    run(*conn, "CHECKPOINT");
+    run(*conn, "DROP TABLE s");
+    run(*conn, "CHECKPOINT");
+    reader.reset();
+    crashAndReopen();
+    EXPECT_GT(numFreePages(), pagesWithTables * 3 / 4);
+}
+
+// Keys copied since the last checkpoint live only in memory, beside the STRING key's overflow pages
+// on disk. Checks the retained free list only: freeing the table at the pinned checkpoint passes
+// too.
+TEST_F(DropUnderReaderTest, CrashAfterPinnedDropOfStringKeyedTableWithNewKeys) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    const auto copyKeys = [&](int64_t from, int64_t to) {
+        run(*conn, std::format("COPY s FROM (UNWIND range({}, {}) AS i RETURN 'a key longer than "
+                               "twelve bytes ' + CAST(i AS STRING), i)",
+                       from, to));
+    };
+    run(*conn, "CREATE NODE TABLE s(k STRING PRIMARY KEY, v INT64)");
+    copyKeys(1, 300000);
+    run(*conn, "CHECKPOINT");
+    const auto pagesWithTable = numPages();
+    run(*conn, "CALL auto_checkpoint=false");
+    copyKeys(300001, 400000);
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    const auto count = reader->query("MATCH (n:s) RETURN count(*)");
+    ASSERT_TRUE(count->isSuccess()) << count->getErrorMessage();
+    ASSERT_EQ(count->getNext()->getValue(0)->getValue<int64_t>(), 400000);
+    run(*conn, "DROP TABLE s");
+    run(*conn, "CHECKPOINT");
+    reader.reset();
+    crashAndReopen();
+    EXPECT_GT(numFreePages(), pagesWithTable / 2);
+}
+
+// ALTER TABLE ... DROP FROM ... TO drops one node pair's rel table and keeps the rest of the group.
+TEST_F(DropUnderReaderTest, CrashAfterPinnedCheckpointKeepsDroppedRelPairPagesFree) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    loadTable("u");
+    run(*conn, "CREATE REL TABLE e(FROM t TO t, FROM t TO u, w INT64)");
+    run(*conn, "CHECKPOINT");
+    const auto pagesWithoutRels = numPages();
+    run(*conn, "COPY e FROM (UNWIND range(1, 300000) AS i RETURN i, i, i) (from='t', to='u')");
+    run(*conn, "CHECKPOINT");
+    const auto relPages = numPages() - pagesWithoutRels;
+    const auto freeWithRels = numFreePages();
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    const auto scanRels = [&]() {
+        const auto result = reader->query("MATCH (:t)-[r:e]->(:u) RETURN count(*), sum(r.w)");
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return TestHelper::convertResultToString(*result);
+    };
+    const std::vector<std::string> rows{"300000|45000150000"};
+    ASSERT_EQ(scanRels(), rows);
+    run(*conn, "ALTER TABLE e DROP FROM t TO u");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(scanRels(), rows);
+    reader.reset();
+    crashAndReopen();
+    EXPECT_GT(numFreePages(), freeWithRels + relPages / 2);
+}
+
+// A node pair added back after its drop is a new rel table, so it does not keep the old one alive.
+TEST_F(DropUnderReaderTest, RelPairAddedBackAfterPinnedDrop) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    loadTable("u");
+    run(*conn, "CREATE REL TABLE e(FROM t TO t, FROM t TO u, w INT64)");
+    run(*conn, "COPY e FROM (UNWIND range(1, 300000) AS i RETURN i, i, i) (from='t', to='u')");
+    run(*conn, "CHECKPOINT");
+    const auto oldPairID = getRelPairTableID("t", "u");
+    auto* storageManager = getStorageManager(*database);
+    lbug::main::Connection reader{database.get()};
+    run(reader, "BEGIN TRANSACTION READ ONLY");
+    const auto scanRels = [&](lbug::main::Connection& connection) {
+        const auto result = connection.query("MATCH (:t)-[r:e]->(:u) RETURN count(*), sum(r.w)");
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return TestHelper::convertResultToString(*result);
+    };
+    const std::vector<std::string> rows{"300000|45000150000"};
+    ASSERT_EQ(scanRels(reader), rows);
+    run(*conn, "ALTER TABLE e DROP FROM t TO u");
+    run(*conn, "CHECKPOINT");
+    run(*conn, "ALTER TABLE e ADD FROM t TO u");
+    EXPECT_NE(getRelPairTableID("t", "u"), oldPairID);
+    EXPECT_EQ(scanRels(reader), rows);
+
+    run(reader, "COMMIT");
+    run(*conn, "CHECKPOINT");
+    EXPECT_FALSE(storageManager->containsTable(oldPairID));
+    EXPECT_EQ(scanRels(*conn), std::vector<std::string>{"0|"});
+}
+
+// Checks the retained free list only: the planner does not use a dropped index, so freeing it at
+// the pinned checkpoint passes too.
+TEST_F(DropUnderReaderTest, CrashAfterPinnedCheckpointKeepsDroppedIndexPagesFree) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    const auto freeWithIndex = numFreePages();
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    const auto lookup = [&]() {
+        const auto result = reader->query("MATCH (n:t) WHERE n.id = 4242 RETURN n.v");
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return TestHelper::convertResultToString(*result);
+    };
+    ASSERT_EQ(lookup(), std::vector<std::string>{"8484"});
+    run(*conn, "DROP INDEX t._PK");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(lookup(), std::vector<std::string>{"8484"});
+    reader.reset();
+    crashAndReopen();
+    // The hash index of 300,000 INT64 keys takes more pages than that.
+    constexpr uint64_t minIndexPages = 1000;
+    EXPECT_GT(numFreePages(), freeWithIndex + minIndexPages);
+}
+
+TEST_F(DropUnderReaderTest, CrashAfterPinnedCheckpointKeepsDroppedRelTablePagesFree) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    const auto pagesWithoutRels = numPages();
+    run(*conn, "CREATE REL TABLE e(FROM t TO t, w INT64)");
+    run(*conn, "COPY e FROM (UNWIND range(1, 300000) AS i RETURN i, i % 300000 + 1, i)");
+    run(*conn, "CHECKPOINT");
+    const auto relPages = numPages() - pagesWithoutRels;
+    const auto freeWithRels = numFreePages();
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    const auto scanRels = [&]() {
+        const auto result = reader->query("MATCH ()-[r:e]->() RETURN count(*), sum(r.w)");
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return TestHelper::convertResultToString(*result);
+    };
+    const std::vector<std::string> rows{"300000|45000150000"};
+    ASSERT_EQ(scanRels(), rows);
+    run(*conn, "DROP TABLE e");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(scanRels(), rows);
+    reader.reset();
+    crashAndReopen();
+    EXPECT_GT(numFreePages(), freeWithRels + relPages / 2);
+}
+
+// A named graph has its own storage manager, page manager and file.
+TEST_F(DropUnderReaderTest, CrashAfterPinnedCheckpointInNamedGraph) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    run(*conn, "CREATE GRAPH g");
+    run(*conn, "USE GRAPH g");
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    const auto graphPath = lbug::storage::StorageUtils::getGraphPath(databasePath, "g");
+    const auto sizeWithTable = std::filesystem::file_size(graphPath);
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "USE GRAPH g");
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    const std::vector<std::string> rows{"90000300000|300000"};
+    ASSERT_EQ(scan(*reader), rows);
+    run(*conn, "DROP TABLE t");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(scan(*reader), rows);
+    reader.reset();
+    crashAndReopen();
+    run(*conn, "USE GRAPH g");
+    loadTable();
+    run(*conn, "CHECKPOINT");
+    EXPECT_LT(std::filesystem::file_size(graphPath), sizeWithTable * 3 / 2);
+}
+
+// A crash before the dropped partitions are freed leaves their files, which partitions created
+// later under the same names reuse.
+TEST_F(DropUnderReaderTest, RecreatePartitionsAfterCrashBeforeTheirFilesAreDeleted) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    const auto createAndCopy = [&](int64_t numRows) {
+        run(*conn, "CREATE NODE TABLE o(id INT64 PRIMARY KEY, v INT64) PARTITION BY HASH (id) "
+                   "PARTITIONS 2");
+        run(*conn, std::format("COPY o FROM (UNWIND range(1, {}) AS i RETURN i, i * 3)", numRows));
+    };
+    const auto scanPartitions = [&]() {
+        const auto result = conn->query("MATCH (n:o) RETURN count(*), sum(n.v)");
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return TestHelper::convertResultToString(*result);
+    };
+    createAndCopy(100000);
+    run(*conn, "CHECKPOINT");
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    ASSERT_TRUE(reader->query("MATCH (n:o) RETURN count(*)")->isSuccess());
+    run(*conn, "DROP TABLE o");
+    run(*conn, "CHECKPOINT");
+    reader.reset();
+    crashAndReopen();
+    ASSERT_TRUE(
+        std::filesystem::exists(lbug::storage::StorageUtils::getGraphPath(databasePath, "o_p0")));
+
+    createAndCopy(10);
+    const std::vector<std::string> rows{"10|165"};
+    EXPECT_EQ(scanPartitions(), rows);
+    run(*conn, "CHECKPOINT");
+    crashAndReopen();
+    EXPECT_EQ(scanPartitions(), rows);
+    run(*conn, "CREATE (:o {id: 11, v: 1})");
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(scanPartitions(), std::vector<std::string>{"11|166"});
 }

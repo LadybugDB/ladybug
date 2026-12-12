@@ -203,6 +203,8 @@ public:
     // Runs after the checkpoint commit point (shadow pages applied). Used to publish
     // in-memory state that must not become visible if the checkpoint still fails.
     virtual void finalizeCheckpoint(main::ClientContext&) {};
+    // Passes every page the table owns to pageAllocator.freePageRange and changes nothing else: a
+    // checkpoint also calls it with a recording allocator while transactions still read the table.
     virtual void reclaimStorage(PageAllocator& pageAllocator) const = 0;
     // Folds committed update chains below `horizon` into in-memory bases. Used by
     // in-memory databases, which never checkpoint, to bound MVCC version memory.
