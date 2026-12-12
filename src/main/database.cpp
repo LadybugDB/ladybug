@@ -281,7 +281,7 @@ void Database::initMembers(std::string_view dbPath, construct_bm_func_t initBmFu
         catalog = std::make_unique<Catalog>();
         storageManager = std::make_unique<StorageManager>(databasePath, dbConfig->readOnly,
             dbConfig->enableChecksums, *memoryManager, dbConfig->enableCompression,
-            dbConfig->enableDefaultHashIndex, vfs.get());
+            dbConfig->enableDefaultHashIndex, vfs.get(), dbConfig->enableInMemoryHashIndex);
         transactionManager = std::make_unique<TransactionManager>(storageManager->getWAL());
         databaseManager = std::make_unique<DatabaseManager>();
 

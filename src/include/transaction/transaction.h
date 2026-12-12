@@ -24,6 +24,8 @@ namespace main {
 class ClientContext;
 } // namespace main
 namespace storage {
+class InMemPKHashIndex;
+class NodeTable;
 class Table;
 class LocalWAL;
 class LocalStorage;
@@ -175,6 +177,14 @@ public:
     void recordCatalogChange(catalog::Catalog* catalog);
     bool hasCatalogChanges() const;
 
+    void markUncommittedNodeCopy(const storage::NodeTable* table) const;
+    bool hasUncommittedNodeCopy(const storage::NodeTable* table) const;
+    std::shared_ptr<storage::InMemPKHashIndex> getPrivateInMemPKIndex(
+        const storage::NodeTable* table, uint64_t expectedVersion) const;
+    void setPrivateInMemPKIndex(const storage::NodeTable* table,
+        std::shared_ptr<storage::InMemPKHashIndex> index) const;
+    void clearPrivateInMemPKIndexes() const;
+
 private:
     common::offset_t getMinUncommittedNodeOffset(const storage::Table& table) const;
     common::offset_t getMinUncommittedNodeOffset(common::table_id_t tableID) const;
@@ -202,6 +212,11 @@ private:
     std::unordered_set<catalog::Catalog*> changedCatalogs;
     mutable std::mutex changedCatalogsMutex;
     std::unique_ptr<storage::RelRowLookupCache> relRowLookupCache;
+    mutable std::mutex inMemPKCacheMtx;
+    mutable std::unordered_set<const storage::NodeTable*> uncommittedCopyNodeTables;
+    mutable std::unordered_map<const storage::NodeTable*,
+        std::shared_ptr<storage::InMemPKHashIndex>>
+        privateInMemPKIndexes;
 };
 
 // TODO(bmwinger): These shouldn't need to be exported

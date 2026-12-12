@@ -69,7 +69,8 @@ AttachedLbugDatabase::AttachedLbugDatabase(std::string dbPath, std::string dbNam
         clientContext->getDBConfig()->readOnly, clientContext->getDBConfig()->enableChecksums,
         *storage::MemoryManager::Get(*clientContext),
         clientContext->getDBConfig()->enableCompression,
-        clientContext->getDBConfig()->enableDefaultHashIndex, vfs);
+        clientContext->getDBConfig()->enableDefaultHashIndex, vfs,
+        clientContext->getDBConfig()->enableInMemoryHashIndex);
     transactionManager =
         std::make_unique<transaction::TransactionManager>(storageManager->getWAL());
 

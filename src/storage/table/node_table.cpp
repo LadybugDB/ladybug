@@ -63,7 +63,7 @@ void NodeTableVersionRecordHandler::applyFuncToChunkedGroups(version_record_hand
     table->getNodeGroupNoLock(nodeGroupIdx)
         ->applyFuncToChunkedGroups(func, startRow, numRows, commitTS);
     if (commitTS != INVALID_TRANSACTION) {
-        table->invalidateInMemPKIndex(commitTS);
+        table->onCommittedVersionChange(commitTS);
     }
 }
 
@@ -852,6 +852,9 @@ std::pair<offset_t, offset_t> NodeTable::appendToLastNodeGroup(Transaction* tran
     setHasChanges();
     auto res = nodeGroups->appendToLastNodeGroupAndFlushWhenFull(transaction, columnIDs,
         chunkedGroup, pageAllocator);
+    if (transaction != nullptr) {
+        transaction->markUncommittedNodeCopy(this);
+    }
     invalidateInMemPKIndex();
     return res;
 }
@@ -945,9 +948,45 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
         scanIndexColumns(context, indexInserter, localNodeTable.getNodeGroups());
     }
 
-    // 4. Clear local table.
+    // 4. Incrementally update or invalidate cached in-memory PK hash index before clearing local
+    //    table so small commits (e.g. single-row CREATE/MERGE) avoid full rebuilds.
+    const auto commitTS = transaction->getCommitTS();
+    {
+        if (commitTS != INVALID_TRANSACTION && commitTS != 0) {
+            auto prev = inMemPKLastMutationCommitTS.load(std::memory_order_relaxed);
+            while (prev < commitTS &&
+                   !inMemPKLastMutationCommitTS.compare_exchange_weak(prev, commitTS,
+                       std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+        }
+        std::shared_ptr<InMemPKHashIndex> existing;
+        {
+            std::shared_lock lck{inMemPKIndexMtx};
+            existing = inMemPKIndex;
+        }
+        std::shared_ptr<InMemPKHashIndex> updated;
+        if (existing != nullptr && canUseInMemPKIndex() &&
+            existing->getDeltaSize() + localNodeTable.getNumTotalRows() <=
+                InMemPKHashIndex::MAX_DELTA_ENTRIES) {
+            const auto newVersion =
+                inMemPKMutationVersion.fetch_add(1, std::memory_order_acq_rel) + 1;
+            updated = existing->withAppendedLocalTable(*this, memoryManager, localNodeTable,
+                startNodeOffset, newVersion, commitTS);
+            std::unique_lock lck{inMemPKIndexMtx};
+            if (updated != nullptr && inMemPKIndex == existing &&
+                inMemPKMutationVersion.load(std::memory_order_acquire) == newVersion) {
+                inMemPKIndex = std::move(updated);
+            } else {
+                inMemPKIndex.reset();
+            }
+        } else {
+            inMemPKMutationVersion.fetch_add(1, std::memory_order_acq_rel);
+            std::unique_lock lck{inMemPKIndexMtx};
+            inMemPKIndex.reset();
+        }
+    }
+
+    // 5. Clear local table.
     localTable->clear(*MemoryManager::Get(*context));
-    invalidateInMemPKIndex(transaction->getCommitTS());
 }
 
 visible_func NodeTable::getVisibleFunc(const Transaction* transaction) const {
@@ -1269,17 +1308,78 @@ void NodeTable::invalidateInMemPKIndex(transaction_t commitTS) const {
     inMemPKIndex.reset();
 }
 
+void NodeTable::onCommittedVersionChange(transaction_t commitTS) const {
+    if (commitTS != INVALID_TRANSACTION && commitTS != 0) {
+        auto prev = inMemPKLastMutationCommitTS.load(std::memory_order_relaxed);
+        while (prev < commitTS && !inMemPKLastMutationCommitTS.compare_exchange_weak(prev, commitTS,
+                                      std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+    }
+    std::unique_lock lck{inMemPKIndexMtx};
+    // Preserve an index whose delta already includes this commitTS (from NodeTable::commit),
+    // and invalidate any older cached index (e.g. after a committed COPY).
+    if (inMemPKIndex != nullptr && inMemPKIndex->getSnapshotTS() < commitTS) {
+        inMemPKMutationVersion.fetch_add(1, std::memory_order_acq_rel);
+        inMemPKIndex.reset();
+    }
+}
+
+bool NodeTable::tryEvictInMemPKIndex() const {
+    std::unique_lock lck{inMemPKIndexMtx, std::try_to_lock};
+    if (!lck.owns_lock() || inMemPKIndex == nullptr) {
+        return false;
+    }
+    inMemPKIndex.reset();
+    return true;
+}
+
 std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transaction* transaction,
     main::ClientContext* clientContext) const {
     if (!canUseInMemPKIndex() || transaction == nullptr) {
         return nullptr;
     }
-    const auto lastCommitTS = inMemPKLastMutationCommitTS.load(std::memory_order_acquire);
-    if (transaction->getType() != TransactionType::DUMMY &&
-        transaction->getStartTS() < lastCommitTS) {
-        return nullptr;
+    auto* ctx = clientContext != nullptr ? clientContext : transaction->getClientContext();
+
+    // A transaction that bulk-appended uncommitted COPY rows into this table's node groups must
+    // build and reuse a private index using its own transaction so it sees those uncommitted rows
+    // without polluting the shared cache.
+    if (transaction->hasUncommittedNodeCopy(this)) {
+        const auto version = inMemPKMutationVersion.load(std::memory_order_acquire);
+        if (auto cached = transaction->getPrivateInMemPKIndex(this, version)) {
+            return cached;
+        }
+        auto built = InMemPKHashIndex::build(*this, memoryManager, transaction, ctx, version,
+            transaction->getStartTS(), true /* useCallerTrx */);
+        if (built != nullptr) {
+            transaction->setPrivateInMemPKIndex(this, built);
+        }
+        return built;
     }
+
+    // invalidateInMemPKIndex / commit store the commit timestamp before bumping the version, so
+    // loading the version first and checking the timestamp guarantees a version that includes a
+    // commit is always checked against that commit's timestamp.
+    const auto isOlderThanLastMutation = [&]() {
+        return transaction->getType() != TransactionType::DUMMY &&
+               transaction->getStartTS() <
+                   inMemPKLastMutationCommitTS.load(std::memory_order_acquire);
+    };
+
+    auto buildPrivateForOlderSnapshot = [&](uint64_t expectedVersion) {
+        if (auto cached = transaction->getPrivateInMemPKIndex(this, expectedVersion)) {
+            return cached;
+        }
+        auto built = InMemPKHashIndex::build(*this, memoryManager, transaction, ctx,
+            expectedVersion, transaction->getStartTS(), false /* useCallerTrx */);
+        if (built != nullptr) {
+            transaction->setPrivateInMemPKIndex(this, built);
+        }
+        return built;
+    };
+
     const auto version = inMemPKMutationVersion.load(std::memory_order_acquire);
+    if (isOlderThanLastMutation()) {
+        return buildPrivateForOlderSnapshot(version);
+    }
     {
         std::shared_lock lck{inMemPKIndexMtx};
         if (inMemPKIndex != nullptr && inMemPKIndex->getMutationVersion() == version) {
@@ -1288,18 +1388,30 @@ std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transa
     }
     std::lock_guard buildLock{inMemPKBuildMtx};
     const auto versionBeforeBuild = inMemPKMutationVersion.load(std::memory_order_acquire);
+    // A commit may have landed while this thread waited for the build lock.
+    if (isOlderThanLastMutation()) {
+        return buildPrivateForOlderSnapshot(versionBeforeBuild);
+    }
     {
         std::shared_lock lck{inMemPKIndexMtx};
         if (inMemPKIndex != nullptr && inMemPKIndex->getMutationVersion() == versionBeforeBuild) {
             return inMemPKIndex;
         }
     }
-    auto* ctx = clientContext != nullptr ? clientContext : transaction->getClientContext();
     auto built = InMemPKHashIndex::build(*this, memoryManager, transaction, ctx, versionBeforeBuild,
-        transaction->getStartTS());
-    if (inMemPKMutationVersion.load(std::memory_order_acquire) == versionBeforeBuild) {
+        transaction->getStartTS(), false /* useCallerTrx */);
+    if (built == nullptr) {
+        return nullptr;
+    }
+    const auto lastCommitAfterBuild = inMemPKLastMutationCommitTS.load(std::memory_order_acquire);
+    if (inMemPKMutationVersion.load(std::memory_order_acquire) == versionBeforeBuild &&
+        (transaction->getType() == TransactionType::DUMMY ||
+            built->getSnapshotTS() >= lastCommitAfterBuild)) {
         std::unique_lock lck{inMemPKIndexMtx};
-        if (inMemPKMutationVersion.load(std::memory_order_acquire) == versionBeforeBuild) {
+        if (inMemPKMutationVersion.load(std::memory_order_acquire) == versionBeforeBuild &&
+            (transaction->getType() == TransactionType::DUMMY ||
+                built->getSnapshotTS() >=
+                    inMemPKLastMutationCommitTS.load(std::memory_order_acquire))) {
             inMemPKIndex = built;
         }
     }

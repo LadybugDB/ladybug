@@ -220,6 +220,12 @@ public:
     uint64_t getMemoryLimit() const { return bufferPoolSize; }
     uint64_t getUsedMemory() const { return usedMemory; }
 
+    // Registers an eviction callback invoked by reserve() when disk-page eviction cannot free
+    // enough space. The callback should release MemoryManager-backed ephemeral caches (which
+    // themselves decrement usedMemory via freeBlock) and return true if any memory was freed.
+    uint64_t registerEvictCallback(std::function<bool()> callback);
+    void unregisterEvictCallback(uint64_t callbackID);
+
     void getSpillerOrSkip(std::function<void(Spiller&)> func) {
         if (spiller) {
             return func(*spiller);
@@ -287,6 +293,7 @@ private:
     }
 
     uint64_t evictPages();
+    bool evictRegisteredCaches();
 
 private:
     std::atomic<uint64_t> bufferPoolSize;
@@ -301,6 +308,9 @@ private:
     std::vector<std::unique_ptr<FileHandle>> fileHandles;
     std::unique_ptr<Spiller> spiller;
     common::VirtualFileSystem* vfs;
+    std::mutex evictCallbacksMtx;
+    uint64_t nextEvictCallbackID = 1;
+    std::vector<std::pair<uint64_t, std::function<bool()>>> evictCallbacks;
 };
 
 } // namespace storage
