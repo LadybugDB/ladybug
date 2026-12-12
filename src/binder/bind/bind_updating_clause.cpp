@@ -579,7 +579,8 @@ static LogicalType fillAny(const LogicalType& type, const LogicalType& target) {
         return target.copy();
     }
     if (type.getLogicalTypeID() == LogicalTypeID::LIST &&
-        target.getLogicalTypeID() == LogicalTypeID::LIST) {
+        (target.getLogicalTypeID() == LogicalTypeID::LIST ||
+            target.getLogicalTypeID() == LogicalTypeID::ARRAY)) {
         return LogicalType::LIST(
             fillAny(ListType::getChildType(type), ListType::getChildType(target)));
     }
@@ -624,8 +625,11 @@ std::vector<BoundSetPropertyInfo> Binder::bindSetPropertyInfos(const ParsedExpre
         auto column = ParsedPropertyExpression(field.getName(), pattern.copy(),
             pattern.toString() + "." + field.getName());
         auto boundColumn = expressionBinder.bindExpression(column);
+        auto fieldType = fillAny(field.getType(), boundColumn->getDataType());
+        // A field shaped unlike its property keeps untyped parts: the cast to the property type
+        // then reports the mismatch.
         typedFields.emplace_back(field.getName(),
-            fillAny(field.getType(), boundColumn->getDataType()));
+            fieldType.containsAny() ? boundColumn->getDataType().copy() : std::move(fieldType));
         boundColumns.push_back(std::move(boundColumn));
     }
     // An untyped NULL or an empty list in a field has no type of its own to cast from, e.g. in a

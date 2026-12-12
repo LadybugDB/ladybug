@@ -1907,6 +1907,51 @@ TEST_F(ApiTest, SetPropertiesFromStructParameter) {
 
 // A statement prepared without parameter values, as the C API prepares, does not know the
 // fields of $props until it first runs.
+static Value listValue(LogicalType childType, const std::vector<Value>& items) {
+    std::vector<std::unique_ptr<Value>> children;
+    for (auto& item : items) {
+        children.push_back(item.copy());
+    }
+    return Value(LogicalType::LIST(std::move(childType)), std::move(children));
+}
+
+// Untyped parts nested in a field take the type their property has at the same place.
+TEST_F(ApiTest, SetPropertiesFromStructParameterWithNestedUntypedParts) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, "
+                            "count INT32, meta STRUCT(a INT64, b STRING[]), "
+                            "items STRUCT(a INT64)[], vec FLOAT[3])")
+                    ->isSuccess());
+    const std::string query = "MERGE (n:Doc {filename: $key_0}) SET n += $props";
+    auto run = [&](std::unique_ptr<Value> props) {
+        auto result = conn->executeWithParams(conn->prepare(query).get(),
+            makeDocParams("a", std::move(props)));
+        return result->isSuccess() ? std::string() : result->getErrorMessage();
+    };
+    auto null = Value::createNullValue();
+    auto emptyList = listValue(LogicalType::ANY(), {});
+    auto meta = makeStructValue({{"a", null}, {"b", emptyList}});
+    auto item = makeStructValue({{"a", null}});
+    ASSERT_EQ(run(makeStructValue(
+                  {{"meta", *meta}, {"items", listValue(item->getDataType().copy(), {*item})},
+                      {"vec", listValue(LogicalType::ANY(), {null, null, null})}})),
+        "");
+    ASSERT_EQ(std::vector<std::string>{"{a: , b: []}|[{a: }]|[,,]"},
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc) RETURN n.meta, n.items, n.vec")));
+
+    // A field shaped unlike its property fails, also next to an untyped field.
+    for (auto attempt = 0u; attempt < 2; attempt++) {
+        ASSERT_EQ(run(makeStructValue({{"title", null}, {"count", emptyList}})),
+            "Binder exception: Expression $props has data type STRUCT(title ANY, count ANY[]) "
+            "but expected STRUCT(title STRING, count INT32). Implicit cast is not supported.");
+    }
+    ASSERT_EQ(run(makeStructValue({{"title", null}, {"meta", emptyList}})),
+        "Binder exception: Expression $props has data type STRUCT(title ANY, meta ANY[]) but "
+        "expected STRUCT(title STRING, meta STRUCT(a INT64, b STRING[])). Implicit cast is not "
+        "supported.");
+    ASSERT_EQ(docRows(*conn), std::vector<std::string>{"a||"});
+}
+
 TEST_F(ApiTest, SetPropertiesFromStructParameterPreparedWithoutValues) {
     ASSERT_TRUE(
         conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT32)")
