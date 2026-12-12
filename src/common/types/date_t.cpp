@@ -2,13 +2,11 @@
 
 #include "common/assert.h"
 #include "common/exception/conversion.h"
-#include "common/exception/overflow.h"
 #include "common/string_utils.h"
 #include "common/types/cast_helpers.h"
+#include "common/types/temporal_arith.h"
 #include "common/types/timestamp_t.h"
-#include "function/arithmetic/add.h"
 #include "function/arithmetic/multiply.h"
-#include "function/arithmetic/subtract.h"
 #include "re2.h"
 #include <format>
 
@@ -34,7 +32,7 @@ inline int32_t dateMaxDays() {
 }
 inline void validateDateDays(int32_t days) {
     if (days < dateMinDays() || days > dateMaxDays()) {
-        throw OverflowException{"Date value is out of range"};
+        temporal::throwOutOfRange(temporal::Kind::DATE);
     }
 }
 } // namespace
@@ -84,53 +82,31 @@ date_t date_t::operator+(const interval_t& interval) const {
         try {
             maxDayInMonth = Date::monthDays(year, month);
         } catch (...) {
-            throw OverflowException{"Date value is out of range"};
+            temporal::throwOutOfRange(temporal::Kind::DATE);
         }
         day = day > maxDayInMonth ? maxDayInMonth : day;
         try {
             result = Date::fromDate(year, month, day);
         } catch (const ConversionException& e) {
-            throw OverflowException{"Date value is out of range"};
+            temporal::throwOutOfRange(temporal::Kind::DATE);
         }
     } else {
         result = *this;
     }
     if (interval.days != 0) {
-        int32_t lDays = result.days, rDays = interval.days;
-        try {
-            function::Add::operation(lDays, rDays, result.days);
-        } catch (const OverflowException& e) {
-            throw OverflowException{"Date value is out of range"};
-        }
+        result.days = temporal::add(result.days, interval.days, temporal::Kind::DATE);
         validateDateDays(result.days);
     }
     if (interval.micros != 0) {
         int32_t dayOffset = int32_t(interval.micros / Interval::MICROS_PER_DAY);
-        int32_t lDays = result.days;
-        try {
-            function::Add::operation(lDays, dayOffset, result.days);
-        } catch (const OverflowException& e) {
-            throw OverflowException{"Date value is out of range"};
-        }
+        result.days = temporal::add(result.days, dayOffset, temporal::Kind::DATE);
         validateDateDays(result.days);
     }
     return result;
 }
 
 date_t date_t::operator-(const interval_t& interval) const {
-    interval_t inverseRight{};
-    int32_t zero32 = 0;
-    int64_t zero64 = 0;
-    int32_t negMonths = interval.months, negDays = interval.days;
-    int64_t negMicros = interval.micros;
-    try {
-        function::Subtract::operation(zero32, negMonths, inverseRight.months);
-        function::Subtract::operation(zero32, negDays, inverseRight.days);
-        function::Subtract::operation(zero64, negMicros, inverseRight.micros);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Interval value is out of range"};
-    }
-    return *this + inverseRight;
+    return *this + Interval::negate(interval);
 }
 
 int64_t date_t::operator-(const date_t& rhs) const {
@@ -162,32 +138,16 @@ bool date_t::operator>=(const timestamp_t& rhs) const {
 }
 
 date_t date_t::operator+(const int64_t& day) const {
-    // Use checked int64 arithmetic: a raw (int64)days + day can still overflow
-    // signed int64 (e.g. days > 0, day == INT64_MAX) which is UB.
-    int64_t lDays = (int64_t)this->days, rDay = day, total = 0;
-    try {
-        function::Add::operation(lDays, rDay, total);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Date value is out of range"};
-    }
-    if (total > INT32_MAX || total < INT32_MIN) {
-        throw OverflowException{"Date value is out of range"};
-    }
-    validateDateDays((int32_t)total);
-    return date_t((int32_t)total);
+    auto total = temporal::add<int64_t>(days, day, temporal::Kind::DATE);
+    auto result = temporal::narrow32(total, temporal::Kind::DATE);
+    validateDateDays(result);
+    return date_t(result);
 };
 date_t date_t::operator-(const int64_t& day) const {
-    int64_t lDays = (int64_t)this->days, rDay = day, total = 0;
-    try {
-        function::Subtract::operation(lDays, rDay, total);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Date value is out of range"};
-    }
-    if (total > INT32_MAX || total < INT32_MIN) {
-        throw OverflowException{"Date value is out of range"};
-    }
-    validateDateDays((int32_t)total);
-    return date_t((int32_t)total);
+    auto total = temporal::sub<int64_t>(days, day, temporal::Kind::DATE);
+    auto result = temporal::narrow32(total, temporal::Kind::DATE);
+    validateDateDays(result);
+    return date_t(result);
 };
 
 const int32_t Date::NORMAL_DAYS[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};

@@ -40,3 +40,18 @@ Overflow exception: Interval value is out of range
 -STATEMENT RETURN interval('0 us') - interval('9223372036854775807 us') - interval('1 us');
 ---- 1
 -2562047788:00:54.775808
+-STATEMENT RETURN date('2020-01-01') - to_days(-1);
+---- 1
+2020-01-02
+-STATEMENT RETURN date('2020-01-01') - to_days(-2147483648);
+---- error
+Overflow exception: Interval value is out of range
+-STATEMENT RETURN date('2020-01-01') - to_months(-2147483648);
+---- error
+Overflow exception: Interval value is out of range
+-STATEMENT RETURN timestamp('2020-01-01') - to_microseconds(-1);
+---- 1
+2020-01-01 00:00:00.000001
+-STATEMENT RETURN timestamp('2020-01-01') - to_microseconds(-9223372036854775808);
+---- error
+Overflow exception: Interval value is out of range

@@ -4,10 +4,8 @@
 #include <string>
 
 #include "common/exception/conversion.h"
-#include "common/exception/overflow.h"
-#include "function/arithmetic/add.h"
+#include "common/types/temporal_arith.h"
 #include "function/arithmetic/multiply.h"
-#include "function/arithmetic/subtract.h"
 #include <format>
 
 namespace lbug {
@@ -86,38 +84,16 @@ timestamp_t timestamp_t::operator+(const interval_t& interval) const {
     time.micros += diff;
     if (time.micros >= Interval::MICROS_PER_DAY) {
         time.micros -= Interval::MICROS_PER_DAY;
-        int32_t lDays = date.days, one = 1;
-        try {
-            function::Add::operation(lDays, one, date.days);
-        } catch (const OverflowException& e) {
-            throw OverflowException{"Timestamp value is out of range"};
-        }
+        date.days = temporal::add<int32_t>(date.days, 1, temporal::Kind::TIMESTAMP);
     } else if (time.micros < 0) {
         time.micros += Interval::MICROS_PER_DAY;
-        int32_t lDays = date.days, one = 1;
-        try {
-            function::Subtract::operation(lDays, one, date.days);
-        } catch (const OverflowException& e) {
-            throw OverflowException{"Timestamp value is out of range"};
-        }
+        date.days = temporal::sub<int32_t>(date.days, 1, temporal::Kind::TIMESTAMP);
     }
     return Timestamp::fromDateTime(date, time);
 }
 
 timestamp_t timestamp_t::operator-(const interval_t& interval) const {
-    interval_t inverseRight{};
-    int32_t zero32 = 0;
-    int64_t zero64 = 0;
-    int32_t negMonths = interval.months, negDays = interval.days;
-    int64_t negMicros = interval.micros;
-    try {
-        function::Subtract::operation(zero32, negMonths, inverseRight.months);
-        function::Subtract::operation(zero32, negDays, inverseRight.days);
-        function::Subtract::operation(zero64, negMicros, inverseRight.micros);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Interval value is out of range"};
-    }
-    return (*this) + inverseRight;
+    return (*this) + Interval::negate(interval);
 }
 
 interval_t timestamp_t::operator-(const timestamp_t& rhs) const {
@@ -354,19 +330,15 @@ timestamp_t Timestamp::fromDateTime(date_t date, dtime_t time) {
         static const int32_t minDays = Date::fromDate(Date::MIN_YEAR, 1, 1).days;
         static const int32_t maxDays = Date::fromDate(Date::MAX_YEAR, 12, 31).days;
         if (date.days < minDays || date.days > maxDays) {
-            throw OverflowException{"Timestamp value is out of range"};
+            temporal::throwOutOfRange(temporal::Kind::TIMESTAMP);
         }
     }
     int32_t year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, microsecond = -1;
     Date::convert(date, year, month, day);
     Time::convert(time, hour, minute, second, microsecond);
-    try {
-        int64_t dayMicros = 0;
-        function::Multiply::operation((int64_t)date.days, Interval::MICROS_PER_DAY, dayMicros);
-        function::Add::operation(dayMicros, time.micros, result.value);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Timestamp value is out of range"};
-    }
+    auto dayMicros =
+        temporal::mul<int64_t>(date.days, Interval::MICROS_PER_DAY, temporal::Kind::TIMESTAMP);
+    result.value = temporal::add(dayMicros, time.micros, temporal::Kind::TIMESTAMP);
     return result;
 }
 
