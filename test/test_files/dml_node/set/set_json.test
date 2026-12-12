@@ -1,0 +1,191 @@
+-DATASET CSV empty
+
+--
+
+-CASE MergeIntoJsonNodeProperty
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, title STRING, data JSON)
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, title: 't', data: '{"a": {"x": 1, "y": 2}, "b": 1}'}), (:Doc {id: 2}), (:Doc {id: 3, data: '[1, 2]'})
+---- ok
+-LOG NestedObjectsAreMerged
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += {a: {y: 3, z: 4}, c: 'new'} RETURN n.data
+---- 1
+{"b":1,"a":{"x":1,"y":3,"z":4},"c":"new"}
+-LOG NullRemovesKey
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += {a: {x: NULL}, b: NULL, missing: NULL} RETURN n.data
+---- 1
+{"c":"new","a":{"y":3,"z":4}}
+-LOG ListsAreReplaced
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += {tags: [1, 2]} RETURN n.data
+---- 1
+{"c":"new","a":{"y":3,"z":4},"tags":[1,2]}
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += {tags: [3]} RETURN n.data
+---- 1
+{"c":"new","a":{"y":3,"z":4},"tags":[3]}
+-LOG NullPropertyIsEmptyObject
+-STATEMENT MATCH (n:Doc {id: 2}) SET n.data += {k: 1} RETURN n.data
+---- 1
+{"k":1}
+-LOG StoredListIsReplaced
+-STATEMENT MATCH (n:Doc {id: 3}) SET n.data += {k: 1} RETURN n.data
+---- 1
+{"k":1}
+-LOG NullChangesNothing
+-STATEMENT MATCH (n:Doc) WHERE n.id < 3 SET n.data += NULL RETURN n.id, n.data
+---- 2
+1|{"c":"new","a":{"y":3,"z":4},"tags":[3]}
+2|{"k":1}
+-STATEMENT CREATE (:Doc {id: 4})
+---- ok
+-STATEMENT MATCH (n:Doc {id: 4}) SET n.data += NULL RETURN n.data
+---- 1
+
+-LOG JsonTextMapAndJsonProperty
+-STATEMENT MATCH (n:Doc {id: 4}) SET n.data += '{"s": {"deep": true}}' RETURN n.data
+---- 1
+{"s":{"deep":true}}
+-STATEMENT MATCH (n:Doc {id: 4}) SET n.data += map(['m1', 'm2'], [1, 2]) RETURN n.data
+---- 1
+{"s":{"deep":true},"m1":1,"m2":2}
+-STATEMENT MATCH (n:Doc {id: 4}), (m:Doc {id: 2}) SET n.data += m.data RETURN n.data
+---- 1
+{"s":{"deep":true},"m1":1,"m2":2,"k":1}
+-LOG ValueTypes
+-STATEMENT MATCH (n:Doc {id: 2}) SET n.data += {d: date('2020-01-02'), f: 1.5, t: true, s: 'ü"\\', l: [{k: 1}]} RETURN n.data
+---- 1
+{"k":1,"d":"2020-01-02","f":1.5,"t":true,"s":"ü\"\\","l":[{"k":1}]}
+-STATEMENT MATCH (n:Doc {id: 2}) SET n.data += {k: NULL, d: NULL, f: NULL, t: NULL, s: NULL, l: NULL} RETURN n.data
+---- 1
+{}
+-LOG MixedWithOtherItems
+-STATEMENT MATCH (n:Doc {id: 2}) SET n.title = 'x', n.data+={q: 1}, n += {title: 'y'} RETURN n.title, n.data
+---- 1
+y|{"q":1}
+-LOG ItemsApplyInOrder
+-STATEMENT MATCH (n:Doc {id: 2}) SET n.data += {q: 2}, n.data += {r: 3} RETURN n.data
+---- 1
+{"q":2,"r":3}
+-STATEMENT MATCH (n:Doc {id: 2}) SET n.data = '{"z": 1}', n.data += {r: 3} RETURN n.data
+---- 1
+{"z":1,"r":3}
+-LOG MergeActions
+-STATEMENT MERGE (n:Doc {id: 5}) ON CREATE SET n.data += {created: true} ON MATCH SET n.data += {matched: true} RETURN n.data
+---- 1
+{"created":true}
+-STATEMENT MERGE (n:Doc {id: 5}) ON CREATE SET n.data += {created: true} ON MATCH SET n.data += {matched: true} RETURN n.data
+---- 1
+{"created":true,"matched":true}
+-LOG ObjectPerRow
+-STATEMENT UNWIND [{id: 5, p: {u: 5}}, {id: 6, p: {u: 6}}] AS row MERGE (n:Doc {id: row.id}) SET n.data += row.p RETURN n.id, n.data
+---- 2
+5|{"created":true,"matched":true,"u":5}
+6|{"u":6}
+-LOG StoredScalarIsReplaced
+-STATEMENT CREATE (:Doc {id: 7, data: '5'}), (:Doc {id: 8, data: 'null'})
+---- ok
+-STATEMENT MATCH (n:Doc) WHERE n.id > 6 SET n.data += {k: 1} RETURN n.id, n.data
+---- 2
+7|{"k":1}
+8|{"k":1}
+-LOG NumbersKeepTheirText
+-STATEMENT MATCH (n:Doc {id: 7}) SET n.data = '{"big": 123456789012345678901234567890, "f": 1.50, "e": 1E2, "neg0": -0, "huge": 1e400}'
+---- ok
+-STATEMENT MATCH (n:Doc {id: 7}) SET n.data += '{"n": 2.50}' RETURN n.data
+---- 1
+{"big":123456789012345678901234567890,"f":1.50,"e":1E2,"neg0":-0,"huge":1e400,"n":2.50}
+-LOG WideNumbersAreStrings
+-STATEMENT MATCH (n:Doc {id: 8}) SET n.data += {k: NULL, big: CAST(1180591620717411303424 AS INT128), dec: CAST(1.25 AS DECIMAL(10, 2)), u64: CAST(18446744073709551615 AS UINT64)} RETURN n.data
+---- 1
+{"big":"1180591620717411303424","dec":"1.25","u64":18446744073709551615}
+-LOG FunctionCall
+-STATEMENT RETURN json_merge_into(CAST('{"a": 1}' AS JSON), {b: 2})
+---- 1
+{"a":1,"b":2}
+-STATEMENT MATCH (n:Doc) WHERE n.id > 6 DELETE n
+---- ok
+-LOG EveryNode
+-STATEMENT MATCH (n:Doc) SET n.data += {every: 1}
+---- ok
+-STATEMENT MATCH (n:Doc) RETURN n.id, n.data ORDER BY n.id
+---- 6
+1|{"c":"new","a":{"y":3,"z":4},"tags":[3],"every":1}
+2|{"z":1,"r":3,"every":1}
+3|{"k":1,"every":1}
+4|{"s":{"deep":true},"m1":1,"m2":2,"k":1,"every":1}
+5|{"created":true,"matched":true,"u":5,"every":1}
+6|{"u":6,"every":1}
+
+-CASE MergeIntoJsonErrors
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, title STRING, data JSON)
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, title: 't', data: '{"a": 1}'}), (:Doc {id: 2, data: 'not json'})
+---- ok
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.title += {a: 1}
+---- error
+Binder exception: Cannot merge into n.title with data type STRING. Expect a JSON property.
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.id += {a: 1}
+---- error
+Binder exception: Cannot merge into n.id with data type INT64. Expect a JSON property.
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.nope += {a: 1}
+---- error
+Binder exception: Cannot find property nope for n.
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += 5
+---- error
+Binder exception: Cannot merge expression 5 with data type INT64 into n.data. Expect STRUCT, MAP, JSON or STRING.
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += [1, 2]
+---- error
+Binder exception: Cannot merge expression LIST_CREATION(1,2) with data type INT64[] into n.data. Expect STRUCT, MAP, JSON or STRING.
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += '[1, 2]'
+---- error
+Runtime exception: Cannot merge into a JSON property: the value to merge is not a JSON object.
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += 'null'
+---- error
+Runtime exception: Cannot merge into a JSON property: the value to merge is not a JSON object.
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += 'not json'
+---- error
+Runtime exception: Cannot merge into a JSON property: invalid JSON, invalid literal, expected a valid literal such as 'null' at byte 0.
+-LOG StoredTextIsNotJson
+-STATEMENT MATCH (n:Doc {id: 2}) SET n.data += {a: 1}
+---- error
+Runtime exception: Cannot merge into a JSON property: invalid JSON, invalid literal, expected a valid literal such as 'null' at byte 0.
+-STATEMENT MATCH (n:Doc) RETURN n.id, n.data ORDER BY n.id
+---- 2
+1|{"a": 1}
+2|not json
+-LOG NanAndInfinity
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += {x: CAST('nan' AS DOUBLE)}
+---- error
+Runtime exception: Cannot merge NaN or Infinity into a JSON property: they have no JSON form.
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += {x: [{y: CAST('-inf' AS FLOAT)}]}
+---- error
+Runtime exception: Cannot merge NaN or Infinity into a JSON property: they have no JSON form.
+-STATEMENT MATCH (n:Doc {id: 1}) RETURN n.data
+---- 1
+{"a": 1}
+-LOG NestingLimit
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += repeat('{"a":', 1001) + '1' + repeat('}', 1001)
+---- error
+Runtime exception: Cannot merge into a JSON property: JSON nested deeper than 1000 levels.
+-STATEMENT MATCH (n:Doc {id: 1}) SET n.data += repeat('{"a":', 1000) + '1' + repeat('}', 1000) RETURN size(CAST(n.data AS STRING))
+---- 1
+6001
+-STATEMENT MATCH (n:Doc {id: 2}) SET n.data = '{"x":' + repeat('[', 1000) + repeat(']', 1000) + '}'
+---- ok
+-STATEMENT MATCH (n:Doc {id: 2}) SET n.data += {a: 1}
+---- error
+Runtime exception: Cannot merge into a JSON property: JSON nested deeper than 1000 levels.
+
+-CASE MergeIntoJsonManyRows
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, data JSON)
+---- ok
+-STATEMENT UNWIND range(1, 5000) AS i CREATE (:Doc {id: i, data: CASE WHEN i % 3 = 0 THEN NULL ELSE '{"i": ' + CAST(i AS STRING) + '}' END})
+---- ok
+-STATEMENT MATCH (n:Doc) WHERE n.id % 2 = 0 SET n.data += {even: n.id}
+---- ok
+-STATEMENT MATCH (n:Doc) WITH n, CAST(n.id AS STRING) AS id
+           RETURN sum(CASE WHEN n.data = '{"i":' + id + ',"even":' + id + '}' THEN 1 ELSE 0 END),
+                  sum(CASE WHEN n.data = '{"even":' + id + '}' THEN 1 ELSE 0 END),
+                  sum(CASE WHEN n.data = '{"i": ' + id + '}' THEN 1 ELSE 0 END),
+                  count(*) - count(n.data)
+---- 1
+1667|833|1667|833

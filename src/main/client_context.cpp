@@ -399,12 +399,6 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
     if (!preparedStatement->isSuccess()) {
         return QueryResult::getQueryResultWithError(preparedStatement->errMsg);
     }
-    const auto useCachedPlan = preparedStatement->canReuseCachedPlanWith(inputParams);
-    try {
-        bindParametersNoLock(*preparedStatement, inputParams);
-    } catch (std::exception& e) {
-        return QueryResult::getQueryResultWithError(e.what());
-    }
     auto name = preparedStatement->getName();
     // The name is registered only on the connection that prepared the statement.
     auto cachedStatement = cachedPreparedStatementManager->getCachedStatement(name);
@@ -412,8 +406,17 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
         return QueryResult::getQueryResultWithError(
             std::format("Cannot find prepared statement with name {}.", name));
     }
+    const auto useCachedPlan = preparedStatement->canReuseCachedPlanWith(inputParams);
+    try {
+        bindParametersNoLock(*preparedStatement, inputParams);
+    } catch (std::exception& e) {
+        // Parameters bound before the failing one already hold their new values.
+        cachedStatement->needsRebind = true;
+        return QueryResult::getQueryResultWithError(e.what());
+    }
     auto* activeTransaction = transactionContext->getActiveTransaction();
     const bool planStale =
+        cachedStatement->needsRebind ||
         cachedStatement->planVersion != localDatabase->getCatalog()->getPlanVersion() ||
         cachedStatement->hasUncommittedCatalogChanges ||
         (activeTransaction != nullptr &&
@@ -449,6 +452,7 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
         cachedStatement->planVersion = newCachedStatement->planVersion;
         cachedStatement->hasUncommittedCatalogChanges =
             newCachedStatement->hasUncommittedCatalogChanges;
+        cachedStatement->needsRebind = false;
         cachedStatement->physicalPlanCache.reset();
         cachedStatement->sinkResultSetDescriptors.clear();
         // The pool holds operator trees cloned from the previous template (bound for the
@@ -460,6 +464,7 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
         }
         return executeNoLock(newPreparedStatement.get(), cachedStatement, queryID, {}, true);
     }
+    cachedStatement->needsRebind = true;
     return executeNoLock(newPreparedStatement.get(), newCachedStatement.get(), queryID, {}, true);
 }
 

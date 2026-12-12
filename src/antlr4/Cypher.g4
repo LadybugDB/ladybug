@@ -437,7 +437,12 @@ oC_Set
         | SET SP? oC_Atom SP? '=' SP? iC_Properties;
 
 oC_SetItem
-    : ( oC_PropertyExpression SP? '=' SP? oC_Expression ) ;
+    : ( oC_PropertyExpression SP? '=' SP? oC_Expression )
+        | ( oC_PropertyExpression SP? iC_MergeOperator SP? oC_Expression )
+        | ( oC_Variable SP? '+=' SP? iC_Properties )
+        | ( oC_Variable SP? '+=' SP? oC_Expression ) ;
+
+iC_MergeOperator : '+=' ;
 
 oC_Delete
     : ( DETACH SP )? DELETE SP? oC_Expression ( SP? ',' SP? oC_Expression )*;

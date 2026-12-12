@@ -267,6 +267,148 @@ TEST_F(ApiTest, MultipleExecutionOfPreparedStatement) {
     ASSERT_EQ(groundTruth, TestHelper::convertResultToString(*result));
 }
 
+static std::unique_ptr<Value> makeStructValue(std::vector<std::pair<std::string, Value>> fields) {
+    std::vector<StructField> structFields;
+    std::vector<std::unique_ptr<Value>> children;
+    for (auto& [name, value] : fields) {
+        structFields.emplace_back(name, value.getDataType().copy());
+        children.push_back(value.copy());
+    }
+    return std::make_unique<Value>(LogicalType::STRUCT(std::move(structFields)),
+        std::move(children));
+}
+
+static std::unordered_map<std::string, std::unique_ptr<Value>> makeParams(std::string name,
+    std::unique_ptr<Value> value) {
+    std::unordered_map<std::string, std::unique_ptr<Value>> params;
+    params[std::move(name)] = std::move(value);
+    return params;
+}
+
+// A cached plan reads a STRUCT parameter's fields by position, so it serves only parameters whose
+// fields have the names it was bound with.
+TEST_F(ApiTest, RepeatedExecuteStructParameterWithOtherFieldNames) {
+    auto structOf = [](std::string name, int64_t value) {
+        return makeStructValue({{std::move(name), Value(value)}});
+    };
+    auto stmt = conn->prepare("RETURN $p.a");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto run = [&](std::unique_ptr<Value> value) {
+        auto result = conn->executeWithParams(stmt.get(), makeParams("p", std::move(value)));
+        return result->isSuccess() ? result->getNext()->toString() : result->getErrorMessage();
+    };
+    ASSERT_EQ(run(structOf("a", 1)), "1\n");
+    ASSERT_EQ(run(structOf("a", 2)), "2\n");
+    // The failed execution leaves no plan to reuse: repeating it fails again.
+    for (auto attempt = 0u; attempt < 2; attempt++) {
+        ASSERT_EQ(run(structOf("b", 3)), "Binder exception: Invalid struct field name: a.");
+    }
+    ASSERT_EQ(run(structOf("a", 4)), "4\n");
+
+    // Field names of a struct inside a struct.
+    auto nestedOf = [&](std::string name) {
+        auto inner = structOf(std::move(name), 6);
+        return makeStructValue({{"s", *inner}});
+    };
+    stmt = conn->prepare("RETURN $p.s.a");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    ASSERT_EQ(run(nestedOf("a")), "6\n");
+    ASSERT_EQ(run(nestedOf("b")), "Binder exception: Invalid struct field name: a.");
+
+    // The same inside a list, and with the statement prepared with a value.
+    auto listOf = [&](std::string name) {
+        std::vector<std::unique_ptr<Value>> rows;
+        rows.push_back(structOf(name, 5));
+        auto type = LogicalType::LIST(rows[0]->getDataType().copy());
+        return std::make_unique<Value>(std::move(type), std::move(rows));
+    };
+    stmt = conn->prepareWithParams("UNWIND $p AS row RETURN row.a", makeParams("p", listOf("a")));
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    ASSERT_EQ(run(listOf("a")), "5\n");
+    ASSERT_EQ(run(listOf("b")), "Binder exception: Invalid struct field name: a.");
+    ASSERT_EQ(run(listOf("a")), "5\n");
+
+    // A write must not store one field's value in the property of another.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, note STRING)")
+            ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {filename: 'a'})")->isSuccess());
+    stmt = conn->prepare("MATCH (n:Doc) SET n.title = $p.title");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto stringStructOf = [](std::string name, std::string value) {
+        return makeStructValue({{std::move(name), Value(LogicalType::STRING(), std::move(value))}});
+    };
+    ASSERT_TRUE(conn->executeWithParams(stmt.get(), makeParams("p", stringStructOf("title", "t")))
+                    ->isSuccess());
+    auto result = conn->executeWithParams(stmt.get(), makeParams("p", stringStructOf("note", "n")));
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_EQ(result->getErrorMessage(), "Binder exception: Invalid struct field name: title.");
+    ASSERT_EQ(std::vector<std::string>{"t|"},
+        TestHelper::convertResultToString(*conn->query("MATCH (n:Doc) RETURN n.title, n.note")));
+}
+
+// A parameter of another type binds the statement again. When that fails, the plan bound for the
+// earlier type must not serve a repeat of the failed execution.
+TEST_F(ApiTest, RepeatedExecuteAfterFailedRebind) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, count INT32, note STRING)")
+            ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {filename: 'a'})")->isSuccess());
+    auto stmt = conn->prepare("MATCH (n:Doc) SET n.count = $c");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    ASSERT_TRUE(
+        conn->executeWithParams(stmt.get(), makeParams("c", std::make_unique<Value>((int64_t)5)))
+            ->isSuccess());
+    for (auto attempt = 0u; attempt < 2; attempt++) {
+        auto result = conn->executeWithParams(stmt.get(),
+            makeParams("c", std::make_unique<Value>(LogicalType::STRING(), std::string("str"))));
+        ASSERT_FALSE(result->isSuccess()) << "attempt " << attempt;
+        ASSERT_EQ(result->getErrorMessage(),
+            "Binder exception: Expression $c has data type STRING but expected INT32. Implicit "
+            "cast is not supported.");
+    }
+    ASSERT_EQ(std::vector<std::string>{"5"},
+        TestHelper::convertResultToString(*conn->query("MATCH (n:Doc) RETURN n.count")));
+    ASSERT_TRUE(
+        conn->executeWithParams(stmt.get(), makeParams("c", std::make_unique<Value>((int64_t)7)))
+            ->isSuccess());
+    ASSERT_EQ(std::vector<std::string>{"7"},
+        TestHelper::convertResultToString(*conn->query("MATCH (n:Doc) RETURN n.count")));
+
+    // An execution that fails on a missing parameter has already stored the others.
+    stmt = conn->prepare("MATCH (n:Doc) SET n.count = $c, n.note = $t");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto strValue = [] {
+        return std::make_unique<Value>(LogicalType::STRING(), std::string("str"));
+    };
+    auto bothParams = [&](std::unique_ptr<Value> c) {
+        auto params = makeParams("c", std::move(c));
+        params["t"] = strValue();
+        return params;
+    };
+    ASSERT_TRUE(conn->executeWithParams(stmt.get(), bothParams(std::make_unique<Value>((int64_t)8)))
+                    ->isSuccess());
+    auto result = conn->executeWithParams(stmt.get(), makeParams("c", strValue()));
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_EQ(result->getErrorMessage(), "Parameter t not found.");
+    result = conn->executeWithParams(stmt.get(), bothParams(strValue()));
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_EQ(result->getErrorMessage(),
+        "Binder exception: Expression $c has data type STRING but expected INT32. Implicit cast "
+        "is not supported.");
+    ASSERT_EQ(std::vector<std::string>{"8"},
+        TestHelper::convertResultToString(*conn->query("MATCH (n:Doc) RETURN n.count")));
+}
+
+TEST_F(ApiTest, SetParameterStructWithOtherFieldNames) {
+    auto stmt = conn->prepareWithParams("RETURN $p.a",
+        makeParams("p", makeStructValue({{"a", Value((int64_t)1)}})));
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    stmt->setParameter("p", *makeStructValue({{"a", Value((int64_t)2)}}));
+    EXPECT_THROW(stmt->setParameter("p", *makeStructValue({{"b", Value((int64_t)3)}})),
+        lbug::common::Exception);
+}
+
 TEST_F(ApiTest, RepeatedExecutePreparedSetseedReseeds) {
     auto seed = conn->prepare("RETURN setseed(0.2)");
     ASSERT_TRUE(seed->isSuccess()) << seed->getErrorMessage();
@@ -1664,4 +1806,226 @@ TEST_F(ApiTest, DestroyPreparedStatementWhileAnotherExecutes) {
     stop.store(true);
     destroyer.join();
     ASSERT_EQ(firstWrong, "");
+}
+
+static std::unordered_map<std::string, std::unique_ptr<Value>> makeDocParams(std::string key,
+    std::unique_ptr<Value> props) {
+    std::unordered_map<std::string, std::unique_ptr<Value>> params;
+    params["key_0"] = std::make_unique<Value>(LogicalType::STRING(), std::move(key));
+    params["props"] = std::move(props);
+    return params;
+}
+
+static Value stringValue(std::string val) {
+    return Value(LogicalType::STRING(), std::move(val));
+}
+
+static std::vector<std::string> docRows(Connection& conn) {
+    return TestHelper::convertResultToString(
+        *conn.query("MATCH (n:Doc) RETURN n.filename, n.title, n.count ORDER BY n.filename"),
+        true /* checkOutputOrder */);
+}
+
+// https://github.com/LadybugDB/ladybug/issues/1512: `SET n += $props` sets the properties named
+// by the fields of a STRUCT parameter.
+TEST_F(ApiTest, SetPropertiesFromStructParameter) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, "
+                            "count INT32, note STRING, tags STRING[], "
+                            "meta STRUCT(a INT64, b INT32))")
+                    ->isSuccess());
+    const std::string query = "MERGE (n:Doc {filename: $key_0}) SET n += $props";
+    auto titleAndCount = [](std::string title, int64_t count) {
+        return makeStructValue({{"title", stringValue(std::move(title))}, {"count", Value(count)}});
+    };
+    auto stmt = conn->prepareWithParams(query, makeDocParams("a", titleAndCount("Hi", 1)));
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto run = [&](std::string key, std::unique_ptr<Value> props) {
+        auto result =
+            conn->executeWithParams(stmt.get(), makeDocParams(std::move(key), std::move(props)));
+        return result->isSuccess() ? std::string() : result->getErrorMessage();
+    };
+    ASSERT_EQ(run("a", titleAndCount("Hi", 1)), "");
+    ASSERT_EQ(docRows(*conn), std::vector<std::string>{"a|Hi|1"});
+    // The same field types reuse the plan.
+    ASSERT_EQ(run("b", titleAndCount("B", 5)), "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|Hi|1", "b|B|5"}));
+
+    // Other fields are another parameter type: the statement binds again and sets only those.
+    ASSERT_EQ(run("a", makeStructValue({{"count", Value((int64_t)2)}})), "");
+    ASSERT_EQ(run("b", makeStructValue({{"title", stringValue("B2")}})), "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|Hi|2", "b|B2|5"}));
+    // Fields of an untyped NULL and of an empty list, as None and [] in a Python dict.
+    auto emptyList =
+        Value(LogicalType::LIST(LogicalType::ANY()), std::vector<std::unique_ptr<Value>>{});
+    ASSERT_EQ(run("b", makeStructValue({{"title", Value::createNullValue()},
+                           {"count", Value((int64_t)6)}, {"tags", emptyList}})),
+        "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|Hi|2", "b||6"}));
+    ASSERT_EQ((std::vector<std::string>{"", "[]"}),
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc) RETURN n.tags ORDER BY n.filename"),
+            true /* checkOutputOrder */));
+    // A struct inside the parameter with one field untyped and one of another integer width.
+    auto meta = makeStructValue({{"a", Value::createNullValue()}, {"b", Value((int64_t)7)}});
+    ASSERT_EQ(run("b", makeStructValue({{"meta", *meta}})), "");
+    ASSERT_EQ(std::vector<std::string>{"{a: , b: 7}"},
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc {filename: 'b'}) RETURN n.meta")));
+    // An untyped NULL parameter sets nothing.
+    ASSERT_EQ(run("b", std::make_unique<Value>(Value::createNullValue())), "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|Hi|2", "b||6"}));
+
+    // A field that names no property, or the primary key, fails that execution only.
+    ASSERT_EQ(run("a", makeStructValue({{"bogus", Value((int64_t)1)}})),
+        "Binder exception: Cannot find property bogus for n.");
+    for (auto attempt = 0u; attempt < 2; attempt++) {
+        ASSERT_EQ(run("a", makeStructValue({{"filename", stringValue("z")}})),
+            "Binder exception: Cannot set property filename in table Doc because it is used as "
+            "primary key. Try delete and then insert.");
+    }
+    ASSERT_EQ(run("a", std::make_unique<Value>((int64_t)1)),
+        "Binder exception: Cannot set properties of n from expression $props with data type "
+        "INT64. Expect STRUCT.");
+    ASSERT_EQ(run("a", titleAndCount("ok", 3)), "");
+    ASSERT_EQ(docRows(*conn), (std::vector<std::string>{"a|ok|3", "b||6"}));
+    // Fields of the same types under other names set other properties.
+    ASSERT_EQ(run("a", makeStructValue({{"note", stringValue("n")}, {"count", Value((int64_t)4)}})),
+        "");
+    ASSERT_EQ(std::vector<std::string>{"ok|n|4"},
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc {filename: 'a'}) RETURN n.title, n.note, n.count")));
+
+    // A plan that sets a dropped property is not reused.
+    ASSERT_TRUE(conn->query("ALTER TABLE Doc DROP count")->isSuccess());
+    ASSERT_EQ(run("a", titleAndCount("ok", 5)),
+        "Binder exception: Cannot find property count for n.");
+    ASSERT_EQ(run("a", makeStructValue({{"title", stringValue("kept")}})), "");
+    ASSERT_EQ(std::vector<std::string>{"kept"},
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc {filename: 'a'}) RETURN n.title")));
+}
+
+// A statement prepared without parameter values, as the C API prepares, does not know the
+// fields of $props until it first runs.
+static Value listValue(LogicalType childType, const std::vector<Value>& items) {
+    std::vector<std::unique_ptr<Value>> children;
+    for (auto& item : items) {
+        children.push_back(item.copy());
+    }
+    return Value(LogicalType::LIST(std::move(childType)), std::move(children));
+}
+
+// Untyped parts nested in a field take the type their property has at the same place.
+TEST_F(ApiTest, SetPropertiesFromStructParameterWithNestedUntypedParts) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, "
+                            "count INT32, meta STRUCT(a INT64, b STRING[]), "
+                            "items STRUCT(a INT64)[], vec FLOAT[3])")
+                    ->isSuccess());
+    const std::string query = "MERGE (n:Doc {filename: $key_0}) SET n += $props";
+    auto run = [&](std::unique_ptr<Value> props) {
+        auto result = conn->executeWithParams(conn->prepare(query).get(),
+            makeDocParams("a", std::move(props)));
+        return result->isSuccess() ? std::string() : result->getErrorMessage();
+    };
+    auto null = Value::createNullValue();
+    auto emptyList = listValue(LogicalType::ANY(), {});
+    auto meta = makeStructValue({{"a", null}, {"b", emptyList}});
+    auto item = makeStructValue({{"a", null}});
+    ASSERT_EQ(run(makeStructValue(
+                  {{"meta", *meta}, {"items", listValue(item->getDataType().copy(), {*item})},
+                      {"vec", listValue(LogicalType::ANY(), {null, null, null})}})),
+        "");
+    ASSERT_EQ(std::vector<std::string>{"{a: , b: []}|[{a: }]|[,,]"},
+        TestHelper::convertResultToString(
+            *conn->query("MATCH (n:Doc) RETURN n.meta, n.items, n.vec")));
+
+    // A field shaped unlike its property fails, also next to an untyped field.
+    for (auto attempt = 0u; attempt < 2; attempt++) {
+        ASSERT_EQ(run(makeStructValue({{"title", null}, {"count", emptyList}})),
+            "Binder exception: Expression $props has data type STRUCT(title ANY, count ANY[]) "
+            "but expected STRUCT(title STRING, count INT32). Implicit cast is not supported.");
+    }
+    ASSERT_EQ(run(makeStructValue({{"title", null}, {"meta", emptyList}})),
+        "Binder exception: Expression $props has data type STRUCT(title ANY, meta ANY[]) but "
+        "expected STRUCT(title STRING, meta STRUCT(a INT64, b STRING[])). Implicit cast is not "
+        "supported.");
+    ASSERT_EQ(docRows(*conn), std::vector<std::string>{"a||"});
+}
+
+TEST_F(ApiTest, SetPropertiesFromStructParameterPreparedWithoutValues) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT32)")
+            ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {filename: 'a', title: 'old', count: 1})")->isSuccess());
+    auto stmt = conn->prepare("MATCH (n:Doc) WHERE n.filename = $key_0 SET n += $props");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    for (auto count = 2; count < 4; count++) {
+        auto result = conn->executeWithParams(stmt.get(),
+            makeDocParams("a", makeStructValue({{"count", Value((int64_t)count)}})));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(docRows(*conn), std::vector<std::string>{"a|old|" + std::to_string(count)});
+    }
+    auto result = conn->executeWithParams(stmt.get(),
+        makeDocParams("a", makeStructValue({{"bogus", Value((int64_t)1)}})));
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_EQ(result->getErrorMessage(), "Binder exception: Cannot find property bogus for n.");
+}
+
+TEST_F(ApiTest, MergeActionsSetPropertiesFromStructParameters) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT32)")
+            ->isSuccess());
+    auto stmt = conn->prepare("MERGE (n:Doc {filename: $key_0}) ON CREATE SET n += $props "
+                              "ON MATCH SET n += $matched");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    for (auto run = 0u; run < 3; run++) {
+        auto params = makeDocParams("a",
+            makeStructValue({{"title", stringValue("created")}, {"count", Value((int64_t)0)}}));
+        params["matched"] = makeStructValue({{"count", Value((int64_t)run)}});
+        auto result = conn->executeWithParams(stmt.get(), std::move(params));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(docRows(*conn), std::vector<std::string>{"a|created|" + std::to_string(run)});
+    }
+}
+
+// `SET n.data += $props` merges the fields of a STRUCT parameter into a JSON property, whatever
+// their names are.
+TEST_F(ApiTest, MergeIntoJsonPropertyFromParameter) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, data JSON)")->isSuccess());
+    auto stmt =
+        conn->prepare("MERGE (n:Doc {filename: $key_0}) SET n.data += $props RETURN n.data");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto run = [&](std::unique_ptr<Value> props) {
+        auto result = conn->executeWithParams(stmt.get(), makeDocParams("a", std::move(props)));
+        return result->isSuccess() ? TestHelper::convertResultToString(*result)[0] :
+                                     result->getErrorMessage();
+    };
+    auto titleAndCount = [](std::string title, int64_t count) {
+        return makeStructValue({{"title", stringValue(std::move(title))}, {"count", Value(count)}});
+    };
+    ASSERT_EQ(run(titleAndCount("Hi", 1)), R"({"title":"Hi","count":1})");
+    // The same field types reuse the plan.
+    ASSERT_EQ(run(titleAndCount("Ho", 2)), R"({"title":"Ho","count":2})");
+    ASSERT_TRUE(cachedPlanExists(conn.get(), *stmt));
+    // Other fields are another parameter type: the statement binds again.
+    ASSERT_EQ(run(makeStructValue({{"meta", *makeStructValue({{"lang", stringValue("en")}})}})),
+        R"({"title":"Ho","count":2,"meta":{"lang":"en"}})");
+    ASSERT_EQ(run(makeStructValue({{"meta", *makeStructValue({{"pages", Value((int64_t)3)}})}})),
+        R"({"title":"Ho","count":2,"meta":{"lang":"en","pages":3}})");
+    // A field of an untyped NULL, as None in a Python dict, removes its key.
+    ASSERT_EQ(run(makeStructValue({{"title", Value::createNullValue()}})),
+        R"({"count":2,"meta":{"lang":"en","pages":3}})");
+    // JSON text is merged as the object it holds.
+    ASSERT_EQ(run(std::make_unique<Value>(stringValue(R"({"count": 3, "meta": null})"))),
+        R"({"count":3})");
+    // A NULL changes nothing.
+    ASSERT_EQ(run(std::make_unique<Value>(Value::createNullValue())), R"({"count":3})");
+    ASSERT_EQ(run(std::make_unique<Value>(stringValue("[1]"))),
+        "Runtime exception: Cannot merge into a JSON property: the value to merge is not a JSON "
+        "object.");
+    ASSERT_EQ(run(std::make_unique<Value>((int64_t)5)),
+        "Binder exception: Cannot merge expression $props with data type INT64 into n.data. "
+        "Expect STRUCT, MAP, JSON or STRING.");
+    ASSERT_EQ(run(titleAndCount("Hi", 1)), R"({"title":"Hi","count":1})");
 }
