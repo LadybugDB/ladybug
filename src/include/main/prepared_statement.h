@@ -77,9 +77,10 @@ struct CachedPreparedStatement {
     // Catalog versions advance at commit. A plan bound after transaction-local DDL (including
     // dynamic LIST partition creation) must also be rebound after later writes or rollback.
     bool hasUncommittedCatalogChanges = false;
-    // Set when an execution stored new parameter values in the statement and then failed before
-    // a plan was bound for them. The plan above is still the one bound for earlier values, so it
-    // must not serve an execution that passes the stored values again.
+    // Set when an execution failed before a plan was bound for its parameter values, which the
+    // statement may already hold. The plan above is still the one bound for earlier values, so it
+    // must not serve an execution that passes the same values again. Guarded by
+    // ClientContext::mtx.
     bool needsRebind = false;
 
     // Pool of cloned physical plans ready for reuse, keyed by executing thread.
