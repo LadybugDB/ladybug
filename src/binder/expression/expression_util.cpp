@@ -11,6 +11,7 @@
 #include "common/exception/runtime.h"
 #include "common/type_utils.h"
 #include "common/types/value/nested.h"
+#include "function/struct/vector_struct_functions.h"
 #include <format>
 
 using namespace lbug::common;
@@ -427,6 +428,45 @@ bool ExpressionUtil::canCastStatically(const Expression& expr, const LogicalType
     }
     default:
         return compatible(expr.getDataType(), targetType);
+    }
+}
+
+bool ExpressionUtil::isFieldOfStruct(const Expression& expr) {
+    auto function = dynamic_cast<const ScalarFunctionExpression*>(&expr);
+    return function != nullptr &&
+           function->getFunction().name == function::StructExtractFunctions::name &&
+           expr.getChild(0)->getDataType().getLogicalTypeID() == LogicalTypeID::STRUCT;
+}
+
+static bool readsRetypeableValue(const Expression& expr) {
+    switch (expr.expressionType) {
+    case ExpressionType::LITERAL:
+    case ExpressionType::PARAMETER:
+    case ExpressionType::VARIABLE:
+        return true;
+    default:
+        return ExpressionUtil::isFieldOfStruct(expr) && readsRetypeableValue(*expr.getChild(0));
+    }
+}
+
+bool ExpressionUtil::isUntypedFieldRead(const Expression& expr) {
+    return isFieldOfStruct(expr) && expr.getDataType().containsAny() && readsRetypeableValue(expr);
+}
+
+void ExpressionUtil::typeUntypedParts(Expression& expr) {
+    if (!expr.getDataType().containsAny() || !readsRetypeableValue(expr)) {
+        return;
+    }
+    // A field that was untyped as a whole when it was bound may have been typed since.
+    if (expr.getDataType().getLogicalTypeID() == LogicalTypeID::ANY && !isFieldOfStruct(expr)) {
+        return;
+    }
+    // Another read of the same value may have typed some of the parts: a cast to the
+    // expression's own type takes those types.
+    expr.cast(expr.getDataType().copy());
+    const auto& type = expr.getDataType();
+    if (type.getLogicalTypeID() != LogicalTypeID::ANY && type.containsAny()) {
+        expr.cast(LogicalTypeUtils::purgeAny(type, LogicalType::STRING()));
     }
 }
 
