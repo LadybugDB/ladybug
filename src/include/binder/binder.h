@@ -263,8 +263,15 @@ public:
         const common::case_insensitive_map_t<std::shared_ptr<Expression>>& propertyDataExprs,
         const std::vector<PropertyDefinition>& propertyDefinitions);
 
+    std::vector<BoundSetPropertyInfo> bindSetItems(
+        const std::vector<parser::parsed_expr_pair>& setItems);
     BoundSetPropertyInfo bindSetPropertyInfo(const parser::ParsedExpression* column,
         const parser::ParsedExpression* columnData);
+    std::vector<BoundSetPropertyInfo> bindSetPropertyInfos(const parser::ParsedExpression& pattern,
+        const parser::ParsedExpression& properties);
+    std::shared_ptr<Expression> bindSetPattern(const parser::ParsedExpression& pattern);
+    BoundSetPropertyInfo createSetPropertyInfo(std::shared_ptr<Expression> expr,
+        std::shared_ptr<Expression> boundColumn, std::shared_ptr<Expression> boundColumnData);
     expression_pair bindSetItem(const parser::ParsedExpression* column,
         const parser::ParsedExpression* columnData);
 

@@ -1,0 +1,179 @@
+-DATASET CSV empty
+
+--
+
+-CASE SetNodePropertiesFromStruct
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT32, tags STRING[])
+---- ok
+-STATEMENT CREATE (:Doc {filename: 'a', title: 'old', count: 1}), (:Doc {filename: 'b', title: 'old', count: 1})
+---- ok
+-LOG OtherPropertiesKept
+-STATEMENT MATCH (n:Doc {filename: 'a'}) SET n += {title: 'new'} RETURN n.title, n.count, n.tags
+---- 1
+new|1|
+-LOG CastListAndNullField
+-STATEMENT MATCH (n:Doc {filename: 'a'}) SET n += {count: 7, tags: ['x', 'y'], title: NULL} RETURN n.title, n.count, n.tags
+---- 1
+|7|[x,y]
+-LOG NoSpacesAndPropertyNameCase
+-STATEMENT MATCH (n:Doc {filename: 'a'}) SET n+={TITLE:'spaces'} RETURN n.title
+---- 1
+spaces
+-LOG MixedWithPropertyItems
+-STATEMENT MATCH (n:Doc {filename: 'b'}) SET n.count = 2, n += {title: 'mixed'}, n.tags = ['z'] RETURN n.title, n.count, n.tags
+---- 1
+mixed|2|[z]
+-LOG MergeThenSet
+-STATEMENT MERGE (n:Doc {filename: 'c'}) SET n += {title: 'Hi', count: 1}
+---- ok
+-STATEMENT MERGE (n:Doc {filename: 'c'}) SET n += {count: 2}
+---- ok
+-LOG StructPerRow
+-STATEMENT UNWIND [{filename: 'a', props: {title: 'ta', count: 10}}, {filename: 'd', props: {title: 'td', count: 40}}] AS row
+           MERGE (n:Doc {filename: row.filename}) SET n += row.props
+---- ok
+-STATEMENT MATCH (n:Doc) RETURN n.filename, n.title, n.count, n.tags ORDER BY n.filename
+---- 4
+a|ta|10|[x,y]
+b|mixed|2|[z]
+c|Hi|2|
+d|td|40|
+-LOG StructColumn
+-STATEMENT CREATE NODE TABLE Patch(id INT64 PRIMARY KEY, target STRING, props STRUCT(title STRING, count INT32))
+---- ok
+-STATEMENT CREATE (:Patch {id: 1, target: 'b', props: {title: 'patched', count: 20}}), (:Patch {id: 2, target: 'c'})
+---- ok
+# A NULL struct has NULL fields, so it sets the properties it names to NULL.
+-STATEMENT MATCH (p:Patch), (n:Doc) WHERE n.filename = p.target SET n += p.props
+---- ok
+-STATEMENT MATCH (n:Doc) RETURN n.filename, n.title, n.count ORDER BY n.filename
+---- 4
+a|ta|10
+b|patched|20
+c||
+d|td|40
+-LOG UntypedNullSetsNothing
+-STATEMENT MATCH (n:Doc {filename: 'a'}) SET n += NULL RETURN n.title, n.count
+---- 1
+ta|10
+-LOG StructVariable
+-STATEMENT WITH {title: 'var', count: 11} AS s MATCH (n:Doc {filename: 'a'}) SET n += s RETURN n.title, n.count, n.tags
+---- 1
+var|11|[x,y]
+-LOG LiteralNullFieldsAndEmptyLiteral
+-STATEMENT MATCH (n:Doc {filename: 'a'}) SET n += {count: NULL, tags: NULL} RETURN n.title, n.count, n.tags
+---- 1
+var||
+-STATEMENT MATCH (n:Doc {filename: 'a'}) SET n += {} RETURN n.title
+---- 1
+var
+-LOG LaterItemWins
+-STATEMENT MATCH (n:Doc {filename: 'a'}) SET n.count = 2, n += {count: 3}
+---- ok
+-STATEMENT MATCH (n:Doc {filename: 'a'}) RETURN n.count
+---- 1
+3
+-STATEMENT WITH {count: 4} AS s MATCH (n:Doc {filename: 'a'}) SET n += s, n.count = 5
+---- ok
+-STATEMENT MATCH (n:Doc {filename: 'a'}) RETURN n.count
+---- 1
+5
+-STATEMENT WITH {count: 6} AS s MATCH (n:Doc {filename: 'a'}) SET n.count = 7, n += s
+---- ok
+-STATEMENT MATCH (n:Doc {filename: 'a'}) RETURN n.count
+---- 1
+6
+-LOG LiteralInsideExpression
+-STATEMENT MATCH (n:Doc {filename: 'a'}) SET n += {props: {title: 'nested'}}.props RETURN n.title
+---- 1
+nested
+
+-CASE SetRelPropertiesFromStruct
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING)
+---- ok
+-STATEMENT CREATE REL TABLE Cites(FROM Doc TO Doc, note STRING, weight INT64)
+---- ok
+-STATEMENT CREATE (a:Doc {filename: 'a'})-[:Cites {note: 'old', weight: 1}]->(b:Doc {filename: 'b'})
+---- ok
+-STATEMENT MATCH (:Doc)-[r:Cites]->(:Doc) SET r += {note: 'new'} RETURN r.note, r.weight
+---- 1
+new|1
+-STATEMENT MATCH (a:Doc)-[r:Cites]->(b:Doc) SET r += {weight: 5}, a += {title: 'from'}, b += {title: 'to'}
+---- ok
+-STATEMENT MATCH (a:Doc)-[r:Cites]->(b:Doc) RETURN a.title, r.note, r.weight, b.title
+---- 1
+from|new|5|to
+
+-CASE SetMultiLabelPropertiesFromStruct
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT64)
+---- ok
+-STATEMENT CREATE NODE TABLE Tag(name STRING PRIMARY KEY, title STRING)
+---- ok
+-STATEMENT CREATE (:Doc {filename: 'a', count: 1}), (:Tag {name: 't'})
+---- ok
+-STATEMENT MATCH (n:Doc:Tag) SET n += {title: 'both', count: 9}
+---- ok
+-STATEMENT MATCH (n:Doc) RETURN n.title, n.count
+---- 1
+both|9
+-STATEMENT MATCH (n:Tag) RETURN n.title
+---- 1
+both
+
+-CASE MergeActionsFromStruct
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT64)
+---- ok
+-STATEMENT MERGE (n:Doc {filename: 'a'}) ON CREATE SET n += {title: 'created', count: 1} ON MATCH SET n += {title: 'matched'} RETURN n.title, n.count
+---- 1
+created|1
+-STATEMENT MERGE (n:Doc {filename: 'a'}) ON CREATE SET n += {title: 'created', count: 1} ON MATCH SET n += {title: 'matched'}, n.count = n.count + 1 RETURN n.title, n.count
+---- 1
+matched|2
+-STATEMENT MERGE (n:Doc {filename: 'a'}) ON MATCH SET n = {rowid: 1}
+---- error
+Binder exception: Cannot set expression n.rowid with type SCALAR_FUNCTION. Expect node or rel property.
+-STATEMENT MERGE (n:Doc {filename: 'a'}) ON CREATE SET n += {rowid: 1}
+---- error
+Binder exception: Cannot set expression n.rowid with type SCALAR_FUNCTION. Expect node or rel property.
+
+-CASE SetPropertiesFromStructErrors
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT64)
+---- ok
+-STATEMENT CREATE (:Doc {filename: 'a', title: 'old', count: 1})
+---- ok
+-STATEMENT MATCH (n:Doc) SET n += {title: 'x', bogus: 1}
+---- error
+Binder exception: Cannot find property bogus for n.
+-STATEMENT MATCH (n:Doc) SET n += {filename: 'b'}
+---- error
+Binder exception: Cannot set property filename in table Doc because it is used as primary key. Try delete and then insert.
+-STATEMENT MATCH (n:Doc) SET n += {rowid: 5}
+---- error
+Binder exception: Cannot set expression n.rowid with type SCALAR_FUNCTION. Expect node or rel property.
+-STATEMENT MATCH (n:Doc) SET n += {_id: 5}
+---- error
+Binder exception: _id is reserved for system usage. External access is not allowed.
+-STATEMENT WITH {title: 'x', bogus: 1} AS s MATCH (n:Doc) SET n += s
+---- error
+Binder exception: Cannot find property bogus for n.
+-STATEMENT WITH {filename: 'b'} AS s MATCH (n:Doc) SET n += s
+---- error
+Binder exception: Cannot set property filename in table Doc because it is used as primary key. Try delete and then insert.
+-STATEMENT WITH {rowid: 5} AS s MATCH (n:Doc) SET n += s
+---- error
+Binder exception: Cannot set expression n.rowid with type SCALAR_FUNCTION. Expect node or rel property.
+-STATEMENT WITH {_id: 5} AS s MATCH (n:Doc) SET n += s
+---- error
+Binder exception: _id is reserved for system usage. External access is not allowed.
+-STATEMENT MATCH (n:Doc) SET n += 5
+---- error
+Binder exception: Cannot set properties of n from expression 5 with data type INT64. Expect STRUCT.
+-STATEMENT MATCH (n:Doc) SET n += map(['title'], ['m'])
+---- error
+Binder exception: Cannot set properties of n from expression MAP(LIST_CREATION(title),LIST_CREATION(m)) with data type MAP(STRING, STRING). Expect STRUCT.
+-STATEMENT MATCH (n:Doc) WITH n.title AS t SET t += {title: 'x'}
+---- error
+Binder exception: Cannot set expression t with type PROPERTY. Expect node or rel pattern.
+-STATEMENT MATCH (n:Doc) RETURN n.title, n.count
+---- 1
+old|1
