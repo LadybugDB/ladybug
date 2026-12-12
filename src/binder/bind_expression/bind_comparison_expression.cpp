@@ -68,6 +68,7 @@ std::shared_ptr<Expression> ExpressionBinder::bindComparisonExpression(
     if (combinedType.getLogicalTypeID() == LogicalTypeID::ANY) {
         combinedType = LogicalType(LogicalTypeID::INT8);
     }
+    combinedType = LogicalTypeUtils::purgeAny(combinedType, LogicalType::STRING());
     std::vector<LogicalType> childrenTypes;
     for (auto i = 0u; i < children.size(); i++) {
         childrenTypes.push_back(combinedType.copy());

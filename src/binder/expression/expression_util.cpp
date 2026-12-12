@@ -453,6 +453,12 @@ bool ExpressionUtil::isUntypedFieldRead(const Expression& expr) {
     return isFieldOfStruct(expr) && expr.getDataType().containsAny() && readsRetypeableValue(expr);
 }
 
+bool ExpressionUtil::hasUntypedParts(const Expression& expr) {
+    const auto& type = expr.getDataType();
+    return type.getLogicalTypeID() != LogicalTypeID::ANY && type.containsAny() &&
+           readsRetypeableValue(expr);
+}
+
 void ExpressionUtil::typeUntypedParts(Expression& expr) {
     if (!expr.getDataType().containsAny() || !readsRetypeableValue(expr)) {
         return;
