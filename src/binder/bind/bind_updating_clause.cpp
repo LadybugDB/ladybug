@@ -94,14 +94,39 @@ static expression_vector getColumnDataExprs(QueryGraphCollection& collection) {
     return exprs;
 }
 
+static std::vector<std::shared_ptr<RelExpression>> getSelfLoopRels(
+    const QueryGraphCollection& collection) {
+    std::vector<std::shared_ptr<RelExpression>> rels;
+    for (auto& rel : collection.getQueryRels()) {
+        if (rel->isSelfLoop()) {
+            rels.push_back(rel);
+        }
+    }
+    return rels;
+}
+
+// Puts the node itself back as the end node of each self-loop rel after
+// Binder::rewriteMatchPattern, and returns the copies the match needs.
+static std::vector<BoundMergeClause::SelfLoopRel> takeMatchEndNodes(
+    const std::vector<std::shared_ptr<RelExpression>>& selfLoopRels) {
+    std::vector<BoundMergeClause::SelfLoopRel> result;
+    for (auto& rel : selfLoopRels) {
+        result.push_back({rel, rel->getDstNode()});
+        rel->setDstNode(rel->getSrcNode());
+    }
+    return result;
+}
+
 std::unique_ptr<BoundUpdatingClause> Binder::bindMergeClause(const UpdatingClause& updatingClause) {
     auto& mergeClause = updatingClause.constCast<MergeClause>();
     auto patternsScope = populatePatternsScope(scope);
     // bindGraphPattern will update scope.
     auto boundGraphPattern = bindGraphPattern(mergeClause.getPatternElementsRef());
     auto columnDataExprs = getColumnDataExprs(boundGraphPattern.queryGraphCollection);
+    auto selfLoopRels = getSelfLoopRels(boundGraphPattern.queryGraphCollection);
     // Rewrite key value pairs in MATCH clause as predicate
     rewriteMatchPattern(boundGraphPattern);
+    auto matchEndNodes = takeMatchEndNodes(selfLoopRels);
     auto existenceMark =
         expressionBinder.createVariableExpression(LogicalType::BOOL(), std::string("__existence"));
     auto distinctMark =
@@ -111,6 +136,7 @@ std::unique_ptr<BoundUpdatingClause> Binder::bindMergeClause(const UpdatingClaus
         std::make_unique<BoundMergeClause>(columnDataExprs, std::move(existenceMark),
             std::move(distinctMark), std::move(boundGraphPattern.queryGraphCollection),
             std::move(boundGraphPattern.where), std::move(createInfos));
+    boundMergeClause->setSelfLoopRels(std::move(matchEndNodes));
     if (mergeClause.hasOnMatchSetItems()) {
         for (auto& [lhs, rhs] : mergeClause.getOnMatchSetItemsRef()) {
             auto setPropertyInfo = bindSetPropertyInfo(lhs.get(), rhs.get());
