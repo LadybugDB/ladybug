@@ -162,6 +162,8 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapScanNodeTable(
             auto& nodeTable = tableInfos[0].table->cast<storage::NodeTable>();
             if (auto* pkIndex = nodeTable.tryGetPrimaryKeyIndex()) {
                 indexType = pkIndex->getIndexInfo().indexType;
+            } else if (nodeTable.canUseInMemPKIndex()) {
+                indexType = "IN_MEM_HASH";
             }
         }
         auto printInfo = std::make_unique<PrimaryKeyScanPrintInfo>(scan.getProperties(), keyString,

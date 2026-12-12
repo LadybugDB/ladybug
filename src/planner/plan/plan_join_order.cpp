@@ -1128,7 +1128,7 @@ bool Planner::tryPlanLookupJoin(const SubqueryGraph& innerSubgraph, const Logica
     }
     auto* table =
         storage::StorageManager::tryGetNativeNodeTable(*clientContext, *joinNode->getEntry(0));
-    if (table == nullptr || table->tryGetPrimaryKeyIndex() == nullptr) {
+    if (table == nullptr || !table->hasUsablePrimaryKeyIndex()) {
         return false;
     }
     auto key = joinNode->getInternalID();

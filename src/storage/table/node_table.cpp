@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include <typeinfo>
 
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
@@ -61,6 +62,9 @@ void NodeTableVersionRecordHandler::applyFuncToChunkedGroups(version_record_hand
     transaction_t commitTS) const {
     table->getNodeGroupNoLock(nodeGroupIdx)
         ->applyFuncToChunkedGroups(func, startRow, numRows, commitTS);
+    if (commitTS != INVALID_TRANSACTION) {
+        table->invalidateInMemPKIndex(commitTS);
+    }
 }
 
 void NodeTableVersionRecordHandler::rollbackInsert(main::ClientContext* context,
@@ -846,8 +850,10 @@ std::pair<offset_t, offset_t> NodeTable::appendToLastNodeGroup(Transaction* tran
     const std::vector<column_id_t>& columnIDs, InMemChunkedNodeGroup& chunkedGroup,
     PageAllocator& pageAllocator) {
     setHasChanges();
-    return nodeGroups->appendToLastNodeGroupAndFlushWhenFull(transaction, columnIDs, chunkedGroup,
-        pageAllocator);
+    auto res = nodeGroups->appendToLastNodeGroupAndFlushWhenFull(transaction, columnIDs,
+        chunkedGroup, pageAllocator);
+    invalidateInMemPKIndex();
+    return res;
 }
 
 DataChunk NodeTable::constructDataChunkForColumns(const std::vector<column_id_t>& columnIDs) const {
@@ -941,6 +947,7 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
 
     // 4. Clear local table.
     localTable->clear(*MemoryManager::Get(*context));
+    invalidateInMemPKIndex(transaction->getCommitTS());
 }
 
 visible_func NodeTable::getVisibleFunc(const Transaction* transaction) const {
@@ -1001,6 +1008,7 @@ bool NodeTable::checkpoint(main::ClientContext* context, TableCatalogEntry* tabl
         memoryManager, snapshotTxn};
     state.retentionHorizon = retentionHorizon;
     nodeGroups->checkpoint(*memoryManager, state);
+    invalidateInMemPKIndex();
     for (auto& index : indexes) {
         // TODO: The hash index checkpoint currently operates on live index state rather than
         // a snapshotTxn view. This is a pre-existing limitation; threading snapshotTxn through
@@ -1042,7 +1050,9 @@ void NodeTable::rollbackPKIndexInsert(main::ClientContext* context, row_idx_t st
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
 bool NodeTable::rollbackGroupCollectionInsert(node_group_idx_t nodeGroupIdx, row_idx_t startRow,
     row_idx_t numRows) {
-    return nodeGroups->rollbackInsert(nodeGroupIdx, startRow, numRows);
+    auto res = nodeGroups->rollbackInsert(nodeGroupIdx, startRow, numRows);
+    invalidateInMemPKIndex();
+    return res;
 }
 
 void NodeTable::rollbackCheckpoint() {
@@ -1239,6 +1249,63 @@ Index* NodeTable::tryGetPrimaryKeyIndex() const {
     return nullptr;
 }
 
+bool NodeTable::canUseInMemPKIndex() const {
+    return storageManager != nullptr && storageManager->inMemoryHashIndexEnabled() &&
+           typeid(*this) == typeid(NodeTable);
+}
+
+bool NodeTable::hasUsablePrimaryKeyIndex() const {
+    return tryGetPrimaryKeyIndex() != nullptr || canUseInMemPKIndex();
+}
+
+void NodeTable::invalidateInMemPKIndex(transaction_t commitTS) const {
+    if (commitTS != INVALID_TRANSACTION && commitTS != 0) {
+        auto prev = inMemPKLastMutationCommitTS.load(std::memory_order_relaxed);
+        while (prev < commitTS && !inMemPKLastMutationCommitTS.compare_exchange_weak(prev, commitTS,
+                                      std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+    }
+    inMemPKMutationVersion.fetch_add(1, std::memory_order_acq_rel);
+    std::unique_lock lck{inMemPKIndexMtx};
+    inMemPKIndex.reset();
+}
+
+std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transaction* transaction,
+    main::ClientContext* clientContext) const {
+    if (!canUseInMemPKIndex() || transaction == nullptr) {
+        return nullptr;
+    }
+    const auto lastCommitTS = inMemPKLastMutationCommitTS.load(std::memory_order_acquire);
+    if (transaction->getType() != TransactionType::DUMMY &&
+        transaction->getStartTS() < lastCommitTS) {
+        return nullptr;
+    }
+    const auto version = inMemPKMutationVersion.load(std::memory_order_acquire);
+    {
+        std::shared_lock lck{inMemPKIndexMtx};
+        if (inMemPKIndex != nullptr && inMemPKIndex->getMutationVersion() == version) {
+            return inMemPKIndex;
+        }
+    }
+    std::lock_guard buildLock{inMemPKBuildMtx};
+    const auto versionBeforeBuild = inMemPKMutationVersion.load(std::memory_order_acquire);
+    {
+        std::shared_lock lck{inMemPKIndexMtx};
+        if (inMemPKIndex != nullptr && inMemPKIndex->getMutationVersion() == versionBeforeBuild) {
+            return inMemPKIndex;
+        }
+    }
+    auto* ctx = clientContext != nullptr ? clientContext : transaction->getClientContext();
+    auto built = InMemPKHashIndex::build(*this, memoryManager, transaction, ctx, versionBeforeBuild,
+        transaction->getStartTS());
+    if (inMemPKMutationVersion.load(std::memory_order_acquire) == versionBeforeBuild) {
+        std::unique_lock lck{inMemPKIndexMtx};
+        if (inMemPKMutationVersion.load(std::memory_order_acquire) == versionBeforeBuild) {
+            inMemPKIndex = built;
+        }
+    }
+    return built;
+}
+
 NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(
     const transaction::Transaction* transaction) const {
     PKLookupTarget target;
@@ -1253,8 +1320,11 @@ NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(
     for (auto& indexHolder : indexes) {
         if (indexHolder.isLoaded() && indexHolder.getIndex()->isPrimary()) {
             target.pkIndex = indexHolder.getIndex();
-            break;
+            return target;
         }
+    }
+    if (canUseInMemPKIndex()) {
+        target.inMemPKIndex = getOrBuildInMemPKIndex(transaction);
     }
     return target;
 }
@@ -1336,6 +1406,18 @@ bool NodeTable::lookupPKImpl(const Transaction* transaction, const PKLookupTarge
         // pointers keeps it in the function's inline buffer, with no heap allocation per probe.
         const std::pair probeState{transaction, target};
         return target->pkIndex->lookupPrimaryKey(transaction, keyVector, vectorPos, result,
+            [this, &probeState](offset_t offset) {
+                return isRowVisible(probeState.first, offset, probeState.second,
+                    true /* missingRowIsCorruptIndex */);
+            });
+    }
+    if (target->inMemPKIndex != nullptr) {
+        if (!nativeBatch) {
+            return target->inMemPKIndex->lookup(keyVector, vectorPos, result,
+                [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
+        }
+        const std::pair probeState{transaction, target};
+        return target->inMemPKIndex->lookup(keyVector, vectorPos, result,
             [this, &probeState](offset_t offset) {
                 return isRowVisible(probeState.first, offset, probeState.second,
                     true /* missingRowIsCorruptIndex */);
@@ -1625,6 +1707,7 @@ void NodeTable::addIndex(std::unique_ptr<Index> index) {
         }
     }
     indexes.push_back(IndexHolder{std::move(index)});
+    invalidateInMemPKIndex();
     setHasChanges();
 }
 
@@ -1637,6 +1720,7 @@ void NodeTable::buildIndexAndAdd(main::ClientContext* context, std::unique_ptr<I
         getVisibleFunc(transaction::Transaction::Get(*context))};
     scanIndexColumns(context, indexInserter, *nodeGroups, queryID);
     indexes.push_back(IndexHolder{std::move(index)});
+    invalidateInMemPKIndex();
     setHasChanges();
 }
 
@@ -1653,6 +1737,7 @@ void NodeTable::dropIndex(const std::string& name) {
             // persisted ownedPageRanges — see IndexHolder::reclaimStorage.
             droppedIndexes.push_back(std::move(*it));
             indexes.erase(it);
+            invalidateInMemPKIndex();
             setHasChanges();
             return;
         }

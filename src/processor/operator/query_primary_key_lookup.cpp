@@ -28,6 +28,16 @@ std::string QueryPrimaryKeyLookupPrintInfo::toString() const {
     return result;
 }
 
+void QueryPrimaryKeyLookup::initGlobalStateInternal(ExecutionContext* context) {
+    if (tables.size() == 1) {
+        auto* table = tables[0];
+        if (table->tryGetPrimaryKeyIndex() == nullptr && table->canUseInMemPKIndex()) {
+            auto* transaction = transaction::Transaction::Get(*context->clientContext);
+            table->getOrBuildInMemPKIndex(transaction, context->clientContext);
+        }
+    }
+}
+
 void QueryPrimaryKeyLookup::initLocalStateInternal(ResultSet* resultSet,
     ExecutionContext* context) {
     nodeIDVector = resultSet->getValueVector(opInfo.nodeIDPos).get();

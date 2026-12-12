@@ -36,6 +36,21 @@ void setDefaultHashIndexEnabledOnStorageManagers(ClientContext* context, bool en
     }
 }
 
+void setInMemoryHashIndexEnabledOnStorageManagers(ClientContext* context, bool enabled) {
+    context->getDatabase()->getStorageManager()->setInMemoryHashIndexEnabled(enabled);
+    auto* databaseManager = context->getDatabase()->getDatabaseManager();
+    for (auto* graphCatalog : databaseManager->getGraphs()) {
+        if (auto* storageManager = graphCatalog->getStorageManager()) {
+            storageManager->setInMemoryHashIndexEnabled(enabled);
+        }
+    }
+    for (auto* attachedDatabase : databaseManager->getAttachedDatabases()) {
+        if (auto* attachedLbugDatabase = dynamic_cast<AttachedLbugDatabase*>(attachedDatabase)) {
+            attachedLbugDatabase->getStorageManager()->setInMemoryHashIndexEnabled(enabled);
+        }
+    }
+}
+
 // The INT64 settings below are stored unsigned; a value that doesn't fit would wrap.
 template<typename T>
 T toUnsignedSetting(const char* name, const common::Value& parameter) {
@@ -236,6 +251,18 @@ void EnableDefaultHashIndexSetting::setContext(ClientContext* context,
 
 common::Value EnableDefaultHashIndexSetting::getSetting(const ClientContext* context) {
     return common::Value(context->getDBConfig()->enableDefaultHashIndex);
+}
+
+void EnableInMemoryHashIndexSetting::setContext(ClientContext* context,
+    const common::Value& parameter) {
+    parameter.validateType(inputType);
+    const auto enabled = parameter.getValue<bool>();
+    context->getDBConfigUnsafe()->enableInMemoryHashIndex = enabled;
+    setInMemoryHashIndexEnabledOnStorageManagers(context, enabled);
+}
+
+common::Value EnableInMemoryHashIndexSetting::getSetting(const ClientContext* context) {
+    return common::Value(context->getDBConfig()->enableInMemoryHashIndex);
 }
 
 void EnableOptimizerSetting::setContext(ClientContext* context, const common::Value& parameter) {
