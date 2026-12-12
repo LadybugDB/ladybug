@@ -295,3 +295,44 @@ True|True|3
 -STATEMENT MATCH (x:ps {id: 6}) RETURN x.s IS NULL, x.s.a IS NULL, x.s.t.n IS NULL
 ---- 1
 True|True|True
+
+-CASE StructLiteralWithNullFields
+-STATEMENT RETURN [{count: 5}, {count: NULL}], typeof([{count: 5}, {count: NULL}]);
+---- 1
+[{count: 5},{count: }]|STRUCT(count INT64)[]
+-STATEMENT RETURN [{count: NULL}, {count: 5}, {count: 7}];
+---- 1
+[{count: },{count: 5},{count: 7}]
+-STATEMENT RETURN CASE WHEN false THEN {count: 5} ELSE {count: NULL} END;
+---- 1
+{count: }
+-STATEMENT RETURN CASE WHEN true THEN {count: 5} ELSE {count: NULL} END;
+---- 1
+{count: 5}
+-STATEMENT RETURN [{a: 1.5, b: NULL}, {a: NULL, b: 'x'}], typeof([{a: 1.5, b: NULL}, {a: NULL, b: 'x'}]);
+---- 1
+[{a: 1.500000, b: },{a: , b: x}]|STRUCT(a DOUBLE, b STRING)[]
+-STATEMENT RETURN [{a: {b: NULL}}, {a: {b: date('2020-01-01')}}];
+---- 1
+[{a: {b: }},{a: {b: 2020-01-01}}]
+-STATEMENT RETURN [{a: [NULL]}, {a: [date('2020-01-01')]}], typeof([{a: [NULL]}, {a: [date('2020-01-01')]}]);
+---- 1
+[{a: []},{a: [2020-01-01]}]|STRUCT(a DATE[])[]
+-STATEMENT RETURN [{a: 5}, {A: NULL}];
+---- 1
+[{a: 5},{a: }]
+-STATEMENT RETURN [{a: 5}, {b: NULL}];
+---- error
+Binder exception: Expression STRUCT_PACK() has data type STRUCT(b STRING) but expected STRUCT(a INT64). Implicit cast is not supported.
+-STATEMENT RETURN [{a: 5, b: 1}, {b: NULL, a: 7}];
+---- error
+Binder exception: Expression STRUCT_PACK(,7) has data type STRUCT(b STRING, a INT64) but expected STRUCT(a INT64, b INT64). Implicit cast is not supported.
+-STATEMENT RETURN [{a: 5}, {a: NULL, b: NULL}];
+---- error
+Binder exception: Expression STRUCT_PACK(,) has data type STRUCT(a STRING, b STRING) but expected STRUCT(a INT64). Implicit cast is not supported.
+-STATEMENT RETURN [{a: CAST([1,2] AS INT64[2]), b: NULL}, {a: CAST([3,4] AS INT64[2]), b: 1}];
+---- 1
+[{a: [1,2], b: },{a: [3,4], b: 1}]
+-STATEMENT RETURN [{a: CAST([1,2] AS INT64[2]), b: NULL}, {a: CAST([1,2,3] AS INT64[3]), b: 1}];
+---- error
+Binder exception: Expression STRUCT_PACK(CAST(LIST_CREATION(1,2), INT64[2]),) has data type STRUCT(a INT64[2], b STRING) but expected STRUCT(a INT64[], b INT64). Implicit cast is not supported.

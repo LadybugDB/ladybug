@@ -352,6 +352,10 @@ static bool compatible(const Value& value, const LogicalType& targetType) {
         return true;
     }
     case LogicalTypeID::ARRAY: {
+        if (ArrayType::getNumElements(value.getDataType()) !=
+            ArrayType::getNumElements(targetType)) {
+            return false;
+        }
         if (!value.hasNoneNullChildren()) { // Empty array free to change.
             return true;
         }
@@ -375,6 +379,20 @@ static bool compatible(const Value& value, const LogicalType& targetType) {
             auto key = NestedVal::getChildVal(childVal, 0);
             auto val = NestedVal::getChildVal(childVal, 1);
             if (!compatible(*key, keyType) || !compatible(*val, valType)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case LogicalTypeID::STRUCT: {
+        if (NestedVal::getChildrenSize(&value) != StructType::getNumFields(targetType)) {
+            return false;
+        }
+        for (auto i = 0u; i < NestedVal::getChildrenSize(&value); ++i) {
+            const auto& fieldName = StructType::getField(value.getDataType(), i).getName();
+            if (StructType::getFieldIdx(targetType, fieldName) != i ||
+                !compatible(*NestedVal::getChildVal(&value, i),
+                    StructType::getField(targetType, i).getType())) {
                 return false;
             }
         }
