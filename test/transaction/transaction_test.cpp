@@ -1608,6 +1608,10 @@ TEST_F(DropUnderReaderTest, ScanDuringDropAndCheckpoint) {
             ++numWrongResults;
         }
     };
+    // Prepared before the first DROP: a statement prepared after it fails and never scans.
+    lbug::main::Connection preparedReader{database.get()};
+    const auto statement = preparedReader.prepare(scanQuery);
+    ASSERT_TRUE(statement->isSuccess()) << statement->getErrorMessage();
     std::thread queryThread{[&] {
         lbug::main::Connection reader{database.get()};
         while (!stop) {
@@ -1615,10 +1619,8 @@ TEST_F(DropUnderReaderTest, ScanDuringDropAndCheckpoint) {
         }
     }};
     std::thread preparedThread{[&] {
-        lbug::main::Connection reader{database.get()};
-        const auto statement = reader.prepare(scanQuery);
         while (!stop) {
-            check(*reader.execute(statement.get()), numPreparedScans);
+            check(*preparedReader.execute(statement.get()), numPreparedScans);
         }
     }};
     for (auto i = 0; i < 20 && !HasFatalFailure(); i++) {
