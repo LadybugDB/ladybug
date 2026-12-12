@@ -438,7 +438,8 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
             return result;
         }
     }
-    // rebind
+    // Rebind. prepareNoLock leaves its auto transaction open and executeNoLock runs in it, so the
+    // plan runs in the transaction that bound it and a later DROP cannot free what it scans.
     auto [newPreparedStatement, newCachedStatement] =
         prepareNoLock(cachedStatement->parsedStatement, false /*shouldCommitNewTransaction*/,
             preparedStatement->parameterMap);
