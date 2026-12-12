@@ -237,7 +237,7 @@ public:
 
     uint64_t size() const {
         uint64_t result = 0;
-        for (auto [_, map] : mapPerTable) {
+        for (const auto& [_, map] : mapPerTable) {
             result += map.size();
         }
         return result;

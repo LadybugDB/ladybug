@@ -1,0 +1,59 @@
+-DATASET CSV empty
+
+--
+
+# Reduced version of #1834. The unit tests assert that these frontiers stay sparse;
+# this test checks path multiplicities against forced dense execution as well.
+-CASE SparseFrontierDensity
+-STATEMENT CALL timeout=60000;
+---- ok
+-STATEMENT CALL threads=1;
+---- ok
+-STATEMENT CALL sparse_frontier_threshold=1000;
+---- ok
+-STATEMENT CREATE NODE TABLE V(id INT64, target BOOL, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM V TO V);
+---- ok
+-STATEMENT UNWIND range(0,29) AS i CREATE (:V {id:i, target:(i=29)});
+---- ok
+-STATEMENT UNWIND range(10001,10971) AS i CREATE (:V {id:i, target:false});
+---- ok
+-STATEMENT UNWIND range(100000,199999) AS i CREATE (:V {id:i, target:false});
+---- ok
+-STATEMENT MATCH (a:V),(b:V) WHERE a.id>=1 AND a.id<29 AND b.id=a.id+1 CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (m:V),(b:V {id:1}) WHERE m.id>=10001 AND m.id<=10971 CREATE (m)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:V {id:0}),(m:V) WHERE m.id>=1 AND m.id<=29 OR m.id>=10001 AND m.id<=10971 CREATE (a)-[:R]->(m);
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (a:V {id:0})-[r:R*1..30]->(b:V) WHERE b.target RETURN count(*) AS n;
+---- 1
+1000
+-STATEMENT MATCH (a:V {id:0}),(h:V {id:1}) CREATE (a)-[:R]->(:V {id:10972, target:false})-[:R]->(h);
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (a:V {id:0})-[r:R*1..30]->(b:V) WHERE b.target RETURN count(*) AS n;
+---- 1
+1001
+-STATEMENT CALL sparse_frontier_threshold=0;
+---- ok
+-STATEMENT MATCH (a:V {id:0})-[r:R*1..30]->(b:V) WHERE b.target RETURN count(*) AS n;
+---- 1
+1001
+-STATEMENT CALL threads=4;
+---- ok
+-STATEMENT MATCH (a:V {id:0})-[r:R*1..30]->(b:V) WHERE b.target RETURN count(*) AS n;
+---- 1
+1001
+-STATEMENT CALL sparse_frontier_threshold=1000;
+---- ok
+-STATEMENT MATCH (a:V {id:0})-[r:R*1..30]->(b:V) WHERE b.target RETURN count(*) AS n;
+---- 1
+1001
+-STATEMENT MATCH (b:V)<-[r:R*1..30]-(a:V {id:0}) WHERE b.target RETURN count(*) AS n;
+---- 1
+1001
