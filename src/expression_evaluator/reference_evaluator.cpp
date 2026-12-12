@@ -12,9 +12,12 @@ inline static bool isTrue(ValueVector& vector, uint64_t pos) {
 }
 
 bool ReferenceExpressionEvaluator::selectInternal(SelectionVector& selVector) {
+    auto& resultSelVector = resultVector->state->getSelVector();
+    if (resultVector->state->isFlat()) {
+        return isTrue(*resultVector, resultSelVector[0]);
+    }
     uint64_t numSelectedValues = 0;
     auto selectedBuffer = selVector.getMutableBuffer();
-    auto& resultSelVector = resultVector->state->getSelVector();
     if (resultSelVector.isUnfiltered()) {
         for (auto i = 0u; i < resultSelVector.getSelSize(); i++) {
             selectedBuffer[numSelectedValues] = i;

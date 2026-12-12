@@ -104,17 +104,23 @@ private:
         auto& inputSelVector = input.state->getSelVector();
         auto internalIDsVector = getInternalIDsVector(listVector, fieldIdx);
         std::unordered_set<common::nodeID_t, InternalIDHasher> internalIDSet;
+        auto isSelected = [&](common::sel_t pos) {
+            if (input.isNull(pos)) {
+                return false;
+            }
+            auto& listEntry = listVector.getValue<common::list_entry_t>(pos);
+            return isAllInternalIDDistinct(internalIDsVector, listEntry.offset, listEntry.size,
+                internalIDSet);
+        };
+        if (input.state->isFlat()) {
+            return isSelected(inputSelVector[0]);
+        }
         auto numSelectedValues = 0u;
         auto buffer = selectionVector.getMutableBuffer();
         for (auto i = 0u; i < inputSelVector.getSelSize(); ++i) {
             auto pos = inputSelVector[i];
-            if (input.isNull(pos)) {
-                continue;
-            }
-            auto& listEntry = listVector.getValue<common::list_entry_t>(pos);
             buffer[numSelectedValues] = pos;
-            numSelectedValues += isAllInternalIDDistinct(internalIDsVector, listEntry.offset,
-                listEntry.size, internalIDSet);
+            numSelectedValues += isSelected(pos);
         }
         selectionVector.setSelSize(numSelectedValues);
         return numSelectedValues > 0;

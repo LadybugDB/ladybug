@@ -57,6 +57,23 @@ public:
     // - a nextVal() function for serial column
     virtual void evaluate(common::sel_t count);
 
+    // Selects the rows on which this boolean expression is true; NULL is not selected. Contract
+    // for every selectInternal and scalar selectFunc (docs/selection_vectors.md):
+    // - The caller passes the selection of the state it filters (Filter, recursive rel
+    //   predicates), which a write compacts in place, or a scratch buffer (a CASE WHEN).
+    //   selVector is output-only: implementations never read its size or positions.
+    // - Rows come from the selection of an unflat operand's own state. A flat operand is read at
+    //   its own state's position getSelVector()[0], which need not be 0.
+    // - If every operand is flat at run time: return the boolean and leave selVector untouched,
+    //   since a flat operand's position says nothing about the caller's rows. On false the
+    //   caller drops all of its rows.
+    // - Otherwise write the selected positions (ascending, drawn from the operands' selection)
+    //   to selVector's buffer and set its size. On false the size is 0; select enforces that
+    //   for every implementation whose result state is unflat.
+    // A flat result state means that every operand is flat: the chunk of a group the plan treats
+    // as flat is assumed flat at run time whenever select reads it. shouldSetSelVectorToFiltered
+    // switches an unfiltered selVector to its buffer; for a flat result select first copies the
+    // current positions there, since the callee leaves the buffer unwritten.
     bool select(common::SelectionVector& selVector, bool shouldSetSelVectorToFiltered);
 
     virtual std::unique_ptr<ExpressionEvaluator> copy() = 0;

@@ -49,11 +49,32 @@ void ExpressionEvaluator::evaluate(common::sel_t) {
 
 bool ExpressionEvaluator::select(common::SelectionVector& selVector,
     bool shouldSetSelVectorToFiltered) {
-    bool ret = selectInternal(selVector);
+    if (resultVector->state->isFlat()) {
+        // A flat result leaves selVector unwritten, so a switch to its buffer would expose
+        // positions left from an earlier batch. Switch with a copy of the current positions.
+        if (shouldSetSelVectorToFiltered && selVector.isUnfiltered()) {
+            selVector.makeDynamic();
+        }
+        RUNTIME_CHECK(const auto sizeBefore = selVector.getSelSize());
+        RUNTIME_CHECK(const auto firstPosBefore = sizeBefore > 0 ? selVector[0] : 0);
+        const bool selected = selectInternal(selVector);
+        DASSERT(!selected || (selVector.getSelSize() == sizeBefore &&
+                                 (sizeBefore == 0 || selVector[0] == firstPosBefore)));
+        return selected;
+    }
+    RUNTIME_CHECK(const auto resultSizeBefore = resultVector->state->getSelVector().getSelSize());
+    const bool selected = selectInternal(selVector);
+    // Some implementations return false without writing selVector, and callers may keep using
+    // it after a false return.
+    if (!selected) {
+        selVector.setSelSize(0);
+    }
     if (shouldSetSelVectorToFiltered && selVector.isUnfiltered()) {
         selVector.setToFiltered();
     }
-    return ret;
+    DASSERT(
+        !selected || (selVector.getSelSize() > 0 && selVector.getSelSize() <= resultSizeBefore));
+    return selected;
 }
 
 } // namespace evaluator
