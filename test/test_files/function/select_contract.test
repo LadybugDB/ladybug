@@ -1,0 +1,324 @@
+-DATASET CSV empty
+
+--
+
+# A select over a flat operand must return the boolean without writing the caller's selection:
+# here the operand is a value computed by CASE or coalesce (position 0 of a private state), or the
+# select root is a flat CASE, while the filtered chunk is flattened at another row.
+# Edges: A->B, B->C, A->C, C->A.
+-CASE PathSelectOverFlatOperand
+-STATEMENT CREATE NODE TABLE N(id STRING, g BOOL, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE L(FROM N TO N);
+---- ok
+-STATEMENT CREATE (:N {id: 'A', g: true}), (:N {id: 'B', g: false}), (:N {id: 'C', g: true});
+---- ok
+-STATEMENT MATCH (a:N {id: 'A'}), (b:N {id: 'B'}) CREATE (a)-[:L]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id: 'B'}), (b:N {id: 'C'}) CREATE (a)-[:L]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id: 'A'}), (b:N {id: 'C'}) CREATE (a)-[:L]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id: 'C'}), (b:N {id: 'A'}) CREATE (a)-[:L]->(b);
+---- ok
+-LOG IsAcyclicOverCase
+-STATEMENT MATCH p0 = (a:N)-[:L*0..2]->(b:N) WITH b AS fr, p0 AS p0 MATCH (fr:N)-[:L]->(c:N) WHERE is_acyclic(CASE WHEN fr.g THEN p0 ELSE p0 END) RETURN cast(properties(nodes(p0), 'id') AS STRING) AS ns, c.id;
+---- 13
+[A,B,C]|A
+[A,B]|C
+[A,C]|A
+[A]|B
+[A]|C
+[B,C,A]|B
+[B,C,A]|C
+[B,C]|A
+[B]|C
+[C,A,B]|C
+[C,A]|B
+[C,A]|C
+[C]|A
+-LOG IsAcyclicOverCaseSecondPath
+-STATEMENT MATCH p0 = (a:N)-[:L*0..2]->(b:N) WITH a AS a, b AS fr, p0 AS p0 MATCH p1 = (fr:N)-[:L*1..2]->(c:N) WHERE is_acyclic(CASE WHEN fr.g THEN p0 ELSE p0 END) RETURN cast(properties(nodes(p0), 'id') AS STRING) AS ns, cast(properties(nodes(p1), 'id') AS STRING) AS ns1;
+---- 30
+[A,B,C]|[C,A,B]
+[A,B,C]|[C,A,C]
+[A,B,C]|[C,A]
+[A,B]|[B,C,A]
+[A,B]|[B,C]
+[A,C]|[C,A,B]
+[A,C]|[C,A,C]
+[A,C]|[C,A]
+[A]|[A,B,C]
+[A]|[A,B]
+[A]|[A,C,A]
+[A]|[A,C]
+[B,C,A]|[A,B,C]
+[B,C,A]|[A,B]
+[B,C,A]|[A,C,A]
+[B,C,A]|[A,C]
+[B,C]|[C,A,B]
+[B,C]|[C,A,C]
+[B,C]|[C,A]
+[B]|[B,C,A]
+[B]|[B,C]
+[C,A,B]|[B,C,A]
+[C,A,B]|[B,C]
+[C,A]|[A,B,C]
+[C,A]|[A,B]
+[C,A]|[A,C,A]
+[C,A]|[A,C]
+[C]|[C,A,B]
+[C]|[C,A,C]
+[C]|[C,A]
+-LOG FlatCaseAsFilterRootSecondPath
+-STATEMENT MATCH p0 = (a:N)-[:L*0..2]->(b:N) WITH a AS a, b AS fr, p0 AS p0 MATCH p1 = (fr:N)-[:L*1..2]->(c:N) WHERE CASE WHEN fr.g THEN is_acyclic(p0) ELSE is_acyclic(p0) END RETURN cast(properties(nodes(p0), 'id') AS STRING) AS ns, cast(properties(nodes(p1), 'id') AS STRING) AS ns1;
+---- 30
+[A,B,C]|[C,A,B]
+[A,B,C]|[C,A,C]
+[A,B,C]|[C,A]
+[A,B]|[B,C,A]
+[A,B]|[B,C]
+[A,C]|[C,A,B]
+[A,C]|[C,A,C]
+[A,C]|[C,A]
+[A]|[A,B,C]
+[A]|[A,B]
+[A]|[A,C,A]
+[A]|[A,C]
+[B,C,A]|[A,B,C]
+[B,C,A]|[A,B]
+[B,C,A]|[A,C,A]
+[B,C,A]|[A,C]
+[B,C]|[C,A,B]
+[B,C]|[C,A,C]
+[B,C]|[C,A]
+[B]|[B,C,A]
+[B]|[B,C]
+[C,A,B]|[B,C,A]
+[C,A,B]|[B,C]
+[C,A]|[A,B,C]
+[C,A]|[A,B]
+[C,A]|[A,C,A]
+[C,A]|[A,C]
+[C]|[C,A,B]
+[C]|[C,A,C]
+[C]|[C,A]
+-LOG IsAcyclicOverCaseWithNullBranch
+-STATEMENT MATCH p0 = (a:N)-[:L*0..2]->(b:N) WITH a AS a, b AS fr, p0 AS p0 MATCH p1 = (fr:N)-[:L*1..2]->(c:N) WHERE is_acyclic(CASE WHEN fr.g THEN p0 ELSE NULL END) RETURN cast(properties(nodes(p0), 'id') AS STRING) AS ns, cast(properties(nodes(p1), 'id') AS STRING) AS ns1;
+---- 24
+[A,B,C]|[C,A,B]
+[A,B,C]|[C,A,C]
+[A,B,C]|[C,A]
+[A,C]|[C,A,B]
+[A,C]|[C,A,C]
+[A,C]|[C,A]
+[A]|[A,B,C]
+[A]|[A,B]
+[A]|[A,C,A]
+[A]|[A,C]
+[B,C,A]|[A,B,C]
+[B,C,A]|[A,B]
+[B,C,A]|[A,C,A]
+[B,C,A]|[A,C]
+[B,C]|[C,A,B]
+[B,C]|[C,A,C]
+[B,C]|[C,A]
+[C,A]|[A,B,C]
+[C,A]|[A,B]
+[C,A]|[A,C,A]
+[C,A]|[A,C]
+[C]|[C,A,B]
+[C]|[C,A,C]
+[C]|[C,A]
+-LOG IsTrailOverCoalesce
+-STATEMENT MATCH p0 = (a:N)-[:L*0..2]->(b:N) WITH a AS a, b AS fr, p0 AS p0 MATCH p1 = (fr:N)-[:L*1..2]->(c:N) WHERE is_trail(coalesce(p0, p0)) RETURN cast(properties(nodes(p0), 'id') AS STRING) AS ns, cast(properties(nodes(p1), 'id') AS STRING) AS ns1;
+---- 37
+[A,B,C]|[C,A,B]
+[A,B,C]|[C,A,C]
+[A,B,C]|[C,A]
+[A,B]|[B,C,A]
+[A,B]|[B,C]
+[A,C,A]|[A,B,C]
+[A,C,A]|[A,B]
+[A,C,A]|[A,C,A]
+[A,C,A]|[A,C]
+[A,C]|[C,A,B]
+[A,C]|[C,A,C]
+[A,C]|[C,A]
+[A]|[A,B,C]
+[A]|[A,B]
+[A]|[A,C,A]
+[A]|[A,C]
+[B,C,A]|[A,B,C]
+[B,C,A]|[A,B]
+[B,C,A]|[A,C,A]
+[B,C,A]|[A,C]
+[B,C]|[C,A,B]
+[B,C]|[C,A,C]
+[B,C]|[C,A]
+[B]|[B,C,A]
+[B]|[B,C]
+[C,A,B]|[B,C,A]
+[C,A,B]|[B,C]
+[C,A,C]|[C,A,B]
+[C,A,C]|[C,A,C]
+[C,A,C]|[C,A]
+[C,A]|[A,B,C]
+[C,A]|[A,B]
+[C,A]|[A,C,A]
+[C,A]|[A,C]
+[C]|[C,A,B]
+[C]|[C,A,C]
+[C]|[C,A]
+-LOG IsTrailOverCase
+-STATEMENT MATCH p0 = (a:N)-[:L*0..2]->(b:N) WITH b AS fr, p0 AS p0 MATCH (fr:N)-[:L]->(c:N) WHERE is_trail(CASE WHEN fr.g THEN p0 ELSE p0 END) RETURN cast(properties(nodes(p0), 'id') AS STRING) AS ns, c.id;
+---- 16
+[A,B,C]|A
+[A,B]|C
+[A,C,A]|B
+[A,C,A]|C
+[A,C]|A
+[A]|B
+[A]|C
+[B,C,A]|B
+[B,C,A]|C
+[B,C]|A
+[B]|C
+[C,A,B]|C
+[C,A,C]|A
+[C,A]|B
+[C,A]|C
+[C]|A
+
+# CASE passes a scratch selection to its WHEN condition, so a CASE used as another CASE's WHEN
+# must not read that selection as input.
+-CASE CaseAsCaseCondition
+-STATEMENT CREATE NODE TABLE T(id INT64, x INT64, b BOOL, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND range(1, 10) AS i CREATE (:T {id: i, x: CASE WHEN i % 3 = 0 THEN NULL ELSE i END, b: i % 2 = 0});
+---- ok
+-LOG CaseAsWhen
+-STATEMENT MATCH (t:T) RETURN t.id, CASE WHEN (CASE WHEN t.x > 5 THEN true ELSE false END) THEN 'big' ELSE 'small' END;
+---- 10
+1|small
+2|small
+3|small
+4|small
+5|small
+6|small
+7|big
+8|big
+9|small
+10|big
+-LOG CaseAsLaterWhen
+-STATEMENT MATCH (t:T) RETURN t.id, CASE WHEN t.x < 3 THEN 'low' WHEN (CASE WHEN t.x > 5 THEN true ELSE false END) THEN 'big' ELSE 'mid' END;
+---- 10
+1|low
+2|low
+3|mid
+4|mid
+5|mid
+6|mid
+7|big
+8|big
+9|mid
+10|big
+-LOG CaseAsWhenWithColumnBranches
+-STATEMENT MATCH (t:T) RETURN t.id, CASE WHEN (CASE WHEN t.x > 5 THEN t.b ELSE NOT t.b END) THEN 'yes' ELSE 'no' END;
+---- 10
+1|yes
+2|no
+3|yes
+4|no
+5|yes
+6|no
+7|no
+8|yes
+9|yes
+10|yes
+-LOG CaseAsWhenNestedTwice
+-STATEMENT MATCH (t:T) RETURN t.id, CASE WHEN (CASE WHEN (CASE WHEN t.x > 5 THEN true ELSE false END) THEN true ELSE false END) THEN 'big' ELSE 'small' END;
+---- 10
+1|small
+2|small
+3|small
+4|small
+5|small
+6|small
+7|big
+8|big
+9|small
+10|big
+-LOG CaseAsWhenFlat
+-STATEMENT MATCH (t:T) WITH max(t.x) AS m RETURN CASE WHEN (CASE WHEN m > 5 THEN true ELSE false END) THEN 'big' ELSE 'small' END;
+---- 1
+big
+-LOG FlatBoolReferenceAsWhen
+-STATEMENT MATCH (t:T) WITH max(t.x) > 5 AS m RETURN CASE WHEN m THEN 'big' ELSE 'small' END;
+---- 1
+big
+-LOG CaseInFilter
+-STATEMENT MATCH (t:T) WHERE CASE WHEN (CASE WHEN t.x > 5 THEN true ELSE false END) THEN true ELSE false END RETURN t.id;
+---- 3
+7
+8
+10
+
+# A recursive-rel predicate keeps using the scan's selection after select returns, so a false
+# return must leave it empty, also for selects that return false early (a NULL operand).
+# Chain 1->2->...->6 over W (w = source id); star 1->2..6 over S.
+-CASE RelPredicateFalseLeavesNoRows
+-STATEMENT CREATE NODE TABLE M(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE W(FROM M TO M, w INT64, s STRING);
+---- ok
+-STATEMENT CREATE REL TABLE S(FROM M TO M, w INT64);
+---- ok
+-STATEMENT UNWIND range(1, 6) AS i CREATE (:M {id: i});
+---- ok
+-STATEMENT MATCH (a:M), (b:M) WHERE b.id = a.id + 1 CREATE (a)-[:W {w: a.id, s: 'e' + cast(a.id AS STRING)}]->(b);
+---- ok
+-STATEMENT MATCH (a:M {id: 1}), (b:M) WHERE b.id > 1 CREATE (a)-[:S {w: b.id}]->(b);
+---- ok
+-LOG ComparisonTrue
+-STATEMENT MATCH (a:M {id: 1})-[e:W*1..3 (r, n | WHERE r.w > 0)]->(b:M) RETURN b.id;
+---- 3
+2
+3
+4
+-LOG ComparisonWithNullRight
+-STATEMENT MATCH (a:M {id: 1})-[e:W*1..3 (r, n | WHERE r.w > NULL)]->(b:M) RETURN b.id;
+---- 0
+-LOG ComparisonWithNullLeft
+-STATEMENT MATCH (a:M {id: 1})-[e:W*1..3 (r, n | WHERE NULL > r.w)]->(b:M) RETURN b.id;
+---- 0
+-LOG ComparisonWithNullCast
+-STATEMENT MATCH (a:M {id: 1})-[e:W*1..3 (r, n | WHERE r.w > to_int64(NULL))]->(b:M) WHERE b.id > 2 RETURN b.id;
+---- 0
+-LOG ComparisonWithNullShortest
+-STATEMENT MATCH (a:M {id: 1})-[e:W* SHORTEST 1..3 (r, n | WHERE r.w > NULL)]->(b:M) RETURN b.id;
+---- 0
+-LOG StartsWithNull
+-STATEMENT MATCH (a:M {id: 1})-[e:W*1..3 (r, n | WHERE r.s STARTS WITH NULL)]->(b:M) RETURN b.id;
+---- 0
+-LOG StartsWithTrue
+-STATEMENT MATCH (a:M {id: 1})-[e:W*1..3 (r, n | WHERE r.s STARTS WITH 'e')]->(b:M) RETURN b.id;
+---- 3
+2
+3
+4
+-LOG ComparisonWithNullOverSeveralRels
+-STATEMENT MATCH (a:M {id: 1})-[e:S*1..1 (r, n | WHERE r.w > NULL)]->(b:M) RETURN b.id;
+---- 0
+-LOG ComparisonOverSeveralRels
+-STATEMENT MATCH (a:M {id: 1})-[e:S*1..1 (r, n | WHERE r.w > 3)]->(b:M) RETURN b.id;
+---- 3
+4
+5
+6
+-LOG CaseAsWhenInRelPredicate
+-STATEMENT MATCH (a:M {id: 1})-[e:W*1..3 (r, n | WHERE CASE WHEN (CASE WHEN r.w > 0 THEN true ELSE false END) THEN true ELSE false END)]->(b:M) RETURN b.id;
+---- 3
+2
+3
+4

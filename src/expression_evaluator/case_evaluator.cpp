@@ -104,21 +104,7 @@ void CaseExpressionEvaluator::evaluate() {
 
 bool CaseExpressionEvaluator::selectInternal(SelectionVector& selVector) {
     evaluate();
-    DASSERT(resultVector->state->getSelVector().getSelSize() != 0);
-    DASSERT(selVector.getSelSize() != 0);
-    DASSERT(resultVector->state->getSelVector().getSelSize() == selVector.getSelSize());
-    auto numSelectedValues = 0u;
-    auto selectedPosBuffer = selVector.getMutableBuffer();
-    for (auto i = 0u; i < selVector.getSelSize(); ++i) {
-        auto selVectorPos = selVector[i];
-        auto resultVectorPos = resultVector->state->getSelVector()[i];
-        selectedPosBuffer[numSelectedValues] = selVectorPos;
-        const bool selectCurrentValue =
-            !resultVector->isNull(resultVectorPos) && resultVector->getValue<bool>(resultVectorPos);
-        numSelectedValues += selectCurrentValue;
-    }
-    selVector.setSelSize(numSelectedValues);
-    return numSelectedValues > 0;
+    return updateSelectedPos(selVector);
 }
 
 void CaseExpressionEvaluator::resolveResultVector(const ResultSet& /*resultSet*/,
