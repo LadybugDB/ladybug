@@ -108,6 +108,7 @@ public:
         int64_t& micros);
     LBUG_API static void tryGetDatePartSpecifier(std::string specifier, DatePartSpecifier& result);
     LBUG_API static int32_t getIntervalPart(DatePartSpecifier specifier, interval_t timestamp);
+    LBUG_API static interval_t negate(interval_t interval);
     LBUG_API static int64_t getMicro(const interval_t& val);
     LBUG_API static int64_t getNanoseconds(const interval_t& val);
     LBUG_API static const regex::RE2& regexPattern1();

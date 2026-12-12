@@ -2,46 +2,11 @@
 
 #include "common/exception/overflow.h"
 #include "common/type_utils.h"
-#include "function/cast/functions/numeric_limits.h"
+#include "function/arithmetic/try_arithmetic.h"
 #include <format>
 
 namespace lbug {
 namespace function {
-
-// reference from duckDB arithmetic.cpp
-template<class SRC_TYPE>
-static inline bool NegateInPlaceWithOverflowCheck(SRC_TYPE input, SRC_TYPE& result) {
-    if (input == NumericLimits<SRC_TYPE>::minimum()) {
-        return false;
-    }
-    result = -input;
-    return true;
-}
-
-struct NegateInPlace {
-    template<class T>
-    static inline bool operation(T& input, T& result);
-};
-
-template<>
-bool inline NegateInPlace::operation(int8_t& input, int8_t& result) {
-    return NegateInPlaceWithOverflowCheck<int8_t>(input, result);
-}
-
-template<>
-bool inline NegateInPlace::operation(int16_t& input, int16_t& result) {
-    return NegateInPlaceWithOverflowCheck<int16_t>(input, result);
-}
-
-template<>
-bool inline NegateInPlace::operation(int32_t& input, int32_t& result) {
-    return NegateInPlaceWithOverflowCheck<int32_t>(input, result);
-}
-
-template<>
-bool NegateInPlace::operation(int64_t& input, int64_t& result) {
-    return NegateInPlaceWithOverflowCheck<int64_t>(input, result);
-}
 
 template<>
 void Negate::operation(int8_t& input, int8_t& result) {
