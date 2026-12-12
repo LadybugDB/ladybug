@@ -1987,5 +1987,40 @@ LogicalType LogicalTypeUtils::purgeAny(const LogicalType& type, const LogicalTyp
     }
 }
 
+LogicalType LogicalTypeUtils::fillAny(const LogicalType& type, const LogicalType& source) {
+    if (type.getLogicalTypeID() == LogicalTypeID::ANY) {
+        return source.copy();
+    }
+    if (type.getLogicalTypeID() != source.getLogicalTypeID()) {
+        return type.copy();
+    }
+    switch (type.getLogicalTypeID()) {
+    case LogicalTypeID::LIST:
+        return LogicalType::LIST(
+            fillAny(ListType::getChildType(type), ListType::getChildType(source)));
+    case LogicalTypeID::ARRAY:
+        return LogicalType::ARRAY(
+            fillAny(ArrayType::getChildType(type), ArrayType::getChildType(source)),
+            ArrayType::getNumElements(type));
+    case LogicalTypeID::MAP:
+        return LogicalType::MAP(fillAny(MapType::getKeyType(type), MapType::getKeyType(source)),
+            fillAny(MapType::getValueType(type), MapType::getValueType(source)));
+    case LogicalTypeID::STRUCT: {
+        if (StructType::getNumFields(type) != StructType::getNumFields(source)) {
+            return type.copy();
+        }
+        std::vector<StructField> fields;
+        for (auto i = 0u; i < StructType::getNumFields(type); ++i) {
+            const auto& field = StructType::getField(type, i);
+            fields.emplace_back(field.getName(),
+                fillAny(field.getType(), StructType::getField(source, i).getType()));
+        }
+        return LogicalType::STRUCT(std::move(fields));
+    }
+    default:
+        return type.copy();
+    }
+}
+
 } // namespace common
 } // namespace lbug

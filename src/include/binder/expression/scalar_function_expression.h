@@ -23,6 +23,9 @@ public:
     // type (which may call a user CAST_TO_<name>), may do anything to the values.
     bool isBuiltInCast() const;
 
+    // Only a field with untyped parts read from a STRUCT can be cast: the type goes to the STRUCT.
+    void cast(const common::LogicalType& type) override;
+
     std::string toStringInternal() const override;
 
     static std::string getUniqueName(const std::string& functionName,

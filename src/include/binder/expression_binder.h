@@ -159,6 +159,10 @@ public:
         return boundParameters;
     }
 
+    // Field reads bound while a part of the field had no type. A later read of the same value
+    // may type the part, so they take their final type when the statement is bound.
+    const expression_vector& getUntypedFieldReads() const { return untypedFieldReads; }
+
     std::string getUniqueName(const std::string& name) const;
 
     const ExpressionBinderConfig& getConfig() { return config; }
@@ -182,6 +186,7 @@ private:
     std::unordered_set<std::string> unknownParameters;
     std::unordered_map<std::string, std::shared_ptr<common::Value>> knownParameters;
     std::vector<std::shared_ptr<ParameterExpression>> boundParameters;
+    expression_vector untypedFieldReads;
     ExpressionBinderConfig config;
 };
 

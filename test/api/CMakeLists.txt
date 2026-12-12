@@ -18,6 +18,7 @@ set(API_TEST_SOURCES
         result_value_test.cpp
         storage_driver_test.cpp
         udf_test.cpp
+        untyped_parameter_test.cpp
         read_only_test.cpp
         same_process_write_lock_test.cpp)
 # Forks child processes to exercise the file locks between processes.
