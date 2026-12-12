@@ -12,6 +12,8 @@
 
 #include "api_test/api_test.h"
 #include "common/exception/io.h"
+#include "storage/buffer_manager/buffer_manager.h"
+#include "storage/buffer_manager/memory_manager.h"
 
 using namespace lbug::common;
 using namespace lbug::main;
@@ -329,6 +331,142 @@ TEST_F(ApiTest, InMemoryHashIndexOneTwoHopAndMVCC) {
     ASSERT_TRUE(readerRes->isSuccess());
     ASSERT_EQ(TestHelper::convertResultToString(*readerRes), std::vector<std::string>{"u100"});
     ASSERT_TRUE(readerConn->query("COMMIT;")->isSuccess());
+}
+
+TEST_F(ApiTest, InMemoryHashIndexConcurrentInsertThenLookup) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE RaceNoIndex(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY RaceNoIndex FROM (UNWIND range(0, 99999) AS i RETURN i, i);")
+                    ->isSuccess());
+    // More writers than cores: the race needs a writer to be descheduled between its snapshot
+    // check and its index build.
+    const auto numWriters = 2 * std::max(2u, std::thread::hardware_concurrency());
+    const auto numInsertsPerWriter = 20u;
+    std::atomic<uint64_t> numFailedInserts{0};
+    std::atomic<uint64_t> numMissingKeys{0};
+    std::atomic<uint64_t> numDuplicatesAccepted{0};
+    std::vector<std::thread> writers;
+    for (auto w = 0u; w < numWriters; ++w) {
+        writers.emplace_back([&, w]() {
+            lbug::main::Connection writerConn(database.get());
+            for (auto i = 0u; i < numInsertsPerWriter; ++i) {
+                const auto key = std::to_string(1000000 * (w + 1) + i);
+                if (!writerConn.query("CREATE (:RaceNoIndex {id: " + key + ", v: 0});")
+                         ->isSuccess()) {
+                    numFailedInserts++;
+                    continue;
+                }
+                const auto lookup =
+                    writerConn.query("MATCH (n:RaceNoIndex {id: " + key + "}) RETURN n.v;");
+                if (!lookup->isSuccess() || lookup->getNumTuples() != 1) {
+                    numMissingKeys++;
+                }
+                if (writerConn.query("CREATE (:RaceNoIndex {id: " + key + ", v: 1});")
+                        ->isSuccess()) {
+                    numDuplicatesAccepted++;
+                }
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    EXPECT_EQ(numFailedInserts.load(), 0u);
+    EXPECT_EQ(numMissingKeys.load(), 0u);
+    EXPECT_EQ(numDuplicatesAccepted.load(), 0u);
+    auto counts = conn->query("MATCH (n:RaceNoIndex) RETURN count(*) = count(DISTINCT n.id);");
+    ASSERT_TRUE(counts->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*counts), std::vector<std::string>{"True"});
+}
+
+TEST_F(ApiTest, InMemoryHashIndexSeesOwnUncommittedCopy) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE CopyNoIndex(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE REL TABLE CopyNoIndexRel(FROM CopyNoIndex TO CopyNoIndex);")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY CopyNoIndex FROM (UNWIND range(0, 4999) AS i RETURN i, i);")
+                    ->isSuccess());
+    auto lookup = conn->query("MATCH (n:CopyNoIndex {id: 5}) RETURN n.v;");
+    ASSERT_TRUE(lookup->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*lookup), std::vector<std::string>{"5"});
+    auto batch =
+        conn->query("UNWIND [5, 6, 7] AS k MATCH (n:CopyNoIndex {id: k}) RETURN count(*);");
+    ASSERT_TRUE(batch->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*batch), std::vector<std::string>{"3"});
+    auto relCopy =
+        conn->query("COPY CopyNoIndexRel FROM (UNWIND range(0, 4998) AS i RETURN i, i + 1);");
+    ASSERT_TRUE(relCopy->isSuccess()) << relCopy->getErrorMessage();
+    ASSERT_FALSE(conn->query("CREATE (:CopyNoIndex {id: 5, v: -1});")->isSuccess());
+}
+
+TEST_F(ApiTest, InMemoryHashIndexOpenReadTransactionAcrossCommits) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE SnapT(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("COPY SnapT FROM (UNWIND range(0, 9999) AS i RETURN i, i);")->isSuccess());
+
+    auto readerConn = std::make_unique<lbug::main::Connection>(database.get());
+    ASSERT_TRUE(readerConn->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+
+    // Writer commits new rows and deletes an existing row while reader stays open.
+    ASSERT_TRUE(conn->query("CREATE (:SnapT {id: 20000, v: 20000});")->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (n:SnapT {id: 500}) DELETE n;")->isSuccess());
+
+    // Reader uses its own private snapshot index: sees 500, does not see 20000.
+    auto r1 = readerConn->query("UNWIND [0, 500, 9999, 20000] AS k "
+                                "MATCH (n:SnapT {id: k}) RETURN n.id ORDER BY n.id;");
+    ASSERT_TRUE(r1->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*r1),
+        (std::vector<std::string>{"0", "500", "9999"}));
+
+    // Writer sees 20000 and does not see 500.
+    auto w1 = conn->query("UNWIND [0, 500, 9999, 20000] AS k "
+                          "MATCH (n:SnapT {id: k}) RETURN n.id ORDER BY n.id;");
+    ASSERT_TRUE(w1->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*w1, true /* checkOrder */),
+        (std::vector<std::string>{"0", "9999", "20000"}));
+    ASSERT_TRUE(readerConn->query("COMMIT;")->isSuccess());
+}
+
+TEST_F(ApiTest, InMemoryHashIndexGraphInheritsSettingAndBufferPoolAccounted) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE GRAPH g_inmem_test;")->isSuccess());
+    ASSERT_TRUE(conn->query("USE GRAPH g_inmem_test;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE GNode(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:GNode {id: 1, v: 10});")->isSuccess());
+    auto explainOff = conn->query("EXPLAIN MATCH (n:GNode {id: 1}) RETURN n.v;");
+    ASSERT_TRUE(explainOff->isSuccess());
+    EXPECT_EQ(explainOff->toString().find("IN_MEM_HASH"), std::string::npos);
+
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=true;")->isSuccess());
+    auto explainOn = conn->query("EXPLAIN MATCH (n:GNode {id: 1}) RETURN n.v;");
+    ASSERT_TRUE(explainOn->isSuccess());
+    EXPECT_NE(explainOn->toString().find("IN_MEM_HASH"), std::string::npos);
+
+    // Verify buffer pool accounting: building the in-memory hash index increases BufferManager
+    // usedMemory, and disabling it releases that memory back to BufferManager.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE GNodeBulk(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("COPY GNodeBulk FROM (UNWIND range(0, 49999) AS i RETURN i, i);")->isSuccess());
+    auto* bm = database->getMemoryManager()->getBufferManager();
+    const auto usedBefore = bm->getUsedMemory();
+    auto probe = conn->query("MATCH (n:GNodeBulk {id: 42000}) RETURN n.v;");
+    ASSERT_TRUE(probe->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*probe), std::vector<std::string>{"42000"});
+    const auto usedAfterBuild = bm->getUsedMemory();
+    EXPECT_GT(usedAfterBuild, usedBefore);
+
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+    const auto usedAfterDisable = bm->getUsedMemory();
+    EXPECT_LT(usedAfterDisable, usedAfterBuild);
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=true;")->isSuccess());
 }
 
 // Regression: when the first row(s) of an UNWIND-driven MATCH miss the primary-key index, the

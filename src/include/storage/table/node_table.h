@@ -242,6 +242,8 @@ public:
         const transaction::Transaction* transaction,
         main::ClientContext* clientContext = nullptr) const;
     void invalidateInMemPKIndex(common::transaction_t commitTS = common::INVALID_TRANSACTION) const;
+    void onCommittedVersionChange(common::transaction_t commitTS) const;
+    bool tryEvictInMemPKIndex() const;
     PrimaryKeyIndex* getPKIndex() const {
         auto* index = tryGetPKIndex();
         DASSERT(index);

@@ -65,14 +65,17 @@ static void erasePartitionedParents(std::vector<NodeTableCatalogEntry*>& entries
 
 StorageManager::StorageManager(const std::string& databasePath, bool readOnly, bool enableChecksums,
     MemoryManager& memoryManager, bool enableCompression, bool enableDefaultHashIndex,
-    VirtualFileSystem* vfs)
+    VirtualFileSystem* vfs, bool enableInMemoryHashIndex)
     : databasePath{databasePath}, readOnly{readOnly}, dataFH{nullptr}, memoryManager{memoryManager},
       enableCompression{enableCompression}, enableDefaultHashIndex{enableDefaultHashIndex},
-      vfs_{vfs} {
+      vfs_{vfs}, enableInMemoryHashIndex{enableInMemoryHashIndex} {
     wal = std::make_unique<WAL>(databasePath, readOnly, enableChecksums, vfs, this);
     shadowFile =
         std::make_unique<ShadowFile>(*memoryManager.getBufferManager(), vfs, this->databasePath);
     inMemory = main::DBConfig::isDBPathInMemory(databasePath);
+    if (auto* bm = memoryManager.getBufferManager(); bm != nullptr) {
+        bmEvictCallbackID = bm->registerEvictCallback([this]() { return evictInMemPKIndexes(); });
+    }
     // Checkpoint intent/apply lock files (*.checkpoint.intent.lock and
     // *.checkpoint.apply.lock) are NOT created here.  All access, including subgraph
     // access, goes through the main database path returned by
@@ -84,11 +87,16 @@ StorageManager::StorageManager(const std::string& databasePath, bool readOnly, b
 }
 
 StorageManager::~StorageManager() {
+    if (bmEvictCallbackID != 0) {
+        if (auto* bm = memoryManager.getBufferManager(); bm != nullptr) {
+            bm->unregisterEvictCallback(bmEvictCallbackID);
+        }
+    }
     ColumnarTableHookRegistry::unbindStorageManagerTables(this);
 }
 
 void StorageManager::setInMemoryHashIndexEnabled(bool enabled) {
-    enableInMemoryHashIndex = enabled;
+    enableInMemoryHashIndex.store(enabled, std::memory_order_release);
     if (!enabled) {
         std::shared_lock lck{mtx};
         for (auto& [_, table] : tables) {
@@ -97,6 +105,22 @@ void StorageManager::setInMemoryHashIndexEnabled(bool enabled) {
             }
         }
     }
+}
+
+bool StorageManager::evictInMemPKIndexes() {
+    std::shared_lock lck{mtx, std::try_to_lock};
+    if (!lck.owns_lock()) {
+        return false;
+    }
+    bool evictedAny = false;
+    for (auto& [_, table] : tables) {
+        if (table && table->getTableType() == TableType::NODE) {
+            if (table->ptrCast<NodeTable>()->tryEvictInMemPKIndex()) {
+                evictedAny = true;
+            }
+        }
+    }
+    return evictedAny;
 }
 
 void StorageManager::initDataFileHandle(VirtualFileSystem* vfs, main::ClientContext* context) {

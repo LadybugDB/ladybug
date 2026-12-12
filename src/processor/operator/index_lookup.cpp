@@ -44,7 +44,8 @@ struct NoIndexLookupCacheImpl final : NoIndexLookupCache {
         }
         if (index == nullptr) {
             index = InMemPKHashIndex::build(*nodeTable, MemoryManager::Get(*context), transaction,
-                context, 0 /* version */, transaction->getStartTS());
+                context, 0 /* version */, transaction->getStartTS(),
+                transaction->hasUncommittedNodeCopy(nodeTable));
         }
     }
 
