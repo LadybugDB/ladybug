@@ -40,8 +40,6 @@ public:
         virtual ~Impl() = default;
         virtual bool lookup(const common::ValueVector* keyVector, uint64_t vectorPos,
             common::offset_t& result, const visible_func& isVisible) const = 0;
-        virtual bool lookupNoVisibility(const common::ValueVector* keyVector, uint64_t vectorPos,
-            common::offset_t& result) const = 0;
         virtual uint64_t getNumEntries() const = 0;
         virtual uint64_t getMemoryUsageBytes() const = 0;
     };
@@ -70,14 +68,6 @@ public:
             return true;
         }
         return base->lookup(keyVector, vectorPos, result, isVisible);
-    }
-
-    bool lookupNoVisibility(const common::ValueVector* keyVector, uint64_t vectorPos,
-        common::offset_t& result) const {
-        if (delta != nullptr && delta->lookupNoVisibility(keyVector, vectorPos, result)) {
-            return true;
-        }
-        return base->lookupNoVisibility(keyVector, vectorPos, result);
     }
 
     uint64_t getMutationVersion() const { return mutationVersion; }

@@ -388,28 +388,6 @@ public:
         }
     }
 
-    bool lookupNoVisibility(const ValueVector* keyVector, uint64_t vectorPos,
-        offset_t& result) const override {
-        const auto key = keyVector->getValue<T>(vectorPos);
-        const auto h = HashIndexUtils::hash(key);
-        const auto& part = partitions[h >> PARTITION_SHIFT];
-        if (part.entries == nullptr) {
-            return false;
-        }
-        auto idx = h & part.mask;
-        while (true) {
-            const auto& e = part.entries[idx];
-            if (e.offset == INVALID_OFFSET) {
-                return false;
-            }
-            if (HashIndexUtils::keysEqual(key, e.key)) {
-                result = e.offset;
-                return true;
-            }
-            idx = (idx + 1) & part.mask;
-        }
-    }
-
     uint64_t getNumEntries() const override { return numEntries; }
     uint64_t getMemoryUsageBytes() const override { return memoryUsageBytes; }
 
@@ -475,26 +453,6 @@ public:
                 return false;
             }
             if (HashIndexUtils::keysEqual(key, e.key) && isVisible(e.offset)) {
-                result = e.offset;
-                return true;
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    bool lookupNoVisibility(const ValueVector* keyVector, uint64_t vectorPos,
-        offset_t& result) const override {
-        if (entries == nullptr) {
-            return false;
-        }
-        const auto key = keyVector->getValue<T>(vectorPos);
-        auto idx = HashIndexUtils::hash(key) & mask;
-        while (true) {
-            const auto& e = entries[idx];
-            if (e.offset == INVALID_OFFSET) {
-                return false;
-            }
-            if (HashIndexUtils::keysEqual(key, e.key)) {
                 result = e.offset;
                 return true;
             }
@@ -722,32 +680,6 @@ public:
         }
     }
 
-    bool lookupNoVisibility(const ValueVector* keyVector, uint64_t vectorPos,
-        offset_t& result) const override {
-        const auto keyView = keyVector->getValue<string_t>(vectorPos).getAsStringView();
-        const auto h = HashIndexUtils::hash(keyView);
-        const auto& part = partitions[h >> PARTITION_SHIFT];
-        if (part.entries == nullptr) {
-            return false;
-        }
-        const auto h32 = static_cast<uint32_t>(h);
-        const auto keyLen = static_cast<uint32_t>(keyView.size());
-        auto idx = h & part.mask;
-        while (true) {
-            const auto& e = part.entries[idx];
-            if (e.offset == INVALID_OFFSET) {
-                return false;
-            }
-            if (e.hash32 == h32 && e.len == keyLen &&
-                (keyLen == 0 ||
-                    std::memcmp(part.stringData + e.dataOffset, keyView.data(), keyLen) == 0)) {
-                result = e.offset;
-                return true;
-            }
-            idx = (idx + 1) & part.mask;
-        }
-    }
-
     uint64_t getNumEntries() const override { return numEntries; }
     uint64_t getMemoryUsageBytes() const override { return memoryUsageBytes; }
 
@@ -847,31 +779,6 @@ public:
         }
     }
 
-    bool lookupNoVisibility(const ValueVector* keyVector, uint64_t vectorPos,
-        offset_t& result) const override {
-        if (entries == nullptr) {
-            return false;
-        }
-        const auto keyView = keyVector->getValue<string_t>(vectorPos).getAsStringView();
-        const auto h = HashIndexUtils::hash(keyView);
-        const auto h32 = static_cast<uint32_t>(h);
-        const auto keyLen = static_cast<uint32_t>(keyView.size());
-        auto idx = h & mask;
-        while (true) {
-            const auto& e = entries[idx];
-            if (e.offset == INVALID_OFFSET) {
-                return false;
-            }
-            if (e.hash32 == h32 && e.len == keyLen &&
-                (keyLen == 0 ||
-                    std::memcmp(stringData + e.dataOffset, keyView.data(), keyLen) == 0)) {
-                result = e.offset;
-                return true;
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
     uint64_t getNumEntries() const override { return numEntries; }
     uint64_t getMemoryUsageBytes() const override { return memoryUsageBytes; }
 
@@ -932,10 +839,14 @@ std::shared_ptr<InMemPKHashIndex> InMemPKHashIndex::build(const NodeTable& nodeT
     // Fast pre-check against the buffer pool limit so obviously oversized tables fall back
     // immediately without thrashing the pool.
     if (auto* bm = effectiveMM->getBufferManager(); bm != nullptr && totalRows > 0) {
-        const uint64_t perEntryEstimate = pkPhysType == PhysicalTypeID::STRING ? 32ull : 16ull;
+        const uint64_t perEntryEstimate =
+            (pkPhysType == PhysicalTypeID::STRING || pkPhysType == PhysicalTypeID::INT128 ||
+                pkPhysType == PhysicalTypeID::UINT128) ?
+                32ull :
+                16ull;
         // Hash table uses load factor <= 0.5 (2x slots) plus ~1x temporary radix buffer.
-        const uint64_t estimatedBytes = totalRows * perEntryEstimate * 3;
-        if (estimatedBytes > (bm->getMemoryLimit() * 3) / 4) {
+        const uint64_t budgetBytes = (bm->getMemoryLimit() * 3) / 4;
+        if (totalRows > budgetBytes / (perEntryEstimate * 3)) {
             return nullptr;
         }
     }

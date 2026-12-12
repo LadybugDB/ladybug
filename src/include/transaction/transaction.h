@@ -179,8 +179,10 @@ public:
 
     void markUncommittedNodeCopy(const storage::NodeTable* table) const;
     bool hasUncommittedNodeCopy(const storage::NodeTable* table) const;
+    void markInMemPKBuildFailed(const storage::NodeTable* table) const;
+    bool hasInMemPKBuildFailed(const storage::NodeTable* table) const;
     std::shared_ptr<storage::InMemPKHashIndex> getPrivateInMemPKIndex(
-        const storage::NodeTable* table, uint64_t expectedVersion) const;
+        const storage::NodeTable* table) const;
     void setPrivateInMemPKIndex(const storage::NodeTable* table,
         std::shared_ptr<storage::InMemPKHashIndex> index) const;
     void clearPrivateInMemPKIndexes() const;
@@ -214,6 +216,7 @@ private:
     std::unique_ptr<storage::RelRowLookupCache> relRowLookupCache;
     mutable std::mutex inMemPKCacheMtx;
     mutable std::unordered_set<const storage::NodeTable*> uncommittedCopyNodeTables;
+    mutable std::unordered_set<const storage::NodeTable*> failedInMemPKBuildTables;
     mutable std::unordered_map<const storage::NodeTable*,
         std::shared_ptr<storage::InMemPKHashIndex>>
         privateInMemPKIndexes;
