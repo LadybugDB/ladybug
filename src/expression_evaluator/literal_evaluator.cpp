@@ -24,7 +24,7 @@ bool LiteralExpressionEvaluator::selectInternal(SelectionVector&) {
     DASSERT(resultVector->dataType.getLogicalTypeID() == LogicalTypeID::BOOL);
     auto pos = resultVector->state->getSelVector()[0];
     DASSERT(pos == 0u);
-    return resultVector->getValue<bool>(pos) && (!resultVector->isNull(pos));
+    return (!resultVector->isNull(pos)) && resultVector->getValue<bool>(pos);
 }
 
 void LiteralExpressionEvaluator::resolveResultVector(const processor::ResultSet& /*resultSet*/,
