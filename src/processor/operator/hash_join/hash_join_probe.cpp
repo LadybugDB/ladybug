@@ -72,11 +72,21 @@ bool HashJoinProbe::getMatchedTuplesForUnFlatKey(ExecutionContext* context) {
         return false;
     }
     saveSelVector(*keyVector->state);
+    auto& keySelVector = keyVector->state->getSelVectorUnsafe();
+    // Probing drops NULL keys from the selection, but a mark join outputs every probe row. A NULL
+    // key only means no match.
+    const auto keepAllRows = joinType == JoinType::MARK;
+    if (keepAllRows) {
+        JoinHashTable::copySelVector(keySelVector, markInputSelVector);
+    }
     sharedState->getHashTable()->probe(keyVectors, *hashVector, hashSelVec, tmpHashVector.get(),
         probeState->probedTuples.get());
     auto numMatchedTuples =
         sharedState->getHashTable()->matchUnFlatKey(keyVector, probeState->probedTuples.get(),
             probeState->matchedTuples.get(), probeState->matchedSelVector);
+    if (keepAllRows) {
+        JoinHashTable::copySelVector(markInputSelVector, keySelVector);
+    }
     probeState->matchedSelVector.setSelSize(numMatchedTuples);
     probeState->nextMatchedTupleIdx = 0;
     return true;
