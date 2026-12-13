@@ -25,8 +25,6 @@
 #include "planner/operator/scan/logical_query_primary_key_lookup.h"
 #include "planner/operator/scan/logical_scan_node_table.h"
 #include "planner/planner.h"
-#include "storage/storage_manager.h"
-#include "storage/table/node_table.h"
 #include "transaction/transaction.h"
 
 using namespace lbug::binder;
@@ -1146,9 +1144,7 @@ bool Planner::tryPlanLookupJoin(const SubqueryGraph& innerSubgraph, const Logica
     if (outerCard > PlannerKnobs::LOOKUP_JOIN_MAX_OUTER_CARDINALITY) {
         return false;
     }
-    auto* table =
-        storage::StorageManager::tryGetNativeNodeTable(*clientContext, *joinNode->getEntry(0));
-    if (table == nullptr || !table->hasUsablePrimaryKeyIndex()) {
+    if (!hasUsablePrimaryKeyIndex(*joinNode)) {
         return false;
     }
     auto key = joinNode->getInternalID();
