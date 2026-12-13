@@ -320,8 +320,10 @@ std::vector<PathPropertyRefreshInfo> PlanMapper::getPathPropertyRefreshInfos(
         table_id_map_t<std::vector<PathFieldColumnMapping>> relTableFields;
         table_id_map_t<NodeTable*> tableIDToNodeTable;
         table_id_map_t<RelTable*> tableIDToRelTable;
-        const auto& nodeStructType = ListType::getChildType(
-            StructType::getField(rel.getDataType(), InternalKeyword::NODES).getType());
+        const std::string nodesFieldName{InternalKeyword::NODES};
+        const auto& nodesListType =
+            StructType::getField(rel.getDataType(), nodesFieldName).getType();
+        const auto& nodeStructType = ListType::getChildType(nodesListType);
         const auto& nodeFields = StructType::getFields(nodeStructType);
         for (auto* entry : recursiveInfo->node->getEntries()) {
             if (entry->getType() != CatalogEntryType::NODE_TABLE_ENTRY) {
@@ -350,8 +352,9 @@ std::vector<PathPropertyRefreshInfo> PlanMapper::getPathPropertyRefreshInfos(
                 }
             }
         }
-        const auto& relStructType = ListType::getChildType(
-            StructType::getField(rel.getDataType(), InternalKeyword::RELS).getType());
+        const std::string relsFieldName{InternalKeyword::RELS};
+        const auto& relsListType = StructType::getField(rel.getDataType(), relsFieldName).getType();
+        const auto& relStructType = ListType::getChildType(relsListType);
         const auto& relFields = StructType::getFields(relStructType);
         for (auto* entry : recursiveInfo->rel->getEntries()) {
             if (entry->getType() != CatalogEntryType::REL_GROUP_ENTRY) {
