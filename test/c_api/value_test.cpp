@@ -1,6 +1,8 @@
+#include <climits>
 #include <limits>
 
 #include "c_api_test/c_api_test.h"
+#include "common/types/date_t.h"
 
 using namespace lbug::main;
 using namespace lbug::common;
@@ -2791,10 +2793,200 @@ TEST_F(CApiValueTest, GetDifftimeFromInterval) {
 TEST_F(CApiValueTest, GetIntervalFromDifftime) {
     double difftime = 211110160.479;
     lbug_interval_t interval;
-    lbug_interval_from_difftime(difftime, &interval);
+    ASSERT_EQ(lbug_interval_from_difftime(difftime, &interval), LbugSuccess);
     ASSERT_EQ(interval.months, 81);
     ASSERT_EQ(interval.days, 13);
     ASSERT_EQ(interval.micros, 34960479000);
+}
+
+static struct tm makeTm(int year, int month, int day, int hour, int minute, int second) {
+    struct tm tm {};
+    tm.tm_year = year - 1900;
+    tm.tm_mon = month - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = hour;
+    tm.tm_min = minute;
+    tm.tm_sec = second;
+    return tm;
+}
+
+TEST(CApiTemporalConversionTest, IntervalToDifftimeBeyondInt64Micros) {
+    double seconds = 0;
+    lbug_interval_to_difftime(lbug_interval_t{0, 106751991, 14454775807}, &seconds);
+    ASSERT_DOUBLE_EQ(seconds, 9223372036854.775807);
+    lbug_interval_to_difftime(lbug_interval_t{4000000, 0, 0}, &seconds);
+    ASSERT_DOUBLE_EQ(seconds, 10368000000000.0);
+    // The months alone exceed INT64 micros, but the negative days bring the total back.
+    lbug_interval_to_difftime(lbug_interval_t{3600000, -2000000, 1}, &seconds);
+    ASSERT_DOUBLE_EQ(seconds, 9158400000000.000001);
+    lbug_interval_to_difftime(lbug_interval_t{INT32_MAX, INT32_MAX, INT64_MAX}, &seconds);
+    ASSERT_DOUBLE_EQ(seconds, 5761043572161655.0);
+    lbug_interval_to_difftime(lbug_interval_t{INT32_MIN, INT32_MIN, INT64_MIN}, &seconds);
+    ASSERT_DOUBLE_EQ(seconds, -5761043574840055.0);
+}
+
+TEST(CApiTemporalConversionTest, IntervalFromDifftimeOutOfRange) {
+    lbug_interval_t interval{};
+    ASSERT_EQ(lbug_interval_from_difftime(9223372036854.0, &interval), LbugSuccess);
+    ASSERT_EQ(interval.months, 3558399);
+    ASSERT_EQ(interval.days, 21);
+    ASSERT_EQ(interval.micros, 14453999616);
+    ASSERT_EQ(lbug_interval_from_difftime(-9223372036854.0, &interval), LbugSuccess);
+    ASSERT_EQ(interval.months, -3558399);
+    ASSERT_EQ(interval.days, -21);
+    ASSERT_EQ(interval.micros, -14453999616);
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    for (double difftime : {9223372036855.0, -9223372036855.0, 1e300, inf, -inf,
+             std::numeric_limits<double>::quiet_NaN()}) {
+        ASSERT_EQ(lbug_interval_from_difftime(difftime, &interval), LbugError) << difftime;
+    }
+}
+
+TEST(CApiTemporalConversionTest, FromTmEpochMinusOneSecond) {
+    auto tm = makeTm(1969, 12, 31, 23, 59, 59);
+    lbug_timestamp_ns_t ns;
+    ASSERT_EQ(lbug_timestamp_ns_from_tm(tm, &ns), LbugSuccess);
+    ASSERT_EQ(ns.value, -1000000000);
+    lbug_timestamp_ms_t ms;
+    ASSERT_EQ(lbug_timestamp_ms_from_tm(tm, &ms), LbugSuccess);
+    ASSERT_EQ(ms.value, -1000);
+    lbug_timestamp_sec_t sec;
+    ASSERT_EQ(lbug_timestamp_sec_from_tm(tm, &sec), LbugSuccess);
+    ASSERT_EQ(sec.value, -1);
+    lbug_timestamp_tz_t tz;
+    ASSERT_EQ(lbug_timestamp_tz_from_tm(tm, &tz), LbugSuccess);
+    ASSERT_EQ(tz.value, -1000000);
+    lbug_date_t date;
+    ASSERT_EQ(lbug_date_from_tm(tm, &date), LbugSuccess);
+    ASSERT_EQ(date.days, -1);
+}
+
+TEST(CApiTemporalConversionTest, TimestampNsUnderflowFromTm) {
+    lbug_timestamp_ns_t ns;
+    ASSERT_EQ(lbug_timestamp_ns_from_tm(makeTm(1677, 9, 21, 0, 12, 44), &ns), LbugSuccess);
+    ASSERT_EQ(ns.value, -9223372036000000000);
+    ASSERT_EQ(lbug_timestamp_ns_from_tm(makeTm(1677, 9, 21, 0, 12, 43), &ns), LbugError);
+    ASSERT_EQ(lbug_timestamp_ns_from_tm(makeTm(1677, 1, 1, 0, 0, 0), &ns), LbugError);
+}
+
+TEST(CApiTemporalConversionTest, TimestampToTmNegativeValueFloorDivision) {
+    struct tm tm {};
+    ASSERT_EQ(lbug_timestamp_ms_to_tm(lbug_timestamp_ms_t{-1}, &tm), LbugSuccess);
+    ASSERT_EQ(tm.tm_year, 69);
+    ASSERT_EQ(tm.tm_mday, 31);
+    ASSERT_EQ(tm.tm_sec, 59);
+    ASSERT_EQ(lbug_timestamp_to_tm(lbug_timestamp_t{-1}, &tm), LbugSuccess);
+    ASSERT_EQ(tm.tm_year, 69);
+    ASSERT_EQ(tm.tm_mday, 31);
+    ASSERT_EQ(tm.tm_sec, 59);
+    ASSERT_EQ(lbug_timestamp_tz_to_tm(lbug_timestamp_tz_t{-1}, &tm), LbugSuccess);
+    ASSERT_EQ(tm.tm_year, 69);
+    ASSERT_EQ(tm.tm_mday, 31);
+    ASSERT_EQ(tm.tm_sec, 59);
+}
+
+// The tests below use years outside 1601..30827 or unnormalized fields, which the Windows
+// conversion (SystemTimeToFileTime) rejects.
+TEST(CApiTemporalConversionTest, DateFromTmOutsideDateRange) {
+#ifdef _WIN32
+    GTEST_SKIP();
+#endif
+    lbug_date_t date;
+    ASSERT_EQ(lbug_date_from_tm(makeTm(294247, 12, 31, 23, 59, 59), &date), LbugSuccess);
+    ASSERT_EQ(date.days, Date::MAX_DAYS);
+    ASSERT_EQ(lbug_date_from_tm(makeTm(294248, 1, 1, 0, 0, 0), &date), LbugError);
+    ASSERT_EQ(lbug_date_from_tm(makeTm(300000, 1, 1, 0, 0, 0), &date), LbugError);
+    ASSERT_EQ(lbug_date_from_tm(makeTm(-290307, 1, 1, 0, 0, 0), &date), LbugSuccess);
+    ASSERT_EQ(date.days, Date::MIN_DAYS);
+    ASSERT_EQ(lbug_date_from_tm(makeTm(-290308, 12, 31, 23, 59, 59), &date), LbugError);
+}
+
+TEST(CApiTemporalConversionTest, TimestampTzAndMsOverflowFromTm) {
+#ifdef _WIN32
+    GTEST_SKIP();
+#endif
+    lbug_timestamp_tz_t tz;
+    ASSERT_EQ(lbug_timestamp_tz_from_tm(makeTm(294247, 1, 10, 4, 0, 54), &tz), LbugSuccess);
+    ASSERT_EQ(tz.value, 9223372036854000000);
+    ASSERT_EQ(lbug_timestamp_tz_from_tm(makeTm(294247, 1, 10, 4, 0, 55), &tz), LbugError);
+    lbug_timestamp_ms_t ms;
+    ASSERT_EQ(lbug_timestamp_ms_from_tm(makeTm(300000000, 1, 1, 0, 0, 0), &ms), LbugError);
+}
+
+TEST(CApiTemporalConversionTest, TimestampFromTmOutsideTimestampRange) {
+#ifdef _WIN32
+    GTEST_SKIP();
+#endif
+    lbug_timestamp_t ts;
+    lbug_timestamp_tz_t tz;
+    lbug_timestamp_ms_t ms;
+    lbug_timestamp_sec_t sec;
+    auto first = makeTm(-290307, 1, 1, 0, 0, 0);
+    ASSERT_EQ(lbug_timestamp_from_tm(first, &ts), LbugSuccess);
+    ASSERT_EQ(ts.value, int64_t{Date::MIN_DAYS} * Interval::MICROS_PER_DAY);
+    ASSERT_EQ(lbug_timestamp_tz_from_tm(first, &tz), LbugSuccess);
+    ASSERT_EQ(lbug_timestamp_ms_from_tm(first, &ms), LbugSuccess);
+    ASSERT_EQ(lbug_timestamp_sec_from_tm(first, &sec), LbugSuccess);
+    auto before = makeTm(-290308, 12, 31, 23, 59, 59);
+    ASSERT_EQ(lbug_timestamp_from_tm(before, &ts), LbugError);
+    ASSERT_EQ(lbug_timestamp_tz_from_tm(before, &tz), LbugError);
+    ASSERT_EQ(lbug_timestamp_ms_from_tm(before, &ms), LbugError);
+    ASSERT_EQ(lbug_timestamp_sec_from_tm(before, &sec), LbugError);
+    auto after = makeTm(300000, 1, 1, 0, 0, 0);
+    ASSERT_EQ(lbug_timestamp_ms_from_tm(after, &ms), LbugError);
+    ASSERT_EQ(lbug_timestamp_sec_from_tm(after, &sec), LbugError);
+}
+
+TEST(CApiTemporalConversionTest, FromTmUnnormalizedEpochMinusOneSecond) {
+#ifdef _WIN32
+    GTEST_SKIP();
+#endif
+    // 1970-01-01 00:00:-1 normalizes to 1969-12-31 23:59:59.
+    auto tm = makeTm(1970, 1, 1, 0, 0, -1);
+    lbug_timestamp_t timestamp;
+    ASSERT_EQ(lbug_timestamp_from_tm(tm, &timestamp), LbugSuccess);
+    ASSERT_EQ(timestamp.value, -1000000);
+    lbug_date_t date;
+    ASSERT_EQ(lbug_date_from_tm(tm, &date), LbugSuccess);
+    ASSERT_EQ(date.days, -1);
+}
+
+TEST(CApiTemporalConversionTest, FromTmSecondSixtyBeforeEpoch) {
+    auto tm = makeTm(1969, 12, 31, 23, 59, 60);
+    lbug_timestamp_t timestamp;
+    lbug_date_t date;
+#ifdef _WIN32
+    // The Windows conversion rejects a 60th second, and the failure is not taken for the
+    // second before the epoch.
+    ASSERT_EQ(lbug_timestamp_from_tm(tm, &timestamp), LbugError);
+    ASSERT_EQ(lbug_date_from_tm(tm, &date), LbugError);
+#else
+    ASSERT_EQ(lbug_timestamp_from_tm(tm, &timestamp), LbugSuccess);
+    ASSERT_EQ(timestamp.value, 0);
+    ASSERT_EQ(lbug_date_from_tm(tm, &date), LbugSuccess);
+    ASSERT_EQ(date.days, 0);
+#endif
+}
+
+TEST(CApiTemporalConversionTest, FromTmInvalidInputStillErrors) {
+#ifdef _WIN32
+    GTEST_SKIP();
+#endif
+    // timegm returns -1 because the normalized year does not fit an int.
+    auto tm = makeTm(1900, 13, 1, 0, 0, 0);
+    tm.tm_year = INT_MAX;
+    lbug_timestamp_ns_t ns;
+    ASSERT_EQ(lbug_timestamp_ns_from_tm(tm, &ns), LbugError);
+    lbug_timestamp_ms_t ms;
+    ASSERT_EQ(lbug_timestamp_ms_from_tm(tm, &ms), LbugError);
+    lbug_timestamp_sec_t sec;
+    ASSERT_EQ(lbug_timestamp_sec_from_tm(tm, &sec), LbugError);
+    lbug_timestamp_tz_t tz;
+    ASSERT_EQ(lbug_timestamp_tz_from_tm(tm, &tz), LbugError);
+    lbug_timestamp_t timestamp;
+    ASSERT_EQ(lbug_timestamp_from_tm(tm, &timestamp), LbugError);
+    lbug_date_t date;
+    ASSERT_EQ(lbug_date_from_tm(tm, &date), LbugError);
 }
 
 TEST(CApiValueTestEmptyDB, NullHandleReturnsErrorNotCrash) {
