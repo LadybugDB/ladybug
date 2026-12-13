@@ -780,6 +780,160 @@ True|2
 5001|1252
 ]
 
+# COUNT legs unnested on an equality whose two sides are different expressions: the count is
+# grouped by the inner side (b.val for b.val = a.val), and only the count comes back from the join.
+-DEFINE_STATEMENT_BLOCK COUNT_BUILD_KEY [
+-LOG CountNonKeyEquality
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (b:B) WHERE b.val = a.val } AS c;
+---- 4
+1|1
+2|0
+3|1
+4|1
+-LOG CountPrimaryKeyEquality
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (b:B) WHERE b.id = a.val } AS c;
+---- 4
+1|1
+2|0
+3|1
+4|0
+-LOG CountInlinePrimaryKey
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (b:B {id: a.val}) } AS c;
+---- 4
+1|1
+2|0
+3|1
+4|0
+-LOG CountConnectedPatternAndEquality
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (a)-[:R]->(b:B) WHERE b.val = a.val } AS c;
+---- 4
+1|1
+2|0
+3|0
+4|0
+-LOG CountRecursivePatternAndEquality
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (a)-[:E*1..2]->(b:A) WHERE b.val = a.val } AS c;
+---- 4
+1|1
+2|0
+3|0
+4|0
+-LOG CountEqualityInWhere
+-STATEMENT MATCH (a:A) WHERE COUNT { MATCH (b:B) WHERE b.val = a.val } = 0 RETURN a.id;
+---- 1
+2
+-STATEMENT MATCH (a:A) WHERE COUNT { MATCH (b:B) WHERE b.val = a.val } >= 1 RETURN a.id;
+---- 3
+1
+3
+4
+-LOG CountEqualityFromUnwind
+-STATEMENT UNWIND [10, NULL, 20, 10] AS v RETURN v, COUNT { MATCH (b:B) WHERE b.val = v } AS c;
+---- 4
+10|1
+10|1
+20|1
+|0
+-LOG CountEqualityAfterAggregation
+-STATEMENT MATCH (a:A) WITH a.val AS v, count(*) AS n, max(a.id) AS mid
+           RETURN v, n, COUNT { MATCH (b:B) WHERE b.val = v } AS c, EXISTS { MATCH (x:A {id: mid})-[:E]->() } AS e;
+---- 3
+10|2|1|True
+20|1|1|False
+|1|0|True
+-LOG CountEqualityOverMultiLabelNodes
+-STATEMENT MATCH (n:A:B) RETURN n.id, COUNT { MATCH (m:A:B) WHERE m.val = n.val } AS c;
+---- 7
+1|3
+2|0
+3|3
+4|2
+10|3
+11|0
+12|2
+-STATEMENT MATCH (n:A:B) RETURN n.id, COUNT { MATCH (m:A:B) WHERE m.val = n.val AND m.id <> n.id } AS c;
+---- 7
+1|2
+2|0
+3|2
+4|1
+10|2
+11|0
+12|1
+-LOG CountEqualityAcrossVectors
+-STATEMENT UNWIND range(0, 5000) AS i WITH CASE WHEN i % 1000 = 0 THEN NULL ELSE i % 3 * 10 + 10 END AS x
+           WITH x, COUNT { MATCH (b:B) WHERE b.val = x } AS c RETURN c, count(*);
+---- 2
+0|1671
+1|3330
+]
+
+# EXISTS and COUNT after a write in the same statement read the written state, as OPTIONAL MATCH
+# does. Each write is rolled back so the later blocks see the original graph.
+-DEFINE_STATEMENT_BLOCK WRITES_BEFORE_SUBQUERY [
+-LOG CreateThenUncorrelatedSubqueries
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:A) WHERE a.id = 1 CREATE (n:B {id: 77}) WITH a, n
+           RETURN a.id, EXISTS { MATCH (b:B) WHERE b.id = 77 } AS e, COUNT { MATCH (b:B) } AS c;
+---- 1
+1|True|4
+-STATEMENT ROLLBACK;
+---- ok
+-LOG CreateThenCorrelatedSubqueries
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:A) WHERE a.id = 1 CREATE (a)-[:R]->(n:B {id: 77}) WITH a, n
+           RETURN a.id, EXISTS { MATCH (a)-[:R]->(b:B) WHERE b.id = n.id } AS e, COUNT { MATCH (a)-[:R]->(b:B) } AS c;
+---- 1
+1|True|3
+-STATEMENT ROLLBACK;
+---- ok
+-LOG SetThenCorrelatedSubqueries
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:A) SET a.val = a.id * 100, a.flag = 5 WITH a
+           RETURN a.id, COUNT { MATCH (b:A) WHERE b.val = a.val } AS c, EXISTS { MATCH (a)-[:E]->(n:A) WHERE n.flag = 5 } AS e;
+---- 4
+1|1|True
+2|1|True
+3|1|True
+4|1|False
+-STATEMENT ROLLBACK;
+---- ok
+-LOG SetThenExistsInWhere
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:A) SET a.flag = 5 WITH a WHERE EXISTS { MATCH (a)-[:E]->(n:A) WHERE n.flag = 5 } RETURN a.id;
+---- 3
+1
+2
+3
+-STATEMENT ROLLBACK;
+---- ok
+-LOG DeleteThenCorrelatedSubqueries
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:A)-[r:R]->(b:B) WHERE b.id = 10 DELETE r WITH a
+           RETURN a.id, COUNT { MATCH (a)-[:R]->(:B) } AS c, EXISTS { MATCH (a)-[:R]->(:B {id: 10}) } AS e;
+---- 1
+1|1|False
+-STATEMENT ROLLBACK;
+---- ok
+-LOG DetachDeleteThenUncorrelatedSubqueries
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (b:B) WHERE b.id = 12 DETACH DELETE b WITH count(*) AS d
+           RETURN d, COUNT { MATCH (x:B) } AS c, EXISTS { MATCH (x:B {id: 12}) } AS e;
+---- 1
+1|2|False
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (a:A)-[:R]->(b:B) RETURN count(*), sum(a.val), sum(b.id);
+---- 1
+3|30|32
+]
+
 -DEFINE_STATEMENT_BLOCK WRITES [
 -LOG UncommittedRowsSeenBySubqueries
 -STATEMENT BEGIN TRANSACTION;
@@ -829,6 +983,8 @@ True|2
 -INSERT_STATEMENT_BLOCK NULL_KEY_REPLAY
 -INSERT_STATEMENT_BLOCK NULL_OUTER_NODE
 -INSERT_STATEMENT_BLOCK SCENARIOS
+-INSERT_STATEMENT_BLOCK COUNT_BUILD_KEY
+-INSERT_STATEMENT_BLOCK WRITES_BEFORE_SUBQUERY
 -INSERT_STATEMENT_BLOCK WRITES
 
 -CASE DecorrelationSemanticsOptimizerOff
@@ -841,4 +997,6 @@ True|2
 -INSERT_STATEMENT_BLOCK NULL_KEY_REPLAY
 -INSERT_STATEMENT_BLOCK NULL_OUTER_NODE
 -INSERT_STATEMENT_BLOCK SCENARIOS
+-INSERT_STATEMENT_BLOCK COUNT_BUILD_KEY
+-INSERT_STATEMENT_BLOCK WRITES_BEFORE_SUBQUERY
 -INSERT_STATEMENT_BLOCK WRITES
