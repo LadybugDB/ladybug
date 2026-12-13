@@ -20,8 +20,14 @@ static bool isJsonText(const LogicalType& type) {
 // yyjson merges and copies a document recursively, one stack frame per level of nesting.
 static constexpr uint64_t MAX_DEPTH = 1000;
 
-static void checkDepth(std::string_view text) {
-    uint64_t depth = 0;
+static void enterLevel(uint64_t depth) {
+    if (depth > MAX_DEPTH) {
+        throw RuntimeException(std::format(
+            "Cannot merge into a JSON property: JSON nested deeper than {} levels.", MAX_DEPTH));
+    }
+}
+
+static void checkDepth(std::string_view text, uint64_t depth = 0) {
     auto inString = false;
     for (auto i = 0u; i < text.size(); ++i) {
         auto c = text[i];
@@ -34,14 +40,55 @@ static void checkDepth(std::string_view text) {
         } else if (c == '"') {
             inString = true;
         } else if (c == '{' || c == '[') {
-            if (++depth > MAX_DEPTH) {
-                throw RuntimeException(std::format(
-                    "Cannot merge into a JSON property: JSON nested deeper than {} levels.",
-                    MAX_DEPTH));
-            }
+            enterLevel(++depth);
         } else if ((c == '}' || c == ']') && depth > 0) {
             --depth;
         }
+    }
+}
+
+static void checkDepth(const ValueVector& vec, sel_t pos, uint64_t depth);
+
+static void checkEntriesDepth(const ValueVector& vec, sel_t pos, const ValueVector& entries,
+    uint64_t depth) {
+    enterLevel(depth);
+    auto entry = vec.getValue<list_entry_t>(pos);
+    for (auto i = 0u; i < entry.size; ++i) {
+        checkDepth(entries, entry.offset + i, depth);
+    }
+}
+
+// Covers what jsonify turns into nested JSON: it recurses too, and copies JSON values it finds.
+static void checkDepth(const ValueVector& vec, sel_t pos, uint64_t depth) {
+    if (vec.isNull(pos)) {
+        return;
+    }
+    switch (vec.dataType.getLogicalTypeID()) {
+    case LogicalTypeID::JSON:
+        checkDepth(vec.getValue<string_t>(pos).getAsStringView(), depth);
+        break;
+    case LogicalTypeID::LIST:
+    case LogicalTypeID::ARRAY:
+        checkEntriesDepth(vec, pos, *ListVector::getDataVector(&vec), depth + 1);
+        break;
+    case LogicalTypeID::MAP:
+        checkEntriesDepth(vec, pos, *MapVector::getValueVector(&vec), depth + 1);
+        break;
+    case LogicalTypeID::UNION: {
+        auto tag = UnionVector::getTagVector(&vec)->getValue<union_field_idx_t>(pos);
+        checkDepth(*UnionVector::getValVector(&vec, tag), pos, depth);
+    } break;
+    case LogicalTypeID::RECURSIVE_REL:
+    case LogicalTypeID::NODE:
+    case LogicalTypeID::REL:
+    case LogicalTypeID::STRUCT:
+        enterLevel(depth + 1);
+        for (const auto& field : StructVector::getFieldVectors(&vec)) {
+            checkDepth(*field, pos, depth + 1);
+        }
+        break;
+    default:
+        break;
     }
 }
 
@@ -57,10 +104,15 @@ static JsonWrapper parseJson(std::string text) {
     return JsonWrapper(doc);
 }
 
+static JsonWrapper jsonifyChecked(const ValueVector& vec, sel_t pos) {
+    checkDepth(vec, pos, 0);
+    return jsonify(vec, pos);
+}
+
 static JsonWrapper readPatch(const ValueVector& patch, sel_t pos) {
     auto json = isJsonText(patch.dataType) ?
                     parseJson(patch.getValue<string_t>(pos).getAsString()) :
-                    jsonify(patch, pos);
+                    jsonifyChecked(patch, pos);
     if (!yyjson_is_obj(yyjson_doc_get_root(json.ptr))) {
         throw RuntimeException(
             "Cannot merge into a JSON property: the value to merge is not a JSON object.");
