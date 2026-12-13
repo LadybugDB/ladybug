@@ -391,28 +391,28 @@ public:
     // rows plus y = x, so the membership test hash-joins instead of scanning a list
     // per row. Rewrites predicates in place; extends leftPlan with UNWIND + DISTINCT.
     // Returns false (leaving everything untouched) unless the shape provably preserves
-    // semantics. See plan_subquery.cpp for the conditions.
+    // semantics. See plan_collect_membership.cpp for the conditions.
     bool tryUnnestCollectMembership(const binder::QueryGraphCollection& queryGraphCollection,
         binder::expression_vector& predicates, LogicalPlan& leftPlan);
     // Property collect-membership unnest with PK-seeded chain (Q12): rewrites
     // `node.Prop IN COLLECT(node.Prop)` + plans the leg as a PK-seeded chain with an
-    // anchor meet (see plan_subquery.cpp). Consumes the whole leg on success.
+    // anchor meet (see plan_seeded_chain.cpp). Consumes the whole leg on success.
     bool tryPlanPropertySeededChain(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& predicates, LogicalPlan& leftPlan);
     // Scalar-seeded chain for correlated PK equalities (Q6): plans a leg with
     // `node.Prop = <outer scalar>` (node PK) as a PK-seeded chain decorrelated via
-    // ACCUMULATE + EXPRESSIONS_SCAN (see plan_subquery.cpp). Consumes the whole leg.
+    // ACCUMULATE + EXPRESSIONS_SCAN (see plan_seeded_chain.cpp). Consumes the whole leg.
     bool tryPlanScalarSeededChain(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& predicates, LogicalPlan& leftPlan);
     // Bound expand: single-hop regular MATCH with exactly one bound endpoint as a
     // correlated index-nested-loop over CSR instead of scan + hash join. Shares the
     // lookup-join guards (small flat trusted outer, same cardinality cap) so the two
-    // INLJ paths do not diverge; see plan_subquery.cpp for conditions.
+    // INLJ paths do not diverge; see plan_bound_expand.cpp for conditions.
     bool tryPlanBoundExpand(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& predicates, LogicalPlan& leftPlan);
     // Staged distinct pre-aggregation over LEFT-join chains: AGGREGATE(keys=K, all COUNT
     // DISTINCT) over a left-deep LEFT-only chain becomes per-stage aggregates grouping
-    // by K plus payloads (see plan_subquery.cpp). Runs at appendAggregate time;
+    // by K plus payloads (see plan_distinct_pre_aggregate.cpp). Runs at appendAggregate time;
     // returns true when the plan was rewritten (caller appends nothing).
     bool tryPreAggregateDistinctLeftChain(const binder::expression_vector& keys,
         const binder::expression_vector& aggregates, LogicalPlan& plan);
