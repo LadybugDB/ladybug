@@ -186,3 +186,131 @@ Overflow exception: Date value is out of range
 -STATEMENT RETURN last_day(timestamp('294247-01-10 04:00:54.775807')), last_day(make_date(-290307, 1, 1)), last_day(date('2020-02-10')), last_day(date('2021-02-10'));
 ---- 1
 294247-01-31|290308-01-31 (BC)|2020-02-29|2021-02-28
+
+-CASE IntervalOrderByExtremes
+-STATEMENT CREATE NODE TABLE ivl(id INT64, i INTERVAL, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:ivl {id: 1, i: to_months(-2147483648) + to_days(-2147483648) + to_microseconds(-9223372036854775808)}), (:ivl {id: 2, i: to_months(-2147483648) - to_days(30)}), (:ivl {id: 3, i: to_months(-2147483648)}), (:ivl {id: 4, i: to_microseconds(-9223372036854775808)}), (:ivl {id: 5, i: to_days(-30)}), (:ivl {id: 6, i: to_days(0)}), (:ivl {id: 7, i: interval('1 month')}), (:ivl {id: 8, i: to_microseconds(9223372036854775807)}), (:ivl {id: 9, i: to_months(2147483647)}), (:ivl {id: 10, i: to_months(2147483647) + to_days(30)}), (:ivl {id: 11, i: to_months(2147483647) + to_days(2147483647) + to_microseconds(9223372036854775807)}), (:ivl {id: 12});
+---- ok
+-STATEMENT MATCH (t:ivl) RETURN t.id, t.i ORDER BY t.i;
+-CHECK_ORDER
+---- 12
+1|-178956970 years -8 months -2147483648 days -2562047788:00:54.775808
+2|-178956970 years -8 months -30 days
+3|-178956970 years -8 months
+4|-2562047788:00:54.775808
+5|-30 days
+6|00:00:00
+7|1 month
+8|2562047788:00:54.775807
+9|178956970 years 7 months
+10|178956970 years 7 months 30 days
+11|178956970 years 7 months 2147483647 days 2562047788:00:54.775807
+12|
+-STATEMENT MATCH (t:ivl) RETURN t.id ORDER BY t.i DESC;
+-CHECK_ORDER
+---- 12
+12
+11
+10
+9
+8
+7
+6
+5
+4
+3
+2
+1
+-STATEMENT MATCH (t:ivl) RETURN t.id ORDER BY t.i LIMIT 3;
+-CHECK_ORDER
+---- 3
+1
+2
+3
+-STATEMENT MATCH (t:ivl) RETURN t.id ORDER BY t.i DESC LIMIT 3;
+-CHECK_ORDER
+---- 3
+12
+11
+10
+-STATEMENT MATCH (t:ivl) RETURN t.id ORDER BY t.i SKIP 8 LIMIT 4;
+-CHECK_ORDER
+---- 4
+9
+10
+11
+12
+-STATEMENT MATCH (t:ivl) RETURN t.id % 2 AS p, t.id ORDER BY p, t.i DESC;
+-CHECK_ORDER
+---- 12
+0|12
+0|10
+0|8
+0|6
+0|4
+0|2
+1|11
+1|9
+1|7
+1|5
+1|3
+1|1
+-STATEMENT UNWIND [interval('1 month') + to_microseconds(1), interval('1 month'), interval('30 days'), interval('720 hours'), interval('29 days 24 hours'), interval('29 days 23:59:59.999999')] AS i UNWIND [2, 1] AS k RETURN k ORDER BY i, k;
+-CHECK_ORDER
+---- 12
+1
+2
+1
+1
+1
+1
+2
+2
+2
+2
+1
+2
+# 30000 keys fill several sort blocks; the hashes are those of k = 0..29999 ascending and descending.
+-STATEMENT UNWIND range(0, 29999) AS k WITH k, to_days(30 * (k - 15000)) + CASE WHEN k < 15000 THEN to_months(-2147483648) ELSE to_months(2147483647) END AS i RETURN k ORDER BY i;
+-CHECK_ORDER
+---- hash
+30000 tuples hashed to ff727011cd0d105dc4ef354baeb9c6a3
+-STATEMENT UNWIND range(0, 29999) AS k RETURN k ORDER BY k;
+-CHECK_ORDER
+---- hash
+30000 tuples hashed to ff727011cd0d105dc4ef354baeb9c6a3
+-STATEMENT UNWIND range(0, 29999) AS k WITH k, to_days(30 * (k - 15000)) + CASE WHEN k < 15000 THEN to_months(-2147483648) ELSE to_months(2147483647) END AS i RETURN k ORDER BY i DESC;
+-CHECK_ORDER
+---- hash
+30000 tuples hashed to 473c3cb24b6aab4e090100ca6514328c
+-STATEMENT UNWIND range(0, 29999) AS k RETURN k ORDER BY k DESC;
+-CHECK_ORDER
+---- hash
+30000 tuples hashed to 473c3cb24b6aab4e090100ca6514328c
+-STATEMENT UNWIND range(0, 29999) AS k WITH k, to_days(30 * (k - 15000)) + CASE WHEN k < 15000 THEN to_months(-2147483648) ELSE to_months(2147483647) END AS i RETURN k ORDER BY i SKIP 14998 LIMIT 4;
+-CHECK_ORDER
+---- 4
+14998
+14999
+15000
+15001
+-STATEMENT UNWIND range(0, 29999) AS k WITH k, to_days(30 * (k - 15000)) + CASE WHEN k < 15000 THEN to_months(-2147483648) ELSE to_months(2147483647) END AS i RETURN k ORDER BY i DESC LIMIT 3;
+-CHECK_ORDER
+---- 3
+29999
+29998
+29997
+# Rows arrive in descending k, so after the first top-k reduce the boundary filter admits rows from the other half.
+-STATEMENT UNWIND range(0, 29999) AS j WITH 29999 - j AS k WITH k, to_days(30 * (k - 15000)) + CASE WHEN k < 15000 THEN to_months(-2147483648) ELSE to_months(2147483647) END AS i RETURN k ORDER BY i LIMIT 3;
+-CHECK_ORDER
+---- 3
+0
+1
+2
+-STATEMENT UNWIND range(0, 29999) AS j WITH 29999 - j AS k WITH k, to_days(30 * (k - 15000)) + CASE WHEN k < 15000 THEN to_months(-2147483648) ELSE to_months(2147483647) END AS i RETURN k ORDER BY i SKIP 5000 LIMIT 3;
+-CHECK_ORDER
+---- 3
+5000
+5001
+5002
