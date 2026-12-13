@@ -464,9 +464,9 @@ static const Expression* unwrapCast(const Expression* expr) {
 
 namespace {
 
-// The grid a cast snaps values to, in the comparison unit: a cast to DATE truncates to the start
-// of the day, a cast to an integer type rounds to the nearest integer (ties to even, as FLOAT and
-// DOUBLE casts do).
+// The grid a type's values lie on and a cast to it snaps to, in the comparison unit: a cast to
+// DATE truncates to the start of the day, a cast to an integer type rounds to the nearest integer
+// (ties to even, as FLOAT and DOUBLE casts do).
 struct CastGrid {
     double step;
     bool rounds;
@@ -489,9 +489,9 @@ struct CastGrid {
 
 } // namespace
 
-// The grid of a cast to `type`. Other types count as continuous: nanosecond values pass 2^53 and
-// DECIMAL steps such as 0.1 are not exact in double, so a value or constant on a step could land
-// one step off.
+// The grid the values of `type` lie on, which a cast to `type` snaps to. Other types count as
+// continuous: nanosecond values pass 2^53 and DECIMAL steps such as 0.1 are not exact in double,
+// so a value or constant on a step could land one step off.
 static std::optional<CastGrid> getTypeGrid(const LogicalType& type, double unitNanos) {
     if (type.getLogicalTypeID() == LogicalTypeID::DATE) {
         return CastGrid{static_cast<double>(Interval::NANOS_PER_DAY) / unitNanos, false};
@@ -524,8 +524,9 @@ static std::optional<CastGrid> getCastGrid(const Expression* expr, double unitNa
     return grid;
 }
 
-// Selectivity of `property OP constant` for ordered comparisons, as the fraction of the
-// observed [min, max] range satisfying OP under uniformity, clamped to [0, 1]. A filter
+// Selectivity of `property OP constant` for ordered comparisons, as the share of the observed
+// [min, max] range satisfying OP with the values spread evenly over it, clamped to [0, 1]: the
+// share of the values in it for integer and DATE properties, of its length otherwise. A filter
 // keeping every row (e.g. `c.length >= 0` when min is 0) estimates 1.0 instead of the
 // fixed 0.1 below, so the DP comparison sees true cardinalities; a filter outside the
 // range estimates 0 (exactly one row via atLeastOne at the call site). Anything else
@@ -613,13 +614,26 @@ static std::optional<double> getRangeSelectivity(main::ClientContext* context,
         }
         selectivity = keeps ? 1.0 : 0.0;
     } else {
-        // A cast that snaps the values moves the split from c to where the cast reaches it.
-        const auto split = grid.has_value() ? grid->split(c, effectiveOp) : c;
-        if (effectiveOp == ExpressionType::GREATER_THAN ||
-            effectiveOp == ExpressionType::GREATER_THAN_EQUALS) {
-            selectivity = (maxValue - split) / (maxValue - minValue);
+        const auto keepsUpperPart = effectiveOp == ExpressionType::GREATER_THAN ||
+                                    effectiveOp == ExpressionType::GREATER_THAN_EQUALS;
+        const auto propGrid = getTypeGrid(propSide->getDataType(), unitNanos);
+        if (propGrid.has_value() && !grid.has_value()) {
+            // The property's values lie on a grid, so [min, max] holds a countable number of them
+            // and the predicate keeps those on one side of the first value at or above c (above c
+            // for > and <=). A length ratio gives the value at one end of the range no share:
+            // `x >= max` keeps nothing and `x > min` everything. No built-in cast snaps these
+            // properties to a coarser grid; one that did would keep the length ratio below.
+            const auto step = propGrid->step;
+            const auto firstUpperValue = CastGrid{step, false}.split(c, effectiveOp);
+            const auto numValues = (maxValue - minValue) / step + 1;
+            const auto numLowerValues = std::round((firstUpperValue - minValue) / step);
+            selectivity =
+                (keepsUpperPart ? numValues - numLowerValues : numLowerValues) / numValues;
         } else {
-            selectivity = (split - minValue) / (maxValue - minValue);
+            // A cast that snaps the values moves the split from c to where the cast reaches it.
+            const auto split = grid.has_value() ? grid->split(c, effectiveOp) : c;
+            selectivity =
+                (keepsUpperPart ? maxValue - split : split - minValue) / (maxValue - minValue);
         }
     }
     return std::min(1.0, std::max(0.0, selectivity));
