@@ -314,3 +314,26 @@ Overflow exception: Date value is out of range
 5000
 5001
 5002
+
+-CASE ParquetIntervalCarriesWholeDays
+-STATEMENT COPY (RETURN interval('1200 hours') AS i, interval('49 days 17:02:47.296') AS j, interval('1193:02:47.295') AS k, interval('1193:02:47.296') AS l) TO '${DATABASE_PATH}/interval_carry.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/interval_carry.parquet' RETURN i, j, k, l, i = interval('1200 hours'), l = interval('1193:02:47.296');
+---- 1
+50 days|49 days 17:02:47.296|1193:02:47.295|49 days 17:02:47.296|True|True
+-STATEMENT COPY (RETURN interval('9223372036854775 milliseconds') AS i, to_days(2147483597) + to_hours(1200) AS j) TO '${DATABASE_PATH}/interval_carry_max.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/interval_carry_max.parquet' RETURN i, j, i = interval('9223372036854775 milliseconds');
+---- 1
+106751991 days 04:00:54.775|2147483647 days|True
+-STATEMENT COPY (RETURN to_days(2147483598) + to_hours(1200) AS i, to_days(2147483637) + to_hours(1320) AS j, to_days(2147483647) + interval('1193:02:47.295') AS k) TO '${DATABASE_PATH}/interval_carry_partial.parquet';
+---- ok
+-STATEMENT LOAD FROM '${DATABASE_PATH}/interval_carry_partial.parquet' RETURN i, j, k, i = to_days(2147483598) + to_hours(1200), j = to_days(2147483637) + to_hours(1320);
+---- 1
+2147483647 days 24:00:00|2147483647 days 1080:00:00|2147483647 days 1193:02:47.295|True|True
+-STATEMENT COPY (RETURN to_days(2147483647) + interval('1193:02:47.296') AS i) TO '${DATABASE_PATH}/interval_carry_overflow.parquet';
+---- error
+Overflow exception: Interval value is out of range
+-STATEMENT COPY (RETURN to_days(2147483640) + to_hours(1400) AS i) TO '${DATABASE_PATH}/interval_carry_overflow.parquet';
+---- error
+Overflow exception: Interval value is out of range

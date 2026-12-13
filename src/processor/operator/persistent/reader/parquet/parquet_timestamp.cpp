@@ -2,6 +2,8 @@
 
 #include <cstring>
 
+#include "common/types/temporal_arith.h"
+
 namespace lbug {
 namespace processor {
 
@@ -27,7 +29,9 @@ int64_t ParquetTimeStampUtils::impalaTimestampToMicroseconds(const Int96& impala
     int64_t nanoSeconds = 0;
     memcpy(&nanoSeconds, &impalaTimestamp.value, sizeof(nanoSeconds));
     auto microseconds = nanoSeconds / NANOSECONDS_PER_MICRO;
-    return daysSinceEpoch * MICROSECONDS_PER_DAY + microseconds;
+    auto dayMicros = common::temporal::mul(daysSinceEpoch, MICROSECONDS_PER_DAY,
+        common::temporal::Kind::TIMESTAMP);
+    return common::temporal::add(dayMicros, microseconds, common::temporal::Kind::TIMESTAMP);
 }
 
 common::date_t ParquetTimeStampUtils::parquetIntToDate(const int32_t& raw_date) {
