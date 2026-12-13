@@ -153,8 +153,11 @@ bool Timestamp::tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& 
         }
         int hour_offset = 0, minute_offset = 0;
         if (Timestamp::tryParseUTCOffset(str, pos, len, hour_offset, minute_offset)) {
-            result.value -= hour_offset * Interval::MICROS_PER_HOUR +
-                            minute_offset * Interval::MICROS_PER_MINUTE;
+            int64_t offset = hour_offset * Interval::MICROS_PER_HOUR +
+                             minute_offset * Interval::MICROS_PER_MINUTE;
+            if (!function::SubtractInPlace::operation(result.value, offset, result.value)) {
+                return false;
+            }
         }
         // skip any spaces at the end
         while (pos < len && isspace(str[pos])) {
@@ -256,6 +259,9 @@ bool Timestamp::tryParseUTCOffset(const char* str, uint64_t& pos, uint64_t len, 
     }
     // we have an MM specifier: parse it
     minute_offset = (str[curpos] - '0') * 10 + (str[curpos + 1] - '0');
+    if (minute_offset >= Interval::MINS_PER_HOUR) {
+        return false;
+    }
     if (sign_char == '-') {
         minute_offset = -minute_offset;
     }
@@ -312,26 +318,21 @@ std::string Timestamp::getDateTimeHeader(const timestamp_t& timestamp) {
 }
 
 date_t Timestamp::getDate(timestamp_t timestamp) {
-    return date_t((timestamp.value + (timestamp.value < 0)) / Interval::MICROS_PER_DAY -
-                  (timestamp.value < 0));
+    // |INT64_MIN / MICROS_PER_DAY| < 2^27, so the day count fits int32.
+    return date_t(
+        static_cast<int32_t>(temporal::floorDiv(timestamp.value, Interval::MICROS_PER_DAY)));
 }
 
 dtime_t Timestamp::getTime(timestamp_t timestamp) {
-    date_t date = Timestamp::getDate(timestamp);
-    return dtime_t(timestamp.value - (int64_t(date.days) * int64_t(Interval::MICROS_PER_DAY)));
+    return dtime_t(temporal::floorMod(timestamp.value, Interval::MICROS_PER_DAY));
 }
 
 timestamp_t Timestamp::fromDateTime(date_t date, dtime_t time) {
     timestamp_t result;
-    // date_t holds a wider int32 range than [Date::MIN_YEAR, Date::MAX_YEAR];
-    // Date::convert DASSERTs (aborting Debug builds) on out-of-range inputs,
-    // so reject them here with an OverflowException instead.
-    {
-        static const int32_t minDays = Date::fromDate(Date::MIN_YEAR, 1, 1).days;
-        static const int32_t maxDays = Date::fromDate(Date::MAX_YEAR, 12, 31).days;
-        if (date.days < minDays || date.days > maxDays) {
-            temporal::throwOutOfRange(temporal::Kind::TIMESTAMP);
-        }
+    // Reject dates outside the DATE range with the TIMESTAMP message before
+    // Date::convert rejects them with the DATE one.
+    if (date.days < Date::MIN_DAYS || date.days > Date::MAX_DAYS) {
+        temporal::throwOutOfRange(temporal::Kind::TIMESTAMP);
     }
     int32_t year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, microsecond = -1;
     Date::convert(date, year, month, day);
@@ -340,6 +341,12 @@ timestamp_t Timestamp::fromDateTime(date_t date, dtime_t time) {
         temporal::mul<int64_t>(date.days, Interval::MICROS_PER_DAY, temporal::Kind::TIMESTAMP);
     result.value = temporal::add(dayMicros, time.micros, temporal::Kind::TIMESTAMP);
     return result;
+}
+
+void Timestamp::validate(timestamp_t timestamp) {
+    if (!isValid(timestamp)) {
+        temporal::throwOutOfRange(temporal::Kind::TIMESTAMP);
+    }
 }
 
 void Timestamp::convert(timestamp_t timestamp, date_t& out_date, dtime_t& out_time) {

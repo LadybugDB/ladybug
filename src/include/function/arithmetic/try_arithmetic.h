@@ -239,80 +239,35 @@ bool inline TryMultiply::operation(int32_t& left, int32_t& right, int32_t& resul
     return tryMultiplyWithOverflowCheck<int32_t, int64_t>(left, right, result);
 }
 
+// The int64 multiply check for compilers without __builtin_mul_overflow, such as MSVC. The
+// product fits iff |left| <= limit / |right|, where the limit is 2^63 for a negative product and
+// 2^63 - 1 otherwise. The magnitudes are computed in uint64_t, so INT64_MIN needs no special case.
+inline bool tryMultiplyInt64Portable(int64_t left, int64_t right, int64_t& result) {
+    const bool negative = (left < 0) != (right < 0);
+    const uint64_t leftAbs =
+        left < 0 ? uint64_t{0} - static_cast<uint64_t>(left) : static_cast<uint64_t>(left);
+    const uint64_t rightAbs =
+        right < 0 ? uint64_t{0} - static_cast<uint64_t>(right) : static_cast<uint64_t>(right);
+    const uint64_t limit =
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + (negative ? 1 : 0);
+    if (rightAbs != 0 && leftAbs > limit / rightAbs) {
+        return false;
+    }
+    const uint64_t product = leftAbs * rightAbs;
+    result = static_cast<int64_t>(negative ? uint64_t{0} - product : product);
+    return true;
+}
+
 template<>
 bool inline TryMultiply::operation(int64_t& left, int64_t& right, int64_t& result) {
 #if (__GNUC__ >= 5) || defined(__clang__)
     if (__builtin_mul_overflow(left, right, &result)) {
         return false;
     }
-#else
-    if (left == std::numeric_limits<int64_t>::min()) {
-        if (right == 0) {
-            result = 0;
-            return true;
-        }
-        if (right == 1) {
-            result = left;
-            return true;
-        }
-        return false;
-    }
-    if (right == std::numeric_limits<int64_t>::min()) {
-        if (left == 0) {
-            result = 0;
-            return true;
-        }
-        if (left == 1) {
-            result = right;
-            return true;
-        }
-        return false;
-    }
-    uint64_t left_non_negative = uint64_t(std::abs(left));
-    uint64_t right_non_negative = uint64_t(std::abs(right));
-    // split values into 2 32-bit parts
-    uint64_t left_high_bits = left_non_negative >> 32;
-    uint64_t left_low_bits = left_non_negative & 0xffffffff;
-    uint64_t right_high_bits = right_non_negative >> 32;
-    uint64_t right_low_bits = right_non_negative & 0xffffffff;
-
-    // check the high bits of both
-    // the high bits define the overflow
-    if (left_high_bits == 0) {
-        if (right_high_bits != 0) {
-            // only the right has high bits set
-            // multiply the high bits of right with the low bits of left
-            // multiply the low bits, and carry any overflow to the high bits
-            // then check for any overflow
-            auto low_low = left_low_bits * right_low_bits;
-            auto low_high = left_low_bits * right_high_bits;
-            auto high_bits = low_high + (low_low >> 32);
-            if (high_bits & 0xffffff80000000) {
-                // there is! abort
-                return false;
-            }
-        }
-    } else if (right_high_bits == 0) {
-        // only the left has high bits set
-        // multiply the high bits of left with the low bits of right
-        // multiply the low bits, and carry any overflow to the high bits
-        // then check for any overflow
-        auto low_low = left_low_bits * right_low_bits;
-        auto high_low = left_high_bits * right_low_bits;
-        auto high_bits = high_low + (low_low >> 32);
-        if (high_bits & 0xffffff80000000) {
-            // there is! abort
-            return false;
-        }
-    } else {
-        // both left and right have high bits set: guaranteed overflow
-        // abort!
-        return false;
-    }
-    // now we know that there is no overflow, we can just perform the multiplication
-    result = left * right;
-#endif
     return true;
+#else
+    return tryMultiplyInt64Portable(left, right, result);
+#endif
 }
 
 // reference from duckDB arithmetic.cpp

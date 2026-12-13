@@ -4,6 +4,7 @@
 
 #include "common/exception/conversion.h"
 #include "common/exception/overflow.h"
+#include "common/types/int128_t.h"
 #include "common/types/interval_t.h"
 #include "common/types/temporal_arith.h"
 #include "gtest/gtest.h"
@@ -55,6 +56,31 @@ TEST(TemporalArithTests, CheckedOps) {
     EXPECT_EQ(
         overflowMessage([] { mul<int64_t>(INT64_MAX, Interval::MICROS_PER_DAY, Kind::INTERVAL); }),
         "Overflow exception: Interval value is out of range");
+}
+
+// The portable check is what MSVC builds use; compare it, and TryMultiply on this compiler, with
+// the exact int128 product.
+TEST(TemporalArithTests, PortableInt64Multiply) {
+    const int64_t values[] = {0, 1, -1, 2, -2, 3037000499, 3037000500, -3037000500, 2562047788,
+        2562047789, -2562047789, Interval::MICROS_PER_HOUR, -Interval::MICROS_PER_HOUR, 4294967295,
+        4294967296, -4294967296, INT64_MAX / 2, INT64_MAX / 2 + 1, INT64_MIN / 2, INT64_MIN / 2 - 1,
+        INT64_MAX, INT64_MIN + 1, INT64_MIN};
+    for (auto left : values) {
+        for (auto right : values) {
+            int64_t expected = 0;
+            const bool fits = Int128_t::tryCast(int128_t(left) * int128_t(right), expected);
+            int64_t portable = 0;
+            EXPECT_EQ(lbug::function::tryMultiplyInt64Portable(left, right, portable), fits)
+                << left << " * " << right;
+            int64_t l = left, r = right, checked = 0;
+            EXPECT_EQ(lbug::function::TryMultiply::operation(l, r, checked), fits)
+                << left << " * " << right;
+            if (fits) {
+                EXPECT_EQ(portable, expected) << left << " * " << right;
+                EXPECT_EQ(checked, expected) << left << " * " << right;
+            }
+        }
+    }
 }
 
 TEST(TemporalArithTests, Narrow32) {
@@ -134,6 +160,16 @@ TEST(TemporalArithTests, IntervalAddition) {
     EXPECT_EQ(overflowMessage([] {
         interval_t result{};
         Interval::addition(result, INT64_MAX, "hours");
+    }),
+        intervalOutOfRange);
+    EXPECT_EQ(overflowMessage([] {
+        interval_t result{};
+        Interval::addition(result, INT64_MAX / Interval::MICROS_PER_HOUR + 1, "hours");
+    }),
+        intervalOutOfRange);
+    EXPECT_EQ(overflowMessage([] {
+        interval_t result{};
+        Interval::addition(result, 4294967295, "hours");
     }),
         intervalOutOfRange);
     EXPECT_EQ(overflowMessage([] {

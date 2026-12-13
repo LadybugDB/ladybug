@@ -2,6 +2,7 @@
 
 #include "common/exception/conversion.h"
 #include "common/types/interval_t.h"
+#include "common/types/temporal_arith.h"
 #include "common/types/timestamp_t.h"
 #include "function/cast/functions/numeric_cast.h"
 
@@ -17,6 +18,9 @@ struct Century {
 struct EpochMs {
     static inline void operation(int64_t& ms, common::timestamp_t& result) {
         result = common::Timestamp::fromEpochMilliSeconds(ms);
+        if (!common::Timestamp::isValid(result)) {
+            common::temporal::throwOutOfRange(common::temporal::Kind::TIMESTAMP);
+        }
     }
 };
 
@@ -27,6 +31,9 @@ struct ToTimestamp {
             throw common::ConversionException("Could not convert epoch seconds to TIMESTAMP");
         }
         result = common::timestamp_t(ms);
+        if (!common::Timestamp::isValid(result)) {
+            common::temporal::throwOutOfRange(common::temporal::Kind::TIMESTAMP);
+        }
     }
 };
 

@@ -86,6 +86,15 @@ public:
     // Create a Timestamp object from a specified (date, time) combination.
     LBUG_API static timestamp_t fromDateTime(date_t date, dtime_t time);
 
+    // True if the date part of a microsecond timestamp is within the DATE range. Every int64
+    // microsecond value is at or before MAX_YEAR-12-31, so only the lower bound is checked.
+    static bool isValid(timestamp_t timestamp) {
+        return timestamp.value >= int64_t{Date::MIN_DAYS} * Interval::MICROS_PER_DAY;
+    }
+
+    // Throws "Timestamp value is out of range" unless isValid(timestamp).
+    LBUG_API static void validate(timestamp_t timestamp);
+
     LBUG_API static bool tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& result);
 
     // Extract the date and time from a given timestamp object.
