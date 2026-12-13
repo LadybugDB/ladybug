@@ -24,10 +24,16 @@ public:
     bool hasHint() const { return hintRoot != nullptr; }
     std::shared_ptr<BoundJoinHintNode> getHint() const { return hintRoot; }
 
+    // OPTIONAL MATCH only: TRUE on the rows the clause matched and NULL on the rows it pads.
+    // Set when a path of the clause reads it (Binder::bindMatchedFlag).
+    void setMatchedFlag(std::shared_ptr<Expression> flag) { matchedFlag = std::move(flag); }
+    std::shared_ptr<Expression> getMatchedFlag() const { return matchedFlag; }
+
 private:
     QueryGraphCollection collection;
     common::MatchClauseType matchClauseType;
     std::shared_ptr<BoundJoinHintNode> hintRoot;
+    std::shared_ptr<Expression> matchedFlag;
 };
 
 } // namespace binder

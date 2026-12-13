@@ -235,6 +235,9 @@ public:
     std::unique_ptr<BoundReadingClause> bindReadingClause(
         const parser::ReadingClause& readingClause);
     std::unique_ptr<BoundReadingClause> bindMatchClause(const parser::ReadingClause& readingClause);
+    std::shared_ptr<Expression> bindMatchedFlag(
+        const std::vector<parser::PatternElement>& patternElements,
+        const BinderScope& scopeBeforeClause);
     std::shared_ptr<BoundJoinHintNode> bindJoinHint(
         const QueryGraphCollection& queryGraphCollection, const parser::JoinHintNode& joinHintNode);
     std::shared_ptr<BoundJoinHintNode> bindJoinNode(const parser::JoinHintNode& joinHintNode);

@@ -45,7 +45,8 @@ void Planner::planMatchClause(const BoundReadingClause& readingClause, LogicalPl
         }
     } break;
     case MatchClauseType::OPTIONAL_MATCH: {
-        planOptionalMatch(*queryGraphCollection, predicates, plan, boundMatchClause.getHint());
+        planOptionalMatch(*queryGraphCollection, predicates, nullptr /* mark */,
+            boundMatchClause.getMatchedFlag(), plan, boundMatchClause.getHint());
     } break;
     default:
         UNREACHABLE_CODE;

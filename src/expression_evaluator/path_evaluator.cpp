@@ -74,6 +74,10 @@ void PathExpressionEvaluator::init(const processor::ResultSet& resultSet,
             vectors->relFieldVectors = getFieldVectors(recursiveRel->dataType,
                 pathExpression->getRelType(), vectors->relsDataInput);
         } break;
+        case LogicalTypeID::BOOL: {
+            // The matched flag of an OPTIONAL MATCH (Binder::bindMatchedFlag) adds nothing to the
+            // path; hasNullInput reads it.
+        } break;
         default:
             UNREACHABLE_CODE;
         }
@@ -116,7 +120,8 @@ static inline uint32_t getCurrentPos(ValueVector* vector, uint32_t pos) {
     return pos;
 }
 
-// A path with a null node or rel, as on rows where an OPTIONAL MATCH found nothing, is null.
+// A path with a null node, rel or matched flag, as on rows where an OPTIONAL MATCH found nothing,
+// is null.
 bool PathExpressionEvaluator::hasNullInput(sel_t resultPos) const {
     for (auto& vectors : inputVectorsPerChild) {
         if (vectors->input->isNull(getCurrentPos(vectors->input, resultPos))) {
