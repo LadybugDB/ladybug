@@ -391,15 +391,12 @@ void OrderByKeyEncoder::encodeData(timestamp_t data, uint8_t* resultPtr, bool sw
     encodeData(data.value, resultPtr, swapBytes);
 }
 
+// The key is the total length in micros (30-day months, as in normalizeIntervalEntries), so it
+// orders and ties like interval_t's comparison operators.
 template<>
 void OrderByKeyEncoder::encodeData(interval_t data, uint8_t* resultPtr, bool swapBytes) {
-    int64_t months = 0, days = 0, micros = 0;
-    Interval::normalizeIntervalEntries(data, months, days, micros);
-    encodeData((int32_t)months, resultPtr, swapBytes);
-    resultPtr += sizeof(data.months);
-    encodeData((int32_t)days, resultPtr, swapBytes);
-    resultPtr += sizeof(data.days);
-    encodeData(micros, resultPtr, swapBytes);
+    static_assert(sizeof(int128_t) == sizeof(interval_t));
+    encodeData(Interval::totalMicros(data), resultPtr, swapBytes);
 }
 
 template<>
