@@ -608,4 +608,8 @@ if (${BUILD_EXAMPLES})
     add_subdirectory(examples/c)
     add_subdirectory(examples/cpp)
     add_subdirectory(examples/cpp-partition-routing)
+    # Standalone-copyable template for unofficial, out-of-tree extensions
+    # (see extension_template/README.md). Built here only so it is kept
+    # compiling against current headers; it is not an official extension.
+    add_subdirectory(extension_template)
 endif()

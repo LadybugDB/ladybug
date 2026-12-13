@@ -149,3 +149,31 @@ make extension-lcov
 ```bash
 make clean-extension
 ```
+
+## Writing Your Own (Unofficial) Extension
+
+Official extensions live in the `extension/` submodule
+([LadybugDB/extensions](https://github.com/LadybugDB/extensions)).
+If you want to maintain an extension yourself instead, start from
+[`extension_template/`](../extension_template/README.md) in this
+repository: copy that directory into its own repository, pin Ladybug
+as a submodule, rename the placeholder `hello` extension with
+`scripts/bootstrap-template.py`, and build/load the resulting
+`lib<name>.lbug_extension` by path:
+
+```bash
+make test   # builds Ladybug + the extension, then runs a smoke test
+```
+
+```cypher
+LOAD EXTENSION '/path/to/libhello.lbug_extension';
+RETURN hello('World');
+```
+
+Unofficial extensions are not listed in `OFFICIAL_EXTENSION`, are not
+downloaded from the official extension repository by `INSTALL <name>`,
+and are loaded as `USER` extensions (see "Unmanaged Explicit-Path
+Load" above). They only load into the Ladybug extension ABI version
+they were built against, so rebuild them when upgrading the Ladybug
+submodule pin. This is the same model as DuckDB's
+[extension-template](https://github.com/duckdb/extension-template).
