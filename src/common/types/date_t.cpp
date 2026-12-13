@@ -18,20 +18,9 @@ date_t::date_t() : days{0} {}
 date_t::date_t(int32_t days_p) : days(days_p) {}
 
 namespace {
-// Valid dates are [Date::MIN_YEAR-01-01, Date::MAX_YEAR-12-31]. date_t can hold
-// a wider int32 range, but Date::convert DASSERTs on out-of-range inputs (and
-// aborts Debug builds when formatting). Guard arithmetic results so they
-// throw OverflowException instead of aborting later.
-inline int32_t dateMinDays() {
-    static const int32_t v = Date::fromDate(Date::MIN_YEAR, 1, 1).days;
-    return v;
-}
-inline int32_t dateMaxDays() {
-    static const int32_t v = Date::fromDate(Date::MAX_YEAR, 12, 31).days;
-    return v;
-}
+// date_t can hold a wider int32 range than [Date::MIN_DAYS, Date::MAX_DAYS].
 inline void validateDateDays(int32_t days) {
-    if (days < dateMinDays() || days > dateMaxDays()) {
+    if (days < Date::MIN_DAYS || days > Date::MAX_DAYS) {
         temporal::throwOutOfRange(temporal::Kind::DATE);
     }
 }
@@ -242,6 +231,7 @@ void Date::extractYearOffset(int32_t& n, int32_t& year, int32_t& year_offset) {
 }
 
 void Date::convert(date_t date, int32_t& out_year, int32_t& out_month, int32_t& out_day) {
+    validateDateDays(date.days);
     auto n = date.days;
     int32_t year_offset = 0;
     Date::extractYearOffset(n, out_year, year_offset);
@@ -262,7 +252,6 @@ void Date::convert(date_t date, int32_t& out_year, int32_t& out_month, int32_t& 
     DASSERT(out_day > 0 &&
             out_day <= (is_leap_year ? Date::LEAP_DAYS[out_month] : Date::NORMAL_DAYS[out_month]));
     DASSERT(out_month > 0 && out_month <= 12);
-    DASSERT(Date::isValid(out_year, out_month, out_day));
 }
 
 date_t Date::fromDate(int32_t year, int32_t month, int32_t day) {
@@ -423,6 +412,7 @@ int32_t Date::monthDays(int32_t year, int32_t month) {
 }
 
 std::string Date::getDayName(date_t date) {
+    validateDateDays(date.days);
     std::string dayNames[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
         "Saturday"};
     return dayNames[(date.days < 0 ? 7 - ((-date.days + 3) % 7) : ((date.days + 3) % 7) + 1) % 7];
@@ -439,10 +429,7 @@ std::string Date::getMonthName(date_t date) {
 date_t Date::getLastDay(date_t date) {
     int32_t year = 0, month = 0, day = 0;
     Date::convert(date, year, month, day);
-    year += (month / 12);
-    month %= 12;
-    ++month;
-    return Date::fromDate(year, month, 1) - 1;
+    return Date::fromDate(year, month, Date::monthDays(year, month));
 }
 
 int32_t Date::getDatePart(DatePartSpecifier specifier, date_t date) {
@@ -512,9 +499,17 @@ date_t Date::trunc(DatePartSpecifier specifier, date_t date) {
         const int32_t isoWeekday = dow == 0 ? Interval::DAYS_PER_WEEK : dow;
         return date - (isoWeekday - 1);
     }
-    case DatePartSpecifier::DECADE:
-        return Date::fromDate((Date::getDatePart(DatePartSpecifier::YEAR, date) / 10) * 10,
-            1 /* month */, 1 /* day */);
+    case DatePartSpecifier::DECADE: {
+        int32_t year = Date::getDatePart(DatePartSpecifier::YEAR, date);
+        auto start = static_cast<int32_t>(temporal::floorDiv(year, 10) * 10);
+        // Floors, so a negative year truncates to an earlier date; the DECADE part truncates
+        // toward zero and differs for such years. The decade of the first years in the range
+        // starts before MIN_YEAR.
+        if (start < Date::MIN_YEAR) {
+            temporal::throwOutOfRange(temporal::Kind::DATE);
+        }
+        return Date::fromDate(start, 1 /* month */, 1 /* day */);
+    }
     case DatePartSpecifier::CENTURY: {
         // Truncate to the first day of the century reported by getDatePart, so
         // that trunc inverts part (e.g. both agree that 2024-03-15 is in the

@@ -1,5 +1,8 @@
+#include <cstdint>
+#include <limits>
 #include <string>
 
+#include "common/exception/overflow.h"
 #include "common/types/interval_t.h"
 #include "gtest/gtest.h"
 
@@ -47,4 +50,41 @@ TEST(IntervalTests, toString) {
         Interval::fromCString("3 hours 2 days 30 years 600 microseconds 200 seconds",
             strlen("3 hours 2 days 30 years 600 microseconds 200 seconds")));
     EXPECT_EQ(result, "30 years 2 days 03:03:20.0006");
+}
+
+static void expectIntervalOutOfRange(int64_t (*fn)(const interval_t&), interval_t interval) {
+    try {
+        fn(interval);
+        FAIL();
+    } catch (OverflowException& e) {
+        ASSERT_STREQ(e.what(), "Overflow exception: Interval value is out of range");
+    } catch (std::exception& e) {
+        FAIL() << e.what();
+    }
+}
+
+TEST(IntervalTests, GetMicroIsChecked) {
+    constexpr auto int64Max = std::numeric_limits<int64_t>::max();
+    constexpr auto int32Max = std::numeric_limits<int32_t>::max();
+    constexpr auto int32Min = std::numeric_limits<int32_t>::min();
+    EXPECT_EQ(Interval::getMicro(interval_t(13, 1, 1)),
+        (365 + 30 + 1) * Interval::MICROS_PER_DAY + 1);
+    // 106751991 days 04:00:54.775807 is INT64_MAX microseconds.
+    EXPECT_EQ(Interval::getMicro(interval_t(0, 106751991, 14454775807)), int64Max);
+    // Days alone exceed INT64 microseconds, but the negative micros bring the total back.
+    EXPECT_EQ(Interval::getMicro(interval_t(0, 106751992, -Interval::MICROS_PER_DAY)),
+        106751991 * Interval::MICROS_PER_DAY);
+    expectIntervalOutOfRange(Interval::getMicro, interval_t(0, 106751991, 14454775808));
+    expectIntervalOutOfRange(Interval::getMicro, interval_t(0, 106751992, 0));
+    expectIntervalOutOfRange(Interval::getMicro, interval_t(int32Max, 0, 0));
+    expectIntervalOutOfRange(Interval::getMicro,
+        interval_t(int32Min, int32Min, std::numeric_limits<int64_t>::min()));
+}
+
+TEST(IntervalTests, GetNanosecondsIsChecked) {
+    constexpr auto maxMicros = std::numeric_limits<int64_t>::max() / Interval::NANOS_PER_MICRO;
+    EXPECT_EQ(Interval::getNanoseconds(interval_t(0, 0, maxMicros)),
+        maxMicros * Interval::NANOS_PER_MICRO);
+    expectIntervalOutOfRange(Interval::getNanoseconds, interval_t(0, 0, maxMicros + 1));
+    expectIntervalOutOfRange(Interval::getNanoseconds, interval_t(0, 106751992, 0));
 }

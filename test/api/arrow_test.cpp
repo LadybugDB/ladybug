@@ -648,6 +648,24 @@ TEST_F(ArrowTest, nullUuidKeepsOffsetsWithFallbackExtensionTypes) {
     array.release(&array);
 }
 
+// INTERVAL is exported as an int64 microsecond duration.
+TEST_F(ArrowTest, intervalExportRejectsOverflow) {
+    auto result = conn->query("RETURN to_days(106751991) + to_microseconds(14454775807)");
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    auto array = result->getNextArrowChunk(1);
+    ASSERT_EQ(static_cast<const int64_t*>(array->children[0]->buffers[1])[0], INT64_MAX);
+    array->release(array.get());
+
+    result = conn->query("RETURN to_days(106751992)");
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    try {
+        result->getNextArrowChunk(1);
+        FAIL();
+    } catch (const Exception& e) {
+        ASSERT_STREQ(e.what(), "Overflow exception: Interval value is out of range");
+    }
+}
+
 TEST_F(ArrowTest, getArrowSchema) {
     auto query = "MATCH (a:person) RETURN a.fName as NAME";
     auto result = conn->query(query);

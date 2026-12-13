@@ -69,6 +69,9 @@ public:
 
     LBUG_API constexpr static const int32_t MIN_YEAR = -290307;
     LBUG_API constexpr static const int32_t MAX_YEAR = 294247;
+    // Day numbers of MIN_YEAR-01-01 and MAX_YEAR-12-31.
+    LBUG_API constexpr static const int32_t MIN_DAYS = -106751981;
+    LBUG_API constexpr static const int32_t MAX_DAYS = 106752346;
     LBUG_API constexpr static const int32_t EPOCH_YEAR = 1970;
 
     LBUG_API constexpr static const int32_t YEAR_INTERVAL = 400;

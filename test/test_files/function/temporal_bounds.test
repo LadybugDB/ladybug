@@ -1,0 +1,188 @@
+-DATASET CSV empty
+
+--
+
+-CASE UTCOffsetOutOfRange
+-STATEMENT RETURN CAST('294247-01-10 03:00:54.775807-01:00' AS TIMESTAMP_TZ);
+---- 1
+294247-01-10 04:00:54.775807+00
+-STATEMENT RETURN CAST('294247-01-10 04:00:54.775807-01:00' AS TIMESTAMP_TZ);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_TZ. Given: "294247-01-10 04:00:54.775807-01:00". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN CAST('294247-01-10 03:30:00-01:00' AS TIMESTAMP_MS);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_MS. Given: "294247-01-10 03:30:00-01:00". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN CAST('294247-01-10 03:30:00-01:00' AS TIMESTAMP_SEC);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_SEC. Given: "294247-01-10 03:30:00-01:00". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN CAST('2020-01-01 00:00:00+01:59' AS TIMESTAMP_TZ), CAST('2020-01-01 00:00:00+99:59' AS TIMESTAMP_TZ), CAST('2020-01-01 00:00:00-99' AS TIMESTAMP_TZ);
+---- 1
+2019-12-31 22:01:00+00|2019-12-27 20:01:00+00|2020-01-05 03:00:00+00
+-STATEMENT RETURN CAST('2020-01-01 00:00:00+01:60' AS TIMESTAMP_TZ);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_TZ. Given: "2020-01-01 00:00:00+01:60". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN CAST('2020-01-01 00:00:00-0099' AS TIMESTAMP_NS);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "2020-01-01 00:00:00-0099". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN timestamp('2020-01-01 00:00:00+01:59');
+---- 1
+2020-01-01 00:00:00
+-STATEMENT RETURN timestamp('2020-01-01 00:00:00+01:60');
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP. Given: "2020-01-01 00:00:00+01:60". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+
+-CASE UTCOffsetOutOfRangeIgnoreErrors
+-STATEMENT CREATE NODE TABLE tsOffset(id INT64, ts TIMESTAMP, PRIMARY KEY(id));
+---- ok
+-STATEMENT COPY (UNWIND [1, 2, 3] AS id WITH id, ['2020-01-02 03:04:05+01:00', '294247-01-10 04:00:54.775807-01:00', '2021-06-01 12:00:00'][id] AS ts RETURN id, ts) TO "${DATABASE_PATH}/ts_offset.csv" (HEADER=false)
+---- ok
+-STATEMENT COPY tsOffset FROM "${DATABASE_PATH}/ts_offset.csv" (HEADER=false, IGNORE_ERRORS=true)
+---- ok
+-STATEMENT CALL show_warnings() RETURN message, line_number, skipped_line_or_record
+---- 1
+Conversion exception: Error occurred during parsing TIMESTAMP. Given: "294247-01-10 04:00:54.775807-01:00". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])|2|2,294247-01-10 04:00:54.775807-01:00
+-STATEMENT MATCH (t:tsOffset) RETURN t.id, t.ts ORDER BY t.id
+---- 2
+1|2020-01-02 02:04:05
+3|2021-06-01 12:00:00
+
+-CASE IntervalParseOverflow
+-STATEMENT RETURN interval('9223372036854775807 microseconds 00:00:01');
+---- error
+Overflow exception: Interval value is out of range
+-STATEMENT RETURN interval('2562047788 hours 999999999:00:00');
+---- error
+Overflow exception: Interval value is out of range
+-STATEMENT RETURN interval('9223372036854775807.5 microseconds');
+---- error
+Overflow exception: Interval value is out of range
+-STATEMENT RETURN interval('9223372036854775807.4 microseconds'), interval('9223372036854775806.5 microseconds'), interval('9223372036854775806 microseconds 00:00:00.000001');
+---- 1
+2562047788:00:54.775807|2562047788:00:54.775807|2562047788:00:54.775807
+
+-CASE IntervalPartNotTruncated
+-STATEMENT RETURN date_part('hour', to_hours(2200000000)), date_part('hour', to_hours(-2200000000)), date_part('hour', to_microseconds(9223372036854775807)), date_part('hour', to_microseconds(-9223372036854775808));
+---- 1
+2200000000|-2200000000|2562047788|-2562047788
+-STATEMENT RETURN date_part('minute', to_microseconds(9223372036854775807)), date_part('second', to_microseconds(9223372036854775807)), date_part('millisecond', to_microseconds(9223372036854775807)), date_part('microsecond', to_microseconds(9223372036854775807));
+---- 1
+0|54|54775|54775807
+-STATEMENT RETURN date_part('year', to_months(2147483647)), date_part('month', to_months(-13)), date_part('quarter', to_months(-1)), date_part('day', to_days(-2147483648)), date_part('decade', to_months(2147483647)), date_part('century', to_months(-2147483648)), date_part('millennium', to_months(2147483647));
+---- 1
+178956970|-1|1|-2147483648|17895697|-1789569|178956
+
+-CASE TimestampDateAndTimeParts
+-STATEMENT RETURN CAST(timestamp('1969-12-31 23:59:59.999999') AS DATE), date_part('hour', timestamp('1969-12-31 23:59:59.999999')), date_part('microsecond', timestamp('1969-12-31 23:59:59.999999'));
+---- 1
+1969-12-31|23|59999999
+-STATEMENT RETURN CAST(date('1970-01-01') - 106751981 AS TIMESTAMP), date_part('hour', CAST(date('1970-01-01') - 106751981 AS TIMESTAMP)), CAST(CAST(date('1970-01-01') - 106751981 AS TIMESTAMP) AS DATE);
+---- 1
+290308-01-01 (BC) 00:00:00|0|290308-01-01 (BC)
+-STATEMENT RETURN timestamp('294247-01-10 04:00:54.775807'), CAST(timestamp('294247-01-10 04:00:54.775807') AS DATE), date_part('hour', timestamp('294247-01-10 04:00:54.775807'));
+---- 1
+294247-01-10 04:00:54.775807|294247-01-10|4
+-STATEMENT RETURN CAST(date('1970-01-01') - 106751981 AS TIMESTAMP) - interval('1 microsecond');
+---- error
+Overflow exception: Timestamp value is out of range
+
+-CASE MakeDateOutOfInt32
+-STATEMENT RETURN make_date(294247, 12, 31), make_date(-290307, 1, 1);
+---- 1
+294247-12-31|290308-01-01 (BC)
+-STATEMENT RETURN make_date(4294969316, 1, 1);
+---- error
+Conversion exception: Date out of range: 4294969316-1-1.
+-STATEMENT RETURN make_date(2020, 4294967297, 1);
+---- error
+Conversion exception: Date out of range: 2020-4294967297-1.
+-STATEMENT RETURN make_date(2020, 1, 4294967297);
+---- error
+Conversion exception: Date out of range: 2020-1-4294967297.
+-STATEMENT RETURN make_date(2147483648, 1, 1);
+---- error
+Conversion exception: Date out of range: 2147483648-1-1.
+-STATEMENT RETURN make_date(2147483647, 1, 1);
+---- error
+Conversion exception: Date out of range: 2147483647-1-1.
+-STATEMENT RETURN make_date(294248, 1, 1);
+---- error
+Conversion exception: Date out of range: 294248-1-1.
+
+-CASE TimestampProducersCheckDateRange
+-STATEMENT RETURN epoch_ms(-9223371158400000), epoch_ms(9223372036854775);
+---- 1
+290308-01-01 (BC) 00:00:00|294247-01-10 04:00:54.775
+-STATEMENT RETURN epoch_ms(-9223371158400001);
+---- error
+Overflow exception: Timestamp value is out of range
+-STATEMENT UNWIND [-9223372036854775] AS x RETURN CAST(epoch_ms(x) AS DATE);
+---- error
+Overflow exception: Timestamp value is out of range
+-STATEMENT RETURN epoch_ms(-9223372036854776);
+---- error
+Overflow exception: Value -9223372036854776 * 1000 is not within INT64 range.
+-STATEMENT RETURN to_timestamp(-9223371158400);
+---- 1
+290308-01-01 (BC) 00:00:00
+-STATEMENT RETURN to_timestamp(-9223371158401);
+---- error
+Overflow exception: Timestamp value is out of range
+-STATEMENT RETURN to_timestamp(-9223372036854.0);
+---- error
+Overflow exception: Timestamp value is out of range
+-STATEMENT RETURN time_bucket(interval('106751991 days'), timestamp('1971-01-01 00:00:00')), time_bucket(interval('1 day'), CAST(date('1970-01-01') - 106751981 AS TIMESTAMP));
+---- 1
+1970-01-01 00:00:00|290308-01-01 (BC) 00:00:00
+-STATEMENT RETURN time_bucket(interval('106751991 days'), timestamp('1969-01-01 00:00:00'));
+---- error
+Overflow exception: Timestamp value is out of range
+-STATEMENT RETURN time_bucket(interval('106751991 days'), CAST('1969-01-01 00:00:00' AS TIMESTAMP_TZ));
+---- error
+Overflow exception: Timestamp value is out of range
+-STATEMENT RETURN time_bucket(interval('106751991 days'), CAST('1969-01-01 00:00:00' AS TIMESTAMP_SEC));
+---- error
+Overflow exception: Timestamp value is out of range
+-STATEMENT RETURN time_bucket(interval('106751991 days'), CAST('1969-01-01 00:00:00' AS TIMESTAMP_MS));
+---- error
+Overflow exception: Timestamp value is out of range
+-STATEMENT RETURN time_bucket(interval('106751991 days'), CAST('1969-01-01 00:00:00' AS TIMESTAMP_NS));
+---- error
+Overflow exception: time_bucket result is out of range.
+-STATEMENT RETURN time_bucket(interval('106751991 days'), date('1969-01-01'));
+---- error
+Overflow exception: Timestamp value is out of range
+-STATEMENT RETURN time_bucket(interval('5 days'), date('1970-01-01') - 106751981);
+---- error
+Overflow exception: Timestamp value is out of range
+# Calendar buckets: 1970 - 292277 years is MIN_YEAR; the 1000-year bucket holding MIN_YEAR starts in -291030.
+-STATEMENT RETURN time_bucket(interval('292277 years'), CAST(date('1970-01-01') - 106751981 AS TIMESTAMP));
+---- 1
+290308-01-01 (BC) 00:00:00
+-STATEMENT RETURN time_bucket(interval('1000 years'), CAST(date('1970-01-01') - 106751981 AS TIMESTAMP));
+---- error
+Overflow exception: Date value is out of range
+
+-CASE DecadeTruncFloorsNegativeYears
+-STATEMENT RETURN date_trunc('decade', make_date(-5, 6, 15)), date_trunc('decade', make_date(-10, 1, 1)), date_trunc('decade', make_date(-11, 12, 31)), date_trunc('decade', make_date(0, 6, 15)), date_trunc('decade', make_date(5, 6, 15)), date_trunc('decade', make_date(2024, 3, 15));
+---- 1
+0011-01-01 (BC)|0011-01-01 (BC)|0021-01-01 (BC)|0001-01-01 (BC)|0001-01-01 (BC)|2020-01-01
+-STATEMENT RETURN date_trunc('decade', CAST(make_date(-5, 6, 15) AS TIMESTAMP));
+---- 1
+0011-01-01 (BC) 00:00:00
+-STATEMENT RETURN date_trunc('century', make_date(-5, 6, 15)), date_trunc('century', make_date(-100, 6, 15)), date_trunc('millennium', make_date(-5, 6, 15)), date_trunc('millennium', make_date(-1000, 6, 15));
+---- 1
+0100-01-01 (BC)|0200-01-01 (BC)|1000-01-01 (BC)|2000-01-01 (BC)
+-STATEMENT RETURN date_trunc('decade', make_date(-290300, 1, 1));
+---- 1
+290301-01-01 (BC)
+-STATEMENT RETURN date_trunc('decade', make_date(-290301, 12, 31));
+---- error
+Overflow exception: Date value is out of range
+
+-CASE LastDayAtTopOfRange
+-STATEMENT RETURN last_day(date('294247-12-15')), last_day(date('294247-12-31')), last_day(date('294247-11-15'));
+---- 1
+294247-12-31|294247-12-31|294247-11-30
+-STATEMENT RETURN last_day(timestamp('294247-01-10 04:00:54.775807')), last_day(make_date(-290307, 1, 1)), last_day(date('2020-02-10')), last_day(date('2021-02-10'));
+---- 1
+294247-01-31|290308-01-31 (BC)|2020-02-29|2021-02-28

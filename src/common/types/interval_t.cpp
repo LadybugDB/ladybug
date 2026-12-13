@@ -183,8 +183,7 @@ void intervalTryAddition(T& target, int64_t input, int64_t multiplier, int64_t f
     T additionBase = intervalTryCastInteger<T>(addition);
     target = temporal::add(target, additionBase, temporal::Kind::INTERVAL);
     if (fraction) {
-        //	Add in (fraction * multiplier) / MICROS_PER_SEC
-        //	This is always in range
+        // fraction < MICROS_PER_SEC and multiplier <= MICROS_PER_DAY, so the product fits.
         addition = (fraction * multiplier) / Interval::MICROS_PER_SEC;
         additionBase = intervalTryCastInteger<T>(addition);
         T sum{};
@@ -270,7 +269,7 @@ interval_parse_time: {
         throw ConversionException("Error occurred during parsing time. Given: \"" +
                                   std::string(str + startPos, len - startPos) + "\".");
     }
-    result.micros += time.micros;
+    result.micros = temporal::add(result.micros, time.micros, temporal::Kind::INTERVAL);
     foundAny = true;
     goto end_of_string;
 }
@@ -354,7 +353,7 @@ interval_parse_identifier:
         break;
     case DatePartSpecifier::MICROSECOND:
         // Round the fraction
-        number += (fraction * 2) / MICROS_PER_SEC;
+        number = temporal::add(number, (fraction * 2) / MICROS_PER_SEC, temporal::Kind::INTERVAL);
         intervalTryAddition<int64_t>(result.micros, number, 1);
         break;
     default:
@@ -472,7 +471,7 @@ void Interval::tryGetDatePartSpecifier(std::string specifier, DatePartSpecifier&
     }
 }
 
-int32_t Interval::getIntervalPart(DatePartSpecifier specifier, interval_t interval) {
+int64_t Interval::getIntervalPart(DatePartSpecifier specifier, interval_t interval) {
     switch (specifier) {
     case DatePartSpecifier::YEAR:
         return interval.months / Interval::MONTHS_PER_YEAR;
@@ -518,12 +517,25 @@ interval_t Interval::negate(interval_t interval) {
 int64_t Interval::getMicro(const interval_t& val) {
     int64_t years = val.months / MONTHS_PER_YEAR;
     int64_t months = val.months % MONTHS_PER_YEAR;
-    return val.micros + years * DAYS_PER_YEAR * MICROS_PER_DAY +
-           months * DAYS_PER_MONTH * MICROS_PER_DAY + val.days * MICROS_PER_DAY;
+    int64_t days = years * DAYS_PER_YEAR + months * DAYS_PER_MONTH + val.days;
+    int64_t microsPerDay = MICROS_PER_DAY;
+    int64_t micros = val.micros;
+    int64_t dayMicros = 0;
+    int64_t result = 0;
+    if (function::TryMultiply::operation(days, microsPerDay, dayMicros) &&
+        function::AddInPlace::operation(dayMicros, micros, result)) {
+        return result;
+    }
+    // The day part alone can overflow while the total, with negative micros, still fits.
+    int128_t total = int128_t(days) * int128_t(MICROS_PER_DAY) + int128_t(val.micros);
+    if (!Int128_t::tryCast(total, result)) {
+        temporal::throwOutOfRange(temporal::Kind::INTERVAL);
+    }
+    return result;
 }
 
 int64_t Interval::getNanoseconds(const interval_t& val) {
-    return getMicro(val) * NANOS_PER_MICRO;
+    return temporal::mul(getMicro(val), NANOS_PER_MICRO, temporal::Kind::INTERVAL);
 }
 
 const regex::RE2& Interval::regexPattern1() {

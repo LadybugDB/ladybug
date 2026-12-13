@@ -1,4 +1,5 @@
 #include <limits>
+#include <string>
 
 #include "common/exception/conversion.h"
 #include "common/exception/overflow.h"
@@ -158,4 +159,59 @@ TEST(TimestampTests, FromEpochSecondsOverflow) {
 
     // In-range control: 253370764800 sec is 9999-01-01 00:00:00 in microseconds.
     EXPECT_EQ(Timestamp::fromEpochSeconds(253370764800).value, 253370764800000000);
+}
+
+TEST(TimestampTests, GetDateAndTimeAtInt64Limits) {
+    // INT64_MIN microseconds is -290308-12-21 19:59:05.224192.
+    const timestamp_t min{std::numeric_limits<int64_t>::min()};
+    EXPECT_EQ(Timestamp::getDate(min).days, -106751992);
+    EXPECT_EQ(Timestamp::getTime(min).micros, 71945224192);
+    // INT64_MAX microseconds is 294247-01-10 04:00:54.775807.
+    const timestamp_t max{std::numeric_limits<int64_t>::max()};
+    EXPECT_EQ(Timestamp::getDate(max).days, 106751991);
+    EXPECT_EQ(Timestamp::getTime(max).micros, 14454775807);
+    EXPECT_EQ(Timestamp::getDate(timestamp_t(-1)).days, -1);
+    EXPECT_EQ(Timestamp::getTime(timestamp_t(-1)).micros, Interval::MICROS_PER_DAY - 1);
+    EXPECT_EQ(Timestamp::getDate(timestamp_t(-Interval::MICROS_PER_DAY)).days, -1);
+    EXPECT_EQ(Timestamp::getTime(timestamp_t(-Interval::MICROS_PER_DAY)).micros, 0);
+}
+
+TEST(TimestampTests, IsValidAtDateRangeStart) {
+    const auto first = int64_t{Date::MIN_DAYS} * Interval::MICROS_PER_DAY;
+    EXPECT_TRUE(Timestamp::isValid(timestamp_t(first)));
+    EXPECT_TRUE(Timestamp::isValid(timestamp_t(std::numeric_limits<int64_t>::max())));
+    EXPECT_FALSE(Timestamp::isValid(timestamp_t(first - 1)));
+    EXPECT_FALSE(Timestamp::isValid(timestamp_t(std::numeric_limits<int64_t>::min())));
+    try {
+        Timestamp::validate(timestamp_t(first - 1));
+        FAIL();
+    } catch (OverflowException& e) {
+        ASSERT_STREQ(e.what(), "Overflow exception: Timestamp value is out of range");
+    } catch (std::exception& e) {
+        FAIL() << e.what();
+    }
+    try {
+        Timestamp::toString(timestamp_t(first - 1));
+        FAIL();
+    } catch (OverflowException& e) {
+        ASSERT_STREQ(e.what(), "Overflow exception: Date value is out of range");
+    } catch (std::exception& e) {
+        FAIL() << e.what();
+    }
+}
+
+static bool tryConvert(const std::string& str, timestamp_t& result) {
+    return Timestamp::tryConvertTimestamp(str.c_str(), str.size(), result);
+}
+
+TEST(TimestampTests, TryConvertRejectsBadUTCOffset) {
+    timestamp_t result;
+    EXPECT_TRUE(tryConvert("294247-01-10 03:00:54.775807-01:00", result));
+    EXPECT_EQ(result.value, std::numeric_limits<int64_t>::max());
+    EXPECT_FALSE(tryConvert("294247-01-10 04:00:54.775807-00:01", result));
+    EXPECT_FALSE(tryConvert("2020-01-01 00:00:00+01:60", result));
+    EXPECT_FALSE(tryConvert("2020-01-01 00:00:00-0099", result));
+    EXPECT_TRUE(tryConvert("2020-01-01 00:00:00+99:59", result));
+    EXPECT_EQ(result.value,
+        1577836800000000 - 99 * Interval::MICROS_PER_HOUR - 59 * Interval::MICROS_PER_MINUTE);
 }
