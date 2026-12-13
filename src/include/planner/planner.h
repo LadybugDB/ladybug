@@ -51,12 +51,38 @@ struct QueryGraphPlanningInfo {
     bool containsCorrExpr(const binder::Expression& expr) const;
 };
 
-// How to plan a correlated OPTIONAL MATCH leg once predicate analysis is done.
+// Clause whose correlated leg Planner::planCorrelatedLeg decorrelates.
+enum class CorrelatedClause : uint8_t {
+    OPTIONAL_MATCH = 0,
+    EXISTS = 1,
+    COUNT = 2,
+};
+
+// How to plan a correlated OPTIONAL MATCH, EXISTS or COUNT leg once predicate analysis is done.
 // Computed purely from named gates (see decide()) so the branch policy is reviewable
-// and unit-testable in isolation; planOptionalMatch only executes the chosen strategy.
+// and unit-testable in isolation; Planner::planCorrelatedLeg only executes the chosen strategy.
 struct CorrelatedOptionalLegDecision {
-    // MERGE existence check or explicit join hint: keep pre-change behavior.
+    CorrelatedClause clause = CorrelatedClause::OPTIONAL_MATCH;
+
+    // Per-clause rules, set by forClause(). The defaults are OPTIONAL MATCH's; EXISTS and COUNT
+    // turn all of them off, so they unnest whenever the predicate analysis succeeds.
+
+    // An explicit join hint selects the legacy path, as a MERGE existence check does.
+    bool hintSelectsLegacyPath = true;
+    // Unnest only when innerSelective or hasCrossVariableJoin holds.
+    bool unnestNeedsSelectivity = true;
+    // A recursive rel keeps the leg correlated: path construction relies on correlated
+    // execution.
+    bool recursiveRelStaysCorrelated = true;
+    // A leg eligible for a primary-key lookup (pkLookupEligible) is planned as one.
+    bool usesPrimaryKeyLookup = true;
+
+    // Set by forClause() for a MERGE existence check, or for an explicit join hint where
+    // hintSelectsLegacyPath: legacy predicate analysis (no constant-equality routing), no
+    // primary-key lookup, and unnest whenever the analysis succeeds.
     bool legacyPath = false;
+
+    // Filled by Planner::planCorrelatedLeg from the leg's analysis.
     // Every correlated predicate is an unnestable equality.
     bool canUnnest = false;
     // Every correlated node is constant-filtered inside the leg, so the standalone
@@ -67,8 +93,7 @@ struct CorrelatedOptionalLegDecision {
     // turn it into a scan-side semi mask, so every outer batch would re-run full leg
     // scans behind a filter.
     bool hasCrossVariableJoin = false;
-    // The leg contains a recursive pattern: path construction relies on correlated
-    // execution.
+    // The leg contains a recursive pattern.
     bool hasRecursiveRel = false;
     // A single node matched by primary key against outer expressions: probe the PK
     // index per outer binding. Eligibility requires the key to depend on outer
@@ -76,17 +101,36 @@ struct CorrelatedOptionalLegDecision {
     // legs the unnest branch would serve better.
     bool pkLookupEligible = false;
 
+    // UNNEST_LEFT_JOIN plans the leg on its own and joins it on the analyzed join conditions
+    // (a LEFT join for OPTIONAL MATCH, a MARK join for EXISTS, a COUNT join for COUNT).
     enum class Strategy { PRIMARY_KEY_LOOKUP, UNNEST_LEFT_JOIN, CORRELATED };
+
+    static CorrelatedOptionalLegDecision forClause(CorrelatedClause clause, bool isMergeCheck,
+        bool hasHint);
+
     Strategy decide() const {
-        if (!legacyPath && !hasRecursiveRel && pkLookupEligible) {
+        if (usesPrimaryKeyLookup && !legacyPath && !hasRecursiveRel && pkLookupEligible) {
             return Strategy::PRIMARY_KEY_LOOKUP;
         }
-        if (canUnnest &&
-            (legacyPath || ((innerSelective || hasCrossVariableJoin) && !hasRecursiveRel))) {
+        if (!canUnnest) {
+            return Strategy::CORRELATED;
+        }
+        if (legacyPath) {
             return Strategy::UNNEST_LEFT_JOIN;
         }
-        return Strategy::CORRELATED;
+        const auto selective = !unnestNeedsSelectivity || innerSelective || hasCrossVariableJoin;
+        const auto recursiveVeto = recursiveRelStaysCorrelated && hasRecursiveRel;
+        return selective && !recursiveVeto ? Strategy::UNNEST_LEFT_JOIN : Strategy::CORRELATED;
     }
+};
+
+// Inner side of a correlated leg, built by Planner::planCorrelatedLeg.
+struct CorrelatedLegPlan {
+    // The decision with the leg's analysis inputs filled in.
+    CorrelatedOptionalLegDecision decision;
+    LogicalPlan innerPlan;
+    std::vector<binder::expression_pair> joinConditions;
+    SubqueryPlanningType planningType = SubqueryPlanningType::NONE;
 };
 
 // True when an operator only passes through, filters, or combines already-bound rows,
@@ -201,6 +245,24 @@ public:
         std::shared_ptr<binder::BoundJoinHintNode> hint);
     void planSubquery(const std::shared_ptr<binder::Expression>& subquery, LogicalPlan& outerPlan);
     void planSubqueryIfNecessary(std::shared_ptr<binder::Expression> expression, LogicalPlan& plan);
+    // Decorrelates a leg with correlated expressions: computes the decision's analysis inputs
+    // from the leg, plans the inner side of the strategy it decides and, for the replay shape
+    // (CORRELATED), appends the ACCUMULATE that feeds the replay to outerPlan. The returned leg
+    // carries the filled decision.
+    CorrelatedLegPlan planCorrelatedLeg(CorrelatedOptionalLegDecision decision,
+        const binder::QueryGraphCollection& queryGraphCollection,
+        const binder::expression_vector& predicates,
+        const binder::expression_vector& correlatedExprs,
+        std::shared_ptr<binder::BoundJoinHintNode> hint, LogicalPlan& outerPlan);
+    // Joins a correlated leg to outerPlan with the join type of the leg's clause. The replay
+    // shape joins with NULL-safe keys. When outerPlan writes, the inner side runs after it.
+    void appendCorrelatedLegJoin(CorrelatedLegPlan& leg, std::shared_ptr<binder::Expression> mark,
+        LogicalPlan& outerPlan);
+    // Joins a leg without correlated expressions to outerPlan as a cross product with the given
+    // accumulate type. When outerPlan writes, the inner side runs after it.
+    void appendUncorrelatedLegJoin(common::AccumulateType accumulateType,
+        std::shared_ptr<binder::Expression> mark, const LogicalPlan& innerPlan,
+        LogicalPlan& outerPlan);
 
     static binder::expression_vector getCorrelatedExprs(
         const binder::QueryGraphCollection& collection, const binder::expression_vector& predicates,
@@ -383,9 +445,6 @@ public:
     void appendHashJoin(const std::vector<binder::expression_pair>& joinConditions,
         common::JoinType joinType, std::shared_ptr<binder::Expression> mark, LogicalPlan& probePlan,
         LogicalPlan& buildPlan, LogicalPlan& resultPlan);
-    void appendAccHashJoin(const std::vector<binder::expression_pair>& joinConditions,
-        common::JoinType joinType, std::shared_ptr<binder::Expression> mark, LogicalPlan& probePlan,
-        LogicalPlan& buildPlan, LogicalPlan& resultPlan);
     void appendMarkJoin(const binder::expression_vector& joinNodeIDs,
         const std::shared_ptr<binder::Expression>& mark, LogicalPlan& probePlan,
         LogicalPlan& buildPlan, LogicalPlan& resultPlan);
@@ -401,8 +460,10 @@ public:
     // Optional cross product produce at least one tuple for each probe tuple
     void appendOptionalCrossProduct(std::shared_ptr<binder::Expression> mark,
         const LogicalPlan& probePlan, const LogicalPlan& buildPlan, LogicalPlan& resultPlan);
-    void appendAccOptionalCrossProduct(std::shared_ptr<binder::Expression> mark,
-        LogicalPlan& probePlan, const LogicalPlan& buildPlan, LogicalPlan& resultPlan);
+    // Cross product whose build side runs after the probe side, so it reads the probe's writes.
+    void appendAccCrossProduct(common::AccumulateType accumulateType,
+        std::shared_ptr<binder::Expression> mark, LogicalPlan& probePlan,
+        const LogicalPlan& buildPlan, LogicalPlan& resultPlan);
     void appendCrossProduct(common::AccumulateType accumulateType,
         std::shared_ptr<binder::Expression> mark, const LogicalPlan& probePlan,
         const LogicalPlan& buildPlan, LogicalPlan& resultPlan);

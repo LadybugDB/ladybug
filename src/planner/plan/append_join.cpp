@@ -78,16 +78,6 @@ void Planner::appendHashJoin(const std::vector<expression_pair>& joinConditions,
     resultPlan.setLastOperator(std::move(hashJoin));
 }
 
-void Planner::appendAccHashJoin(const std::vector<binder::expression_pair>& joinConditions,
-    JoinType joinType, std::shared_ptr<Expression> mark, LogicalPlan& probePlan,
-    LogicalPlan& buildPlan, LogicalPlan& resultPlan) {
-    DASSERT(probePlan.hasUpdate());
-    tryAppendAccumulate(probePlan);
-    appendHashJoin(joinConditions, joinType, mark, probePlan, buildPlan, resultPlan);
-    auto& sipInfo = probePlan.getLastOperator()->cast<LogicalHashJoin>().getSIPInfoUnsafe();
-    sipInfo.direction = SIPDirection::PROBE_TO_BUILD;
-}
-
 void Planner::appendMarkJoin(const expression_vector& joinNodeIDs,
     const std::shared_ptr<Expression>& mark, LogicalPlan& probePlan, LogicalPlan& buildPlan,
     LogicalPlan& resultPlan) {
