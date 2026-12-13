@@ -3,8 +3,10 @@
 #include <utility>
 
 #include "binder/binder.h"
+#include "binder/expression/case_expression.h"
 #include "binder/expression/expression_util.h"
 #include "binder/expression/lambda_expression.h"
+#include "binder/expression/property_expression.h"
 #include "binder/expression_visitor.h"
 #include "binder/query/return_with_clause/bound_return_clause.h"
 #include "binder/query/return_with_clause/bound_with_clause.h"
@@ -61,6 +63,31 @@ BoundWithClause Binder::bindWithClause(const WithClause& withClause) {
     for (auto& alias : aliases) {
         if (alias.empty()) {
             throw BinderException("Expression in WITH must be aliased (use AS).");
+        }
+    }
+    // When a WITH clause projects both an entity pattern and a property of that same entity
+    // (e.g. `WITH a, a.c1 AS old_c1`), wrap the aliased property in a 0-alternative CASE
+    // expression so it gets its own materialized vector and cannot be mutated by a later SET
+    // on `a.c1`.
+    std::unordered_set<std::string> projectedEntityVarNames;
+    for (auto& expr : projectionExprs) {
+        if (ExpressionUtil::isNodePattern(*expr) || ExpressionUtil::isRelPattern(*expr)) {
+            projectedEntityVarNames.insert(expr->getUniqueName());
+        }
+    }
+    if (!projectedEntityVarNames.empty()) {
+        for (auto i = 0u; i < projectionExprs.size(); ++i) {
+            if (projectionExprs[i]->expressionType != ExpressionType::PROPERTY) {
+                continue;
+            }
+            auto& prop = projectionExprs[i]->constCast<PropertyExpression>();
+            if (!prop.isInternalID() && projectedEntityVarNames.contains(prop.getVariableName())) {
+                auto snapshotExpr =
+                    std::make_shared<CaseExpression>(projectionExprs[i]->dataType.copy(),
+                        projectionExprs[i], getUniqueExpressionName(aliases[i]));
+                snapshotExpr->setAlias(aliases[i]);
+                projectionExprs[i] = std::move(snapshotExpr);
+            }
         }
     }
     auto columnNames = getColumnNames(projectionExprs, aliases);

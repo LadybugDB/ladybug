@@ -19,8 +19,20 @@ namespace binder {
 
 expression_vector PropertyCollector::getProperties() const {
     expression_vector result;
+    std::unordered_set<std::string> varNames;
     for (auto& property : properties) {
         result.push_back(property);
+        if (hasRelSet && property->expressionType == ExpressionType::PROPERTY) {
+            varNames.insert(property->constCast<PropertyExpression>().getVariableName());
+        }
+    }
+    if (hasRelSet) {
+        for (auto& rel : matchedRels) {
+            if (varNames.contains(rel->getUniqueName()) &&
+                !properties.contains(rel->getInternalID())) {
+                result.push_back(rel->getInternalID());
+            }
+        }
     }
     return result;
 }
@@ -42,6 +54,11 @@ void PropertyCollector::visitQueryPartSkipNodeRel(const NormalizedQueryPart& que
 
 void PropertyCollector::visitMatch(const BoundReadingClause& readingClause) {
     auto& matchClause = readingClause.constCast<BoundMatchClause>();
+    for (auto& rel : matchClause.getQueryGraphCollection()->getQueryRels()) {
+        if (!rel->isEmpty() && rel->getRelType() == QueryRelType::NON_RECURSIVE) {
+            matchedRels.push_back(rel);
+        }
+    }
     if (matchClause.hasPredicate()) {
         collectProperties(matchClause.getPredicate());
     }
@@ -72,6 +89,7 @@ void PropertyCollector::visitSet(const BoundUpdatingClause& updatingClause) {
         collectProperties(info.columnData);
     }
     for (const auto& info : boundSetClause.getRelInfos()) {
+        hasRelSet = true;
         auto& rel = info.pattern->constCast<RelExpression>();
         DASSERT(!rel.isEmpty() && rel.getRelType() == QueryRelType::NON_RECURSIVE);
         properties.insert(rel.getInternalID());
@@ -121,9 +139,15 @@ void PropertyCollector::visitMerge(const BoundUpdatingClause& updatingClause) {
         }
     }
     for (auto& info : boundMergeClause.getOnMatchSetInfosRef()) {
+        if (info.tableType == TableType::REL) {
+            hasRelSet = true;
+        }
         collectProperties(info.columnData);
     }
     for (auto& info : boundMergeClause.getOnCreateSetInfosRef()) {
+        if (info.tableType == TableType::REL) {
+            hasRelSet = true;
+        }
         collectProperties(info.columnData);
     }
 }

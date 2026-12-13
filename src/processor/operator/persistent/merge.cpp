@@ -19,6 +19,7 @@ std::string MergePrintInfo::toString() const {
 }
 
 void Merge::initLocalStateInternal(ResultSet* resultSet_, ExecutionContext* context) {
+    dirtyColumns->resetForQuery(context->queryID);
     for (auto& executor : nodeInsertExecutors) {
         executor.init(resultSet, context);
     }
@@ -36,6 +37,12 @@ void Merge::initLocalStateInternal(ResultSet* resultSet_, ExecutionContext* cont
     }
     for (auto& executor : onMatchRelSetExecutors) {
         executor->init(resultSet, context);
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.init(*resultSet);
+    }
+    for (auto& pathRefreshInfo : pathRefreshInfos) {
+        pathRefreshInfo.init(*resultSet);
     }
     for (auto& evaluator : info.keyEvaluators) {
         evaluator->init(*resultSet_, context->clientContext);
@@ -66,37 +73,53 @@ bool MergeLocalState::patternExists() const {
 
 void Merge::executeOnMatch(ExecutionContext* context) {
     for (auto& executor : onMatchNodeSetExecutors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(context, *dirtyColumns);
+        }
+        executor->set(context, dirtyColumns.get());
     }
     for (auto& executor : onMatchRelSetExecutors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(context, *dirtyColumns);
+        }
+        executor->set(context, dirtyColumns.get());
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(context, *dirtyColumns);
+    }
+    for (auto& pathRefreshInfo : pathRefreshInfos) {
+        pathRefreshInfo.refresh(context, *dirtyColumns);
     }
 }
 
 void Merge::executeOnCreatedPattern(PatternCreationInfo& patternCreationInfo,
     ExecutionContext* context) {
     for (auto i = 0u; i < nodeInsertExecutors.size(); ++i) {
-        auto& executor = nodeInsertExecutors[i];
-        if (info.storeInsertedPatternIDs) {
-            executor.skipInsert(patternCreationInfo.getPatternID(i), context->clientContext);
-        } else {
-            executor.skipInsert();
+        nodeInsertExecutors[i].skipInsert(patternCreationInfo.getPatternID(i),
+            context->clientContext);
+    }
+    for (auto i = 0u; i < relInsertExecutors.size(); ++i) {
+        relInsertExecutors[i].skipInsert(
+            patternCreationInfo.getPatternID(i + nodeInsertExecutors.size()),
+            context->clientContext);
+    }
+    for (auto& executor : onMatchNodeSetExecutors) {
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(context, *dirtyColumns);
         }
+        executor->set(context, dirtyColumns.get());
     }
-    for (auto& executor : relInsertExecutors) {
-        executor.skipInsert();
+    for (auto& executor : onMatchRelSetExecutors) {
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(context, *dirtyColumns);
+        }
+        executor->set(context, dirtyColumns.get());
     }
-    for (auto i = 0u; i < onMatchNodeSetExecutors.size(); i++) {
-        auto& executor = onMatchNodeSetExecutors[i];
-        auto nodeIDToSet = patternCreationInfo.getPatternID(i);
-        executor->setNodeID(nodeIDToSet);
-        executor->set(context);
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(context, *dirtyColumns);
     }
-    for (auto i = 0u; i < onMatchRelSetExecutors.size(); i++) {
-        auto& executor = onMatchRelSetExecutors[i];
-        auto relIDToSet = patternCreationInfo.getPatternID(i + onMatchNodeSetExecutors.size());
-        executor->setRelID(relIDToSet);
-        executor->set(context);
+    for (auto& pathRefreshInfo : pathRefreshInfos) {
+        pathRefreshInfo.refresh(context, *dirtyColumns);
     }
 }
 
@@ -107,19 +130,30 @@ void Merge::executeOnNewPattern(PatternCreationInfo& patternCreationInfo,
         auto& executor = nodeInsertExecutors[i];
         executor.setNodeIDVectorToNonNull();
         auto nodeID = executor.insert(context->clientContext);
-        patternCreationInfo.updateID(i, info.executorInfo, info.storeInsertedPatternIDs, nodeID);
+        patternCreationInfo.updateID(i, nodeID);
     }
     for (auto i = 0u; i < relInsertExecutors.size(); i++) {
         auto& executor = relInsertExecutors[i];
         auto relID = executor.insert(context->clientContext);
-        patternCreationInfo.updateID(i + nodeInsertExecutors.size(), info.executorInfo,
-            info.storeInsertedPatternIDs, relID);
+        patternCreationInfo.updateID(i + nodeInsertExecutors.size(), relID);
     }
     for (auto& executor : onCreateNodeSetExecutors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(context, *dirtyColumns);
+        }
+        executor->set(context, dirtyColumns.get());
     }
     for (auto& executor : onCreateRelSetExecutors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(context, *dirtyColumns);
+        }
+        executor->set(context, dirtyColumns.get());
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(context, *dirtyColumns);
+    }
+    for (auto& pathRefreshInfo : pathRefreshInfos) {
+        pathRefreshInfo.refresh(context, *dirtyColumns);
     }
 }
 

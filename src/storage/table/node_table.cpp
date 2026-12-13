@@ -702,6 +702,9 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
         throw RuntimeException("Cannot update pk.");
     }
     const auto nodeOffset = nodeUpdateState.nodeIDVector.readNodeOffset(pos);
+    if (!isVisible(transaction, nodeOffset)) {
+        return;
+    }
     // Skip no-op updates on committed rows (direct self-assignment, computed equal values,
     // literal/parameter equal values, MERGE ON MATCH SET, etc.) so unchanged properties do not
     // dirty UpdateInfo, log WAL records, or trigger checkpoint segment rewrites (see #1751).

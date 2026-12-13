@@ -210,6 +210,12 @@ public:
     }
     void insert(transaction::Transaction* transaction, TableInsertState& insertState) override;
     void update(transaction::Transaction* transaction, TableUpdateState& updateState) override;
+    bool tryUpdate(transaction::Transaction* transaction, TableUpdateState& updateState);
+    bool lookup(transaction::Transaction* transaction, common::ValueVector& srcNodeIDVector,
+        common::ValueVector& dstNodeIDVector, const common::ValueVector& relIDVector,
+        const std::vector<common::column_id_t>& columnIDs,
+        const std::vector<common::ValueVector*>& outputVectors,
+        common::sel_t posInOutput = 0) const;
     bool delete_(transaction::Transaction* transaction, TableDeleteState& deleteState) override;
 
     // Deletes all edges attached to the node(s) specified in the deleteState

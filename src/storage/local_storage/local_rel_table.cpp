@@ -4,6 +4,7 @@
 #include <iterator>
 
 #include "common/enums/rel_direction.h"
+#include "storage/storage_utils.h"
 #include "storage/table/rel_table.h"
 #include "transaction/transaction.h"
 
@@ -96,7 +97,7 @@ bool LocalRelTable::insert(Transaction*, TableInsertState& state) {
 // Until commit rewrites them, local rel IDs are MAX_NUM_ROWS_IN_TABLE + local row, and local rows
 // never move. A row is bound to the given nodes in every stored direction iff it is in those nodes'
 // (ascending) row lists; it is live iff it is also not marked deleted.
-static row_idx_t findMatchingRow(const std::vector<LocalRelRows*>& rowIndicesToCheck,
+static row_idx_t findMatchingRow(const std::vector<const LocalRelRows*>& rowIndicesToCheck,
     offset_t relOffset) {
     if (rowIndicesToCheck.empty() || relOffset < StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
         return INVALID_ROW_IDX;
@@ -114,7 +115,7 @@ bool LocalRelTable::update(Transaction* transaction, TableUpdateState& state) {
     DASSERT(transaction->isDummy());
     const auto& updateState = state.cast<RelTableUpdateState>();
 
-    std::vector<LocalRelRows*> rowIndicesToUpdate;
+    std::vector<const LocalRelRows*> rowIndicesToUpdate;
     for (auto& directedIndex : directedIndices) {
         const auto& nodeIDVector = updateState.getBoundNodeIDVector(directedIndex.direction);
         DASSERT(nodeIDVector.state->getSelVector().getSelSize() == 1);
@@ -123,7 +124,11 @@ bool LocalRelTable::update(Transaction* transaction, TableUpdateState& state) {
             return false;
         }
         auto nodeOffset = nodeIDVector.readNodeOffset(nodePos);
-        rowIndicesToUpdate.push_back(&directedIndex.index[nodeOffset]);
+        auto it = directedIndex.index.find(nodeOffset);
+        if (it == directedIndex.index.end()) {
+            return false;
+        }
+        rowIndicesToUpdate.push_back(&it->second);
     }
 
     const auto relIDPos = updateState.relIDVector.state->getSelVector()[0];
@@ -180,7 +185,9 @@ bool LocalRelTable::delete_(Transaction*, TableDeleteState& state) {
         return false;
     }
     const auto relOffset = deleteState.relIDVector.readNodeOffset(relIDPos);
-    const auto matchedRow = findMatchingRow(rowIndicesToDeleteFrom, relOffset);
+    std::vector<const LocalRelRows*> constRowIndices(rowIndicesToDeleteFrom.begin(),
+        rowIndicesToDeleteFrom.end());
+    const auto matchedRow = findMatchingRow(constRowIndices, relOffset);
     if (matchedRow == INVALID_ROW_IDX || isDeleted(matchedRow)) {
         return false;
     }
@@ -322,6 +329,48 @@ bool LocalRelTable::scan(const Transaction* transaction, TableScanState& state) 
             relScanState.cachedBoundNodeSelVector[relScanState.currBoundNodeIdx]);
         return true;
     }
+}
+
+bool LocalRelTable::lookup(const ValueVector& srcNodeIDVector, const ValueVector& dstNodeIDVector,
+    const ValueVector& relIDVector, const std::vector<column_id_t>& columnIDs,
+    const std::vector<ValueVector*>& outputVectors, sel_t posInOutput) const {
+    DASSERT(columnIDs.size() == outputVectors.size());
+    DASSERT(relIDVector.state->getSelVector().getSelSize() == 1);
+    const auto relIDPos = relIDVector.state->getSelVector()[0];
+    if (relIDVector.isNull(relIDPos)) {
+        return false;
+    }
+    std::vector<const LocalRelRows*> rowIndicesToCheck;
+    for (const auto& directedIndex : directedIndices) {
+        const auto& nodeIDVector =
+            directedIndex.direction == RelDataDirection::FWD ? srcNodeIDVector : dstNodeIDVector;
+        DASSERT(nodeIDVector.state->getSelVector().getSelSize() == 1);
+        const auto nodePos = nodeIDVector.state->getSelVector()[0];
+        if (nodeIDVector.isNull(nodePos)) {
+            return false;
+        }
+        const auto nodeOffset = nodeIDVector.readNodeOffset(nodePos);
+        const auto it = directedIndex.index.find(nodeOffset);
+        if (it == directedIndex.index.end()) {
+            return false;
+        }
+        rowIndicesToCheck.push_back(&it->second);
+    }
+    const auto relOffset = relIDVector.readNodeOffset(relIDPos);
+    const auto matchedRow = findMatchingRow(rowIndicesToCheck, relOffset);
+    if (matchedRow == INVALID_ROW_IDX || isDeleted(matchedRow)) {
+        return false;
+    }
+    auto [chunkedGroupIdx, rowInChunkedGroup] =
+        StorageUtils::getQuotientRemainder(matchedRow, StorageConfig::CHUNKED_NODE_GROUP_CAPACITY);
+    auto localColumnIDs = rewriteLocalColumnIDs(RelDataDirection::FWD, columnIDs);
+    TableScanState scanState(std::move(localColumnIDs), {});
+    scanState.outputVectors = outputVectors;
+    scanState.nodeGroupScanState = std::make_unique<NodeGroupScanState>(columnIDs.size());
+    const auto* chunkedGroup = localNodeGroup->getChunkedNodeGroup(chunkedGroupIdx);
+    DASSERT(chunkedGroup != nullptr);
+    return chunkedGroup->lookup(&DUMMY_TRANSACTION, scanState, *scanState.nodeGroupScanState,
+        rowInChunkedGroup, posInOutput);
 }
 
 } // namespace storage

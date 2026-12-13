@@ -176,6 +176,9 @@ void Planner::planDeleteClause(const BoundUpdatingClause& updatingClause, Logica
     if (deleteClause.hasRelInfo()) {
         appendDelete(deleteClause.getRelInfos(), plan);
     }
+    if (deleteClause.hasRelInfo() && deleteClause.hasNodeInfo()) {
+        appendAccumulate(plan);
+    }
     if (deleteClause.hasNodeInfo()) {
         appendDelete(deleteClause.getNodeInfos(), plan);
     }

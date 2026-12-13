@@ -48,6 +48,9 @@ class NodeInsertExecutor;
 class RelInsertExecutor;
 class NodeSetExecutor;
 class RelSetExecutor;
+class DirtyColumnTracker;
+struct StoragePropertyRefreshInfo;
+struct PathPropertyRefreshInfo;
 class NodeDeleteExecutor;
 class RelDeleteExecutor;
 struct NodeTableDeleteInfo;
@@ -275,6 +278,12 @@ public:
         logicalOpToPhysicalOpMap.erase(logicalOp);
     }
 
+    std::shared_ptr<DirtyColumnTracker> getOrCreateDirtyColumnTracker();
+    std::vector<StoragePropertyRefreshInfo> getStoragePropertyRefreshInfos(
+        const planner::LogicalOperator* childOp, const planner::Schema& schema) const;
+    std::vector<PathPropertyRefreshInfo> getPathPropertyRefreshInfos(
+        const planner::Schema& schema) const;
+
 public:
     ExecutionContext* executionContext;
     main::ClientContext* clientContext;
@@ -283,6 +292,7 @@ private:
     std::unordered_map<const planner::LogicalOperator*, PhysicalOperator*> logicalOpToPhysicalOpMap;
     physical_op_id physicalOperatorID;
     std::vector<extension::MapperExtension*> mapperExtensions;
+    std::shared_ptr<DirtyColumnTracker> dirtyColumnTracker;
 };
 
 } // namespace processor

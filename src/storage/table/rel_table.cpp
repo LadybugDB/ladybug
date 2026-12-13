@@ -424,20 +424,36 @@ void RelTable::insert(Transaction* transaction, TableInsertState& insertState) {
 }
 
 void RelTable::update(Transaction* transaction, TableUpdateState& updateState) {
+    tryUpdate(transaction, updateState);
+}
+
+bool RelTable::tryUpdate(Transaction* transaction, TableUpdateState& updateState) {
     const auto& relUpdateState = updateState.cast<RelTableUpdateState>();
     DASSERT(relUpdateState.relIDVector.state->getSelVector().getSelSize() == 1);
     const auto relIDPos = relUpdateState.relIDVector.state->getSelVector()[0];
+    if (relUpdateState.relIDVector.isNull(relIDPos)) {
+        return false;
+    }
+    bool updated = false;
     if (const auto relOffset = relUpdateState.relIDVector.readNodeOffset(relIDPos);
         relOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
         const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
-        DASSERT(localTable);
-        localTable->update(&DUMMY_TRANSACTION, updateState);
+        if (localTable == nullptr) {
+            return false;
+        }
+        updated = localTable->update(&DUMMY_TRANSACTION, updateState);
     } else {
         for (auto& relData : directedRelData) {
-            relData->update(transaction,
-                relUpdateState.getBoundNodeIDVector(relData->getDirection()),
-                relUpdateState.relIDVector, relUpdateState.columnID, relUpdateState.propertyVector);
+            if (relData->update(transaction,
+                    relUpdateState.getBoundNodeIDVector(relData->getDirection()),
+                    relUpdateState.relIDVector, relUpdateState.columnID,
+                    relUpdateState.propertyVector)) {
+                updated = true;
+            }
         }
+    }
+    if (!updated) {
+        return false;
     }
     if (updateState.logToWAL && transaction->shouldLogToWAL()) {
         DASSERT(transaction->isWriteTransaction());
@@ -447,6 +463,36 @@ void RelTable::update(Transaction* transaction, TableUpdateState& updateState) {
             &relUpdateState.relIDVector, &relUpdateState.propertyVector);
     }
     setHasChanges();
+    return true;
+}
+
+bool RelTable::lookup(Transaction* transaction, ValueVector& srcNodeIDVector,
+    ValueVector& dstNodeIDVector, const ValueVector& relIDVector,
+    const std::vector<column_id_t>& columnIDs, const std::vector<ValueVector*>& outputVectors,
+    sel_t posInOutput) const {
+    DASSERT(relIDVector.state->getSelVector().getSelSize() == 1);
+    const auto relIDPos = relIDVector.state->getSelVector()[0];
+    if (relIDVector.isNull(relIDPos)) {
+        return false;
+    }
+    if (const auto relOffset = relIDVector.readNodeOffset(relIDPos);
+        relOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
+        if (transaction->getLocalStorage() == nullptr) {
+            return false;
+        }
+        const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
+        if (localTable == nullptr) {
+            return false;
+        }
+        return localTable->cast<LocalRelTable>().lookup(srcNodeIDVector, dstNodeIDVector,
+            relIDVector, columnIDs, outputVectors, posInOutput);
+    }
+    DASSERT(!directedRelData.empty());
+    const auto& relData = directedRelData[0];
+    auto& boundNodeIDVector =
+        relData->getDirection() == RelDataDirection::FWD ? srcNodeIDVector : dstNodeIDVector;
+    return relData->lookup(transaction, boundNodeIDVector, relIDVector, columnIDs, outputVectors,
+        posInOutput);
 }
 
 bool RelTable::delete_(Transaction* transaction, TableDeleteState& deleteState) {

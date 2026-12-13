@@ -114,7 +114,7 @@ bool LocalNodeTable::update(Transaction* transaction, TableUpdateState& updateSt
     const auto [nodeGroupIdx, rowIdxInGroup] =
         StorageUtils::getQuotientRemainder(offset - startOffset, StorageConfig::NODE_GROUP_SIZE);
     const auto nodeGroup = nodeGroups.getNodeGroup(nodeGroupIdx);
-    nodeGroup->update(transaction, rowIdxInGroup, nodeUpdateState.columnID,
+    nodeGroup->update(transaction, rowIdxInGroup, getLocalColumnID(nodeUpdateState.columnID),
         nodeUpdateState.propertyVector, nullptr);
     return true;
 }

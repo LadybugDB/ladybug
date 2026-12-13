@@ -61,6 +61,11 @@ public:
 
     static void initializeScan(TableScanState& state);
     bool scan(const transaction::Transaction* transaction, TableScanState& state) const;
+    bool lookup(const common::ValueVector& srcNodeIDVector,
+        const common::ValueVector& dstNodeIDVector, const common::ValueVector& relIDVector,
+        const std::vector<common::column_id_t>& columnIDs,
+        const std::vector<common::ValueVector*>& outputVectors,
+        common::sel_t posInOutput = 0) const;
 
     void clear(MemoryManager&) override {
         localNodeGroup.reset();

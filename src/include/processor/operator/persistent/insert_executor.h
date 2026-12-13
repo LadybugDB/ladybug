@@ -97,9 +97,8 @@ public:
     void setNodeIDVectorToNonNull() const;
     common::nodeID_t insert(main::ClientContext* context);
 
-    // For MERGE, we might need to skip the insert for duplicate input. But still, we need to write
-    // the output vector for later usage.
-    void skipInsert() const;
+    // For MERGE, skip the insert for duplicate input and restore the created ID and live
+    // properties from storage.
     void skipInsert(common::nodeID_t nodeID, main::ClientContext* context) const;
 
 private:
@@ -129,15 +128,19 @@ private:
 struct RelInsertInfo {
     DataPos srcNodeIDPos;
     DataPos dstNodeIDPos;
+    DataPos relIDPos;
     std::vector<DataPos> columnsPos;
 
     common::ValueVector* srcNodeIDVector;
     common::ValueVector* dstNodeIDVector;
+    common::ValueVector* relIDVector;
     std::vector<common::ValueVector*> columnVectors;
 
-    RelInsertInfo(DataPos srcNodeIDPos, DataPos dstNodeIDPos, std::vector<DataPos> columnsPos)
-        : srcNodeIDPos{srcNodeIDPos}, dstNodeIDPos{dstNodeIDPos}, columnsPos{std::move(columnsPos)},
-          srcNodeIDVector{nullptr}, dstNodeIDVector{nullptr} {}
+    RelInsertInfo(DataPos srcNodeIDPos, DataPos dstNodeIDPos, DataPos relIDPos,
+        std::vector<DataPos> columnsPos)
+        : srcNodeIDPos{srcNodeIDPos}, dstNodeIDPos{dstNodeIDPos}, relIDPos{relIDPos},
+          columnsPos{std::move(columnsPos)}, srcNodeIDVector{nullptr}, dstNodeIDVector{nullptr},
+          relIDVector{nullptr} {}
     EXPLICIT_COPY_DEFAULT_MOVE(RelInsertInfo);
 
     void init(const ResultSet& resultSet);
@@ -145,17 +148,21 @@ struct RelInsertInfo {
 private:
     RelInsertInfo(const RelInsertInfo& other)
         : srcNodeIDPos{other.srcNodeIDPos}, dstNodeIDPos{other.dstNodeIDPos},
-          columnsPos{other.columnsPos}, srcNodeIDVector{nullptr}, dstNodeIDVector{nullptr} {}
+          relIDPos{other.relIDPos}, columnsPos{other.columnsPos}, srcNodeIDVector{nullptr},
+          dstNodeIDVector{nullptr}, relIDVector{nullptr} {}
 };
 
 struct RelTableInsertInfo {
     storage::RelTable* table;
     evaluator::evaluator_vector_t columnDataEvaluators;
+    std::vector<common::column_id_t> columnIDs;
 
     std::vector<common::ValueVector*> columnDataVectors;
 
-    RelTableInsertInfo(storage::RelTable* table, evaluator::evaluator_vector_t evaluators)
-        : table{table}, columnDataEvaluators{std::move(evaluators)} {}
+    RelTableInsertInfo(storage::RelTable* table, evaluator::evaluator_vector_t evaluators,
+        std::vector<common::column_id_t> columnIDs = {})
+        : table{table}, columnDataEvaluators{std::move(evaluators)},
+          columnIDs{std::move(columnIDs)} {}
     EXPLICIT_COPY_DEFAULT_MOVE(RelTableInsertInfo);
 
     void init(const ResultSet& resultSet, main::ClientContext* context);
@@ -163,7 +170,8 @@ struct RelTableInsertInfo {
 
 private:
     RelTableInsertInfo(const RelTableInsertInfo& other)
-        : table{other.table}, columnDataEvaluators(copyVector(other.columnDataEvaluators)) {}
+        : table{other.table}, columnDataEvaluators(copyVector(other.columnDataEvaluators)),
+          columnIDs{other.columnIDs} {}
 };
 
 class RelInsertExecutor {
@@ -177,7 +185,7 @@ public:
     common::internalID_t insert(main::ClientContext* context);
 
     // See comment in NodeInsertExecutor.
-    void skipInsert() const;
+    void skipInsert(common::internalID_t relID, main::ClientContext* context) const;
 
 private:
     RelInsertExecutor(const RelInsertExecutor& other)
