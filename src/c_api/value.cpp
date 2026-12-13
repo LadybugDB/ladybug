@@ -1,9 +1,13 @@
 #include "common/types/value/value.h"
 
+#include <climits>
+
 #include "c_api/helpers.h"
 #include "c_api/lbug.h"
 #include "common/constants.h"
 #include "common/type_utils.h"
+#include "common/types/int128_t.h"
+#include "common/types/temporal_arith.h"
 #include "common/types/types.h"
 #include "common/types/value/nested.h"
 #include "common/types/value/node.h"
@@ -1638,23 +1642,48 @@ void lbug_destroy_blob(uint8_t* blob) {
     LBUG_C_API_GUARD_END_VOID
 }
 
-static inline int64_t floor_div(int64_t val, int64_t divisor) {
-    int64_t res = val / divisor;
-    int64_t rem = val % divisor;
-    if (rem != 0 && val < 0) {
-        res--;
-    }
-    return res;
+static int64_t epoch_seconds_from_tm(struct tm tm) {
+#ifdef _WIN32
+    return convertTmToTime(tm);
+#else
+    return timegm(&tm);
+#endif
 }
 
-static inline bool is_valid_epoch_minus_one(const struct tm& tm) {
-    return tm.tm_year == 69 && tm.tm_mon == 11 && tm.tm_mday == 31 && tm.tm_hour == 23 &&
-           tm.tm_min == 59 && (tm.tm_sec == 59 || tm.tm_sec == 60);
+// timegm returns -1 both on failure and for 1969-12-31 23:59:59. Only a real -1 has a
+// previous second that converts to -2, whatever the input fields look like.
+static bool try_epoch_seconds_from_tm(const struct tm& tm, int64_t& seconds) {
+    seconds = epoch_seconds_from_tm(tm);
+    if (seconds != -1) {
+        return true;
+    }
+    if (tm.tm_sec == INT_MIN) {
+        return false;
+    }
+    struct tm previous = tm;
+    previous.tm_sec--;
+    return epoch_seconds_from_tm(previous) == -2;
+}
+
+static bool try_scale_epoch_seconds(int64_t seconds, int64_t unitsPerSecond, int64_t& result) {
+    if (seconds > INT64_MAX / unitsPerSecond || seconds < INT64_MIN / unitsPerSecond) {
+        return false;
+    }
+    result = seconds * unitsPerSecond;
+    return true;
+}
+
+// TIMESTAMP, TIMESTAMP_TZ, TIMESTAMP_MS and TIMESTAMP_SEC share the range of microsecond
+// timestamps the engine can print.
+static bool is_in_timestamp_range(int64_t seconds) {
+    int64_t micros = 0;
+    return try_scale_epoch_seconds(seconds, Interval::MICROS_PER_SEC, micros) &&
+           Timestamp::isValid(timestamp_t{micros});
 }
 
 lbug_state lbug_timestamp_ns_to_tm(lbug_timestamp_ns_t timestamp, struct tm* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    time_t time = static_cast<time_t>(floor_div(timestamp.value, 1000000000LL));
+    time_t time = static_cast<time_t>(temporal::floorDiv(timestamp.value, Interval::NANOS_PER_SEC));
 #ifdef _WIN32
     if (convertTimeToTm(time, out_result) != 0) {
         return LbugError;
@@ -1670,7 +1699,7 @@ lbug_state lbug_timestamp_ns_to_tm(lbug_timestamp_ns_t timestamp, struct tm* out
 
 lbug_state lbug_timestamp_ms_to_tm(lbug_timestamp_ms_t timestamp, struct tm* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    time_t time = static_cast<time_t>(floor_div(timestamp.value, 1000LL));
+    time_t time = static_cast<time_t>(temporal::floorDiv(timestamp.value, Interval::MSECS_PER_SEC));
 #ifdef _WIN32
     if (convertTimeToTm(time, out_result) != 0) {
         return LbugError;
@@ -1702,7 +1731,8 @@ lbug_state lbug_timestamp_sec_to_tm(lbug_timestamp_sec_t timestamp, struct tm* o
 
 lbug_state lbug_timestamp_tz_to_tm(lbug_timestamp_tz_t timestamp, struct tm* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    time_t time = static_cast<time_t>(floor_div(timestamp.value, 1000000LL));
+    time_t time =
+        static_cast<time_t>(temporal::floorDiv(timestamp.value, Interval::MICROS_PER_SEC));
 #ifdef _WIN32
     if (convertTimeToTm(time, out_result) != 0) {
         return LbugError;
@@ -1718,7 +1748,8 @@ lbug_state lbug_timestamp_tz_to_tm(lbug_timestamp_tz_t timestamp, struct tm* out
 
 lbug_state lbug_timestamp_to_tm(lbug_timestamp_t timestamp, struct tm* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    time_t time = static_cast<time_t>(floor_div(timestamp.value, 1000000LL));
+    time_t time =
+        static_cast<time_t>(temporal::floorDiv(timestamp.value, Interval::MICROS_PER_SEC));
 #ifdef _WIN32
     if (convertTimeToTm(time, out_result) != 0) {
         return LbugError;
@@ -1734,95 +1765,55 @@ lbug_state lbug_timestamp_to_tm(lbug_timestamp_t timestamp, struct tm* out_resul
 
 lbug_state lbug_timestamp_ns_from_tm(struct tm tm, lbug_timestamp_ns_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-#ifdef _WIN32
-    int64_t time = convertTmToTime(tm);
-#else
-    int64_t time = timegm(&tm);
-#endif
-    if (time == -1 && !is_valid_epoch_minus_one(tm)) {
+    int64_t seconds = 0;
+    if (!try_epoch_seconds_from_tm(tm, seconds) ||
+        !try_scale_epoch_seconds(seconds, Interval::NANOS_PER_SEC, out_result->value)) {
         return LbugError;
     }
-    constexpr int64_t MAX_SEC_NS = INT64_MAX / 1000000000LL;
-    constexpr int64_t MIN_SEC_NS = INT64_MIN / 1000000000LL;
-    if (time > MAX_SEC_NS || time < MIN_SEC_NS) {
-        return LbugError;
-    }
-    out_result->value = time * 1000000000LL;
     return LbugSuccess;
     LBUG_C_API_GUARD_END(LbugError)
 }
 
 lbug_state lbug_timestamp_ms_from_tm(struct tm tm, lbug_timestamp_ms_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-#ifdef _WIN32
-    int64_t time = convertTmToTime(tm);
-#else
-    int64_t time = timegm(&tm);
-#endif
-    if (time == -1 && !is_valid_epoch_minus_one(tm)) {
+    int64_t seconds = 0;
+    if (!try_epoch_seconds_from_tm(tm, seconds) || !is_in_timestamp_range(seconds) ||
+        !try_scale_epoch_seconds(seconds, Interval::MSECS_PER_SEC, out_result->value)) {
         return LbugError;
     }
-    constexpr int64_t MAX_SEC_MS = INT64_MAX / 1000LL;
-    constexpr int64_t MIN_SEC_MS = INT64_MIN / 1000LL;
-    if (time > MAX_SEC_MS || time < MIN_SEC_MS) {
-        return LbugError;
-    }
-    out_result->value = time * 1000LL;
     return LbugSuccess;
     LBUG_C_API_GUARD_END(LbugError)
 }
 
 lbug_state lbug_timestamp_sec_from_tm(struct tm tm, lbug_timestamp_sec_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-#ifdef _WIN32
-    int64_t time = convertTmToTime(tm);
-#else
-    int64_t time = timegm(&tm);
-#endif
-    if (time == -1 && !is_valid_epoch_minus_one(tm)) {
+    int64_t seconds = 0;
+    if (!try_epoch_seconds_from_tm(tm, seconds) || !is_in_timestamp_range(seconds)) {
         return LbugError;
     }
-    out_result->value = time;
+    out_result->value = seconds;
     return LbugSuccess;
     LBUG_C_API_GUARD_END(LbugError)
 }
 
 lbug_state lbug_timestamp_tz_from_tm(struct tm tm, lbug_timestamp_tz_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-#ifdef _WIN32
-    int64_t time = convertTmToTime(tm);
-#else
-    int64_t time = timegm(&tm);
-#endif
-    if (time == -1 && !is_valid_epoch_minus_one(tm)) {
+    int64_t seconds = 0;
+    if (!try_epoch_seconds_from_tm(tm, seconds) || !is_in_timestamp_range(seconds) ||
+        !try_scale_epoch_seconds(seconds, Interval::MICROS_PER_SEC, out_result->value)) {
         return LbugError;
     }
-    constexpr int64_t MAX_SEC_US = INT64_MAX / 1000000LL;
-    constexpr int64_t MIN_SEC_US = INT64_MIN / 1000000LL;
-    if (time > MAX_SEC_US || time < MIN_SEC_US) {
-        return LbugError;
-    }
-    out_result->value = time * 1000000LL;
     return LbugSuccess;
     LBUG_C_API_GUARD_END(LbugError)
 }
 
 lbug_state lbug_timestamp_from_tm(struct tm tm, lbug_timestamp_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-#ifdef _WIN32
-    int64_t time = convertTmToTime(tm);
-#else
-    int64_t time = timegm(&tm);
-#endif
-    if (time == -1 && !is_valid_epoch_minus_one(tm)) {
+    int64_t seconds = 0;
+    if (!try_epoch_seconds_from_tm(tm, seconds) || !is_in_timestamp_range(seconds) ||
+        !try_scale_epoch_seconds(seconds, Interval::MICROS_PER_SEC, out_result->value)) {
         return LbugError;
     }
-    constexpr int64_t MAX_SEC_US = INT64_MAX / 1000000LL;
-    constexpr int64_t MIN_SEC_US = INT64_MIN / 1000000LL;
-    if (time > MAX_SEC_US || time < MIN_SEC_US) {
-        return LbugError;
-    }
-    out_result->value = time * 1000000LL;
     return LbugSuccess;
     LBUG_C_API_GUARD_END(LbugError)
 }
@@ -1848,16 +1839,12 @@ lbug_state lbug_date_to_tm(lbug_date_t date, struct tm* out_result) {
 
 lbug_state lbug_date_from_tm(struct tm tm, lbug_date_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-#ifdef _WIN32
-    int64_t time = convertTmToTime(tm);
-#else
-    int64_t time = timegm(&tm);
-#endif
-    if (time == -1 && !is_valid_epoch_minus_one(tm)) {
+    int64_t seconds = 0;
+    if (!try_epoch_seconds_from_tm(tm, seconds)) {
         return LbugError;
     }
-    int64_t days = floor_div(time, 86400LL);
-    if (days > INT32_MAX || days < INT32_MIN) {
+    int64_t days = temporal::floorDiv(seconds, Interval::SECS_PER_DAY);
+    if (days < Date::MIN_DAYS || days > Date::MAX_DAYS) {
         return LbugError;
     }
     out_result->days = static_cast<int32_t>(days);
@@ -1892,22 +1879,53 @@ lbug_state lbug_date_from_string(const char* str, lbug_date_t* out_result) {
     LBUG_C_API_GUARD_END(LbugError)
 }
 
+// The interval's length in micros with a month counted as 30 days; false if it does not fit int64.
+static bool tryTotalMicros(const lbug_interval_t& interval, int64_t& result) {
+    int64_t months = interval.months;
+    int64_t days = interval.days;
+    int64_t micros = interval.micros;
+    int64_t microsPerMonth = Interval::MICROS_PER_MONTH;
+    int64_t microsPerDay = Interval::MICROS_PER_DAY;
+    int64_t monthMicros = 0, dayMicros = 0, partialSum = 0;
+    if (lbug::function::TryMultiply::operation(months, microsPerMonth, monthMicros) &&
+        lbug::function::TryMultiply::operation(days, microsPerDay, dayMicros) &&
+        lbug::function::AddInPlace::operation(monthMicros, dayMicros, partialSum) &&
+        lbug::function::AddInPlace::operation(partialSum, micros, result)) {
+        return true;
+    }
+    // A partial product or sum can overflow while the total still fits.
+    interval_t value{interval.months, interval.days, interval.micros};
+    return Int128_t::tryCast(Interval::totalMicros(value), result);
+}
+
 void lbug_interval_to_difftime(lbug_interval_t interval, double* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    auto micros = interval.micros + interval.months * Interval::MICROS_PER_MONTH +
-                  interval.days * Interval::MICROS_PER_DAY;
-    double seconds = micros / 1000000.0;
-    *out_result = seconds;
+    int64_t micros = 0;
+    if (tryTotalMicros(interval, micros)) {
+        *out_result = micros / 1000000.0;
+        return;
+    }
+    // Whole seconds fit int64 for every interval: their magnitude is below 5.8e15.
+    int64_t seconds = int64_t(interval.months) * Interval::DAYS_PER_MONTH * Interval::SECS_PER_DAY +
+                      int64_t(interval.days) * Interval::SECS_PER_DAY +
+                      interval.micros / Interval::MICROS_PER_SEC;
+    *out_result = seconds + (interval.micros % Interval::MICROS_PER_SEC) / 1000000.0;
     LBUG_C_API_GUARD_END_VOID
 }
 
-void lbug_interval_from_difftime(double difftime, lbug_interval_t* out_result) {
+lbug_state lbug_interval_from_difftime(double difftime, lbug_interval_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    int64_t total_micros = static_cast<int64_t>(difftime * 1000000);
+    double micros = difftime * 1000000;
+    // [-2^63, 2^63) is exactly the int64 range; NaN fails both comparisons.
+    if (!(micros >= -9223372036854775808.0 && micros < 9223372036854775808.0)) {
+        return LbugError;
+    }
+    int64_t total_micros = static_cast<int64_t>(micros);
     out_result->months = total_micros / Interval::MICROS_PER_MONTH;
     total_micros -= out_result->months * Interval::MICROS_PER_MONTH;
     out_result->days = total_micros / Interval::MICROS_PER_DAY;
     total_micros -= out_result->days * Interval::MICROS_PER_DAY;
     out_result->micros = total_micros;
-    LBUG_C_API_GUARD_END_VOID
+    return LbugSuccess;
+    LBUG_C_API_GUARD_END(LbugError)
 }
