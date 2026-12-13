@@ -1111,7 +1111,8 @@ LBUG_C_API lbug_state lbug_value_create_list(uint64_t num_elements, lbug_value**
  * The field names and values are copied into the struct value, so destroying the field names and
  * values after creating the struct value is safe.
  * Caller is responsible for destroying the returned value.
- * @param num_fields The number of fields in the struct.
+ * @param num_fields The number of fields in the struct. With 0, field_names and field_values are
+ * not read.
  * @param field_names The field names of the struct.
  * @param field_values The field values of the struct.
  * @param[out] out_value The output parameter that will hold a pointer to the created struct value.
