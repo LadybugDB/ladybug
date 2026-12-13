@@ -2597,16 +2597,36 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
     appendCorrelatedLegJoin(leg, std::move(mark), outerPlan);
 }
 
-void Planner::planSubqueryIfNecessary(std::shared_ptr<Expression> expression, LogicalPlan& plan) {
-    auto collector = SubqueryExprCollector();
-    collector.visit(expression);
-    if (collector.hasSubquery()) {
-        for (auto& expr : collector.getSubqueryExprs()) {
-            if (plan.getSchema()->isExpressionInScope(*expr)) {
-                continue;
-            }
-            planSubquery(expr, plan);
+// Skips the subexpressions in scope: an earlier projection evaluated them, with their subqueries.
+class UnplannedSubqueryCollector final : public ExpressionVisitor {
+public:
+    explicit UnplannedSubqueryCollector(const Schema& schema) : schema{schema} {}
+
+    expression_vector getSubqueryExprs() const { return exprs; }
+
+protected:
+    void visitChildren(const Expression& expr) override {
+        if (!schema.isExpressionInScope(expr)) {
+            ExpressionVisitor::visitChildren(expr);
         }
+    }
+    void visitSubqueryExpr(std::shared_ptr<Expression> expr) override {
+        exprs.push_back(std::move(expr));
+    }
+
+private:
+    const Schema& schema;
+    expression_vector exprs;
+};
+
+void Planner::planSubqueryIfNecessary(std::shared_ptr<Expression> expression, LogicalPlan& plan) {
+    auto collector = UnplannedSubqueryCollector(*plan.getSchema());
+    collector.visit(expression);
+    for (auto& expr : collector.getSubqueryExprs()) {
+        if (plan.getSchema()->isExpressionInScope(*expr)) {
+            continue;
+        }
+        planSubquery(expr, plan);
     }
 }
 
