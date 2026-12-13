@@ -4,6 +4,7 @@
 #include "binder/binder.h"
 #include "binder/expression/aggregate_function_expression.h"
 #include "binder/expression/expression_util.h"
+#include "binder/expression/literal_expression.h"
 #include "binder/expression/node_rel_expression.h"
 #include "binder/expression/property_expression.h"
 #include "binder/expression/scalar_function_expression.h"
@@ -458,13 +459,6 @@ private:
     expression_vector nonCorrelatedPredicates;
     std::vector<binder::expression_pair> joinConditions;
 };
-
-void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection,
-    const expression_vector& predicates, LogicalPlan& leftPlan,
-    std::shared_ptr<BoundJoinHintNode> hint) {
-    planOptionalMatch(queryGraphCollection, predicates, nullptr /* mark */, leftPlan,
-        std::move(hint));
-}
 
 // ---- Collect-membership unnest: WITH k, COLLECT(x) AS C ... WHERE y IN C ----
 // Rewrites an IN-membership test over an outer COLLECT-built node list (y bound
@@ -2027,7 +2021,8 @@ void Planner::appendCorrelatedLegJoin(CorrelatedLegPlan& leg, std::shared_ptr<Ex
 }
 
 void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection,
-    const expression_vector& predicates, std::shared_ptr<Expression> mark, LogicalPlan& leftPlan,
+    const expression_vector& predicates, std::shared_ptr<Expression> mark,
+    std::shared_ptr<Expression> matchedFlag, LogicalPlan& leftPlan,
     std::shared_ptr<BoundJoinHintNode> hint) {
     expression_vector legPredicates = predicates;
     auto decision = CorrelatedOptionalLegDecision::forClause(CorrelatedClause::OPTIONAL_MATCH,
@@ -2044,6 +2039,9 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
         correlatedExprs =
             getCorrelatedExprs(queryGraphCollection, legPredicates, leftPlan.getSchema());
     }
+    // A matched flag belongs to a path over a node bound before the clause, so the leg is
+    // correlated on that node.
+    DASSERT(matchedFlag == nullptr || !correlatedExprs.empty());
     auto info = QueryGraphPlanningInfo();
     info.hint = hint;
     if (leftPlan.isEmpty()) {
@@ -2063,7 +2061,19 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
     }
     auto leg = planCorrelatedLeg(decision, queryGraphCollection, legPredicates, correlatedExprs,
         std::move(hint), leftPlan);
+    if (matchedFlag != nullptr) {
+        appendMatchedFlag(matchedFlag, leg.innerPlan);
+    }
     appendCorrelatedLegJoin(leg, std::move(mark), leftPlan);
+}
+
+// The leg computes the flag as a TRUE literal under the flag's unique name; expressions that read
+// the flag find its column by that name.
+void Planner::appendMatchedFlag(const std::shared_ptr<Expression>& matchedFlag, LogicalPlan& plan) {
+    auto expressions = plan.getSchema()->getExpressionsInScope();
+    expressions.push_back(
+        std::make_shared<LiteralExpression>(Value(true), matchedFlag->getUniqueName()));
+    appendProjection(expressions, plan);
 }
 
 // Helpers for bound expand (generalized lookup join for adjacency). They mirror the

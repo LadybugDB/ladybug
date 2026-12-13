@@ -1,6 +1,7 @@
 #include "binder/binder.h"
 #include "binder/expression/expression_util.h"
 #include "binder/expression/node_expression.h"
+#include "binder/expression/path_expression.h"
 #include "binder/query/reading_clause/bound_match_clause.h"
 #include "common/exception/binder.h"
 #include "function/list/vector_list_functions.h"
@@ -60,8 +61,9 @@ static bool isAnyGraphNodePattern(const NodeOrRelExpression& pattern,
 
 std::unique_ptr<BoundReadingClause> Binder::bindMatchClause(const ReadingClause& readingClause) {
     auto& matchClause = readingClause.constCast<MatchClause>();
-    auto boundGraphPattern = bindGraphPattern(matchClause.getPatternElementsRef(),
-        matchClause.getMatchClauseType() == MatchClauseType::OPTIONAL_MATCH);
+    auto isOptional = matchClause.getMatchClauseType() == MatchClauseType::OPTIONAL_MATCH;
+    auto scopeBeforeClause = isOptional ? scope.copy() : BinderScope{};
+    auto boundGraphPattern = bindGraphPattern(matchClause.getPatternElementsRef(), isOptional);
     if (matchClause.hasWherePredicate()) {
         boundGraphPattern.where = bindWhereExpression(*matchClause.getWherePredicate());
     }
@@ -73,7 +75,48 @@ std::unique_ptr<BoundReadingClause> Binder::bindMatchClause(const ReadingClause&
             bindJoinHint(*boundMatch->getQueryGraphCollection(), *matchClause.getHint()));
     }
     boundMatch->setPredicate(boundGraphPattern.where);
+    if (isOptional) {
+        boundMatch->setMatchedFlag(
+            bindMatchedFlag(matchClause.getPatternElementsRef(), scopeBeforeClause));
+    }
     return boundMatch;
+}
+
+// On the rows an OPTIONAL MATCH pads, its path variables are NULL. A path gets that from a node or
+// rel the clause binds, which the padding nulls, but a path that is only a node bound before the
+// clause has none. Such a path is replaced in scope by one that also reads a flag, which the
+// clause's leg sets to TRUE and the padding nulls. The clause's WHERE keeps the plain path: it is
+// bound before the replacement and only sees matched rows.
+std::shared_ptr<Expression> Binder::bindMatchedFlag(
+    const std::vector<PatternElement>& patternElements, const BinderScope& scopeBeforeClause) {
+    std::shared_ptr<Expression> flag;
+    for (auto& patternElement : patternElements) {
+        if (!patternElement.hasPathName()) {
+            continue;
+        }
+        auto pathName = patternElement.getPathName();
+        auto pathExpr = scope.getExpression(pathName);
+        // A name bound before the clause, or to a node of the clause, does not name its path.
+        if (pathExpr->expressionType != ExpressionType::PATH ||
+            scopeBeforeClause.contains(*pathExpr)) {
+            continue;
+        }
+        auto& path = pathExpr->constCast<PathExpression>();
+        if (path.getNumChildren() != 1 || !scopeBeforeClause.contains(*path.getChild(0))) {
+            continue;
+        }
+        if (flag == nullptr) {
+            flag = expressionBinder.createVariableExpression(LogicalType::BOOL(),
+                std::string("__matched"));
+        }
+        auto flaggedPath = std::make_shared<PathExpression>(path.getDataType().copy(),
+            getUniqueExpressionName(pathName), pathName, path.getNodeType().copy(),
+            path.getRelType().copy(), expression_vector{path.getChild(0), flag});
+        flaggedPath->setOptional();
+        flaggedPath->setAlias(pathName);
+        replaceExpressionInScope(pathName, pathName, std::move(flaggedPath));
+    }
+    return flag;
 }
 
 std::shared_ptr<BoundJoinHintNode> Binder::bindJoinHint(

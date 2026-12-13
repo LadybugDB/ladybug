@@ -233,13 +233,15 @@ public:
         LogicalPlan& plan);
 
     // Plan subquery
-    void planOptionalMatch(const binder::QueryGraphCollection& queryGraphCollection,
-        const binder::expression_vector& predicates, LogicalPlan& leftPlan,
-        std::shared_ptr<binder::BoundJoinHintNode> hint);
-    // Write whether optional match succeed or not to mark.
+    // A MERGE existence check passes a mark, which the join sets to whether the leg matched. A
+    // matched flag (BoundMatchClause::getMatchedFlag) is TRUE on the leg's rows, so the join
+    // leaves it NULL on the outer rows the leg does not match.
     void planOptionalMatch(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& predicates, std::shared_ptr<binder::Expression> mark,
-        LogicalPlan& leftPlan, std::shared_ptr<binder::BoundJoinHintNode> hint);
+        std::shared_ptr<binder::Expression> matchedFlag, LogicalPlan& leftPlan,
+        std::shared_ptr<binder::BoundJoinHintNode> hint);
+    void appendMatchedFlag(const std::shared_ptr<binder::Expression>& matchedFlag,
+        LogicalPlan& plan);
     void planRegularMatch(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& predicates, LogicalPlan& leftPlan,
         std::shared_ptr<binder::BoundJoinHintNode> hint);
