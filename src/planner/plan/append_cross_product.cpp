@@ -18,11 +18,11 @@ void Planner::appendOptionalCrossProduct(std::shared_ptr<Expression> mark,
     appendCrossProduct(AccumulateType::OPTIONAL_, mark, probePlan, buildPlan, resultPlan);
 }
 
-void Planner::appendAccOptionalCrossProduct(std::shared_ptr<Expression> mark,
+void Planner::appendAccCrossProduct(AccumulateType accumulateType, std::shared_ptr<Expression> mark,
     LogicalPlan& probePlan, const LogicalPlan& buildPlan, LogicalPlan& resultPlan) {
     DASSERT(probePlan.hasUpdate());
     tryAppendAccumulate(probePlan);
-    appendCrossProduct(AccumulateType::OPTIONAL_, mark, probePlan, buildPlan, resultPlan);
+    appendCrossProduct(accumulateType, mark, probePlan, buildPlan, resultPlan);
     auto& sipInfo = resultPlan.getLastOperator()->cast<LogicalCrossProduct>().getSIPInfoUnsafe();
     sipInfo.direction = SIPDirection::PROBE_TO_BUILD;
 }
