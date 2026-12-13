@@ -384,9 +384,9 @@ class SubqueryPredicatePullUpAnalyzer {
 public:
     // When routeConstantEqualities is false, constant-equality predicates keep the legacy
     // treatment (correlated), so analysis behaves exactly as before the unnesting change.
-    // Used for MERGE existence checks and explicit join hints (see planOptionalMatch).
+    // Used on the legacy path (see CorrelatedOptionalLegDecision::legacyPath).
     SubqueryPredicatePullUpAnalyzer(const Schema& schema,
-        const QueryGraphCollection& queryGraphCollection, bool routeConstantEqualities = true)
+        const QueryGraphCollection& queryGraphCollection, bool routeConstantEqualities)
         : schema{schema}, queryGraphCollection{queryGraphCollection},
           routeConstantEqualities{routeConstantEqualities} {}
 
@@ -1854,15 +1854,186 @@ bool Planner::tryPreAggregateDistinctLeftChain(const expression_vector& keys,
     return true;
 }
 
+// Unnesting re-plans the leg on its own and joins afterward. That wins when the inner plan is
+// selective on its own, i.e. every correlated node carries a constant filter inside the clause
+// (e.g. LDBC SNB complex-14's legs filter a.ID and b.ID). When the selectivity comes only from
+// the outer bindings, the standalone inner plan scans everything (e.g. LDBC SNB complex-7's
+// like-branches would read all persons' likes), and the correlated plan with outer-driven semi
+// masks wins.
+static bool isInnerSelective(const QueryGraphCollection& queryGraphCollection,
+    const expression_vector& predicates, const Schema& outerSchema) {
+    std::unordered_set<std::string> constFilteredVars;
+    for (auto& pred : predicates) {
+        if (!isRoutableConstantEquality(pred, queryGraphCollection)) {
+            continue;
+        }
+        auto collector = DependentVarNameCollector();
+        collector.visit(pred);
+        // Note: getVarNames() returns by value, so bind it once. Calling it twice for
+        // begin()/end() would make the insert range span two different temporaries
+        // (undefined behavior: the loop can spin forever or walk freed memory).
+        auto predVarNames = collector.getVarNames();
+        constFilteredVars.insert(predVarNames.begin(), predVarNames.end());
+    }
+    for (auto& node : queryGraphCollection.getQueryNodes()) {
+        if (outerSchema.isExpressionInScope(*node->getInternalID()) &&
+            !constFilteredVars.contains(node->getUniqueName())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool hasCrossVariableJoin(const std::vector<expression_pair>& joinConditions) {
+    for (auto& [probeKey, buildKey] : joinConditions) {
+        if (probeKey->getUniqueName() != buildKey->getUniqueName()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool hasRecursiveRel(const QueryGraphCollection& queryGraphCollection) {
+    for (auto& rel : queryGraphCollection.getQueryRels()) {
+        if (QueryRelTypeUtils::isRecursive(rel->getRelType())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+CorrelatedOptionalLegDecision CorrelatedOptionalLegDecision::forClause(CorrelatedClause clause,
+    bool isMergeCheck, bool hasHint) {
+    CorrelatedOptionalLegDecision decision;
+    decision.clause = clause;
+    if (clause != CorrelatedClause::OPTIONAL_MATCH) {
+        decision.hintSelectsLegacyPath = false;
+        decision.unnestNeedsSelectivity = false;
+        decision.recursiveRelStaysCorrelated = false;
+        decision.usesPrimaryKeyLookup = false;
+    }
+    decision.legacyPath = isMergeCheck || (hasHint && decision.hintSelectsLegacyPath);
+    return decision;
+}
+
+CorrelatedLegPlan Planner::planCorrelatedLeg(CorrelatedOptionalLegDecision decision,
+    const QueryGraphCollection& queryGraphCollection, const expression_vector& predicates,
+    const expression_vector& correlatedExprs, std::shared_ptr<BoundJoinHintNode> hint,
+    LogicalPlan& outerPlan) {
+    using Strategy = CorrelatedOptionalLegDecision::Strategy;
+    const auto& outerSchema = *outerPlan.getSchema();
+    // The legacy path keeps constant equalities correlated: rerouting them breaks MERGE's
+    // existence mark (node-pattern values such as a.ID = 100 must stay on the outer join), and
+    // an OPTIONAL MATCH hint pins a join order that only exists under legacy analysis. A hinted
+    // EXISTS or COUNT is not on the legacy path (hintSelectsLegacyPath) and keeps the rerouting.
+    auto analyzer =
+        SubqueryPredicatePullUpAnalyzer(outerSchema, queryGraphCollection, !decision.legacyPath);
+    decision.canUnnest = analyzer.analyze(predicates);
+    if (decision.canUnnest) {
+        decision.innerSelective = isInnerSelective(queryGraphCollection, predicates, outerSchema);
+        decision.hasCrossVariableJoin = hasCrossVariableJoin(analyzer.getJoinConditions());
+    }
+    decision.hasRecursiveRel = hasRecursiveRel(queryGraphCollection);
+    if (decision.usesPrimaryKeyLookup) {
+        // Pure eligibility check (no plan mutation); the builder below revalidates.
+        std::shared_ptr<Expression> pkLookupKey;
+        expression_vector pkLookupResiduals;
+        decision.pkLookupEligible = findCorrelatedPrimaryKeyLookupKey(queryGraphCollection,
+            predicates, correlatedExprs, outerSchema, pkLookupKey, pkLookupResiduals);
+    }
+    auto info = QueryGraphPlanningInfo();
+    info.hint = std::move(hint);
+    info.corrExprsCard = outerPlan.getCardinality();
+    CorrelatedLegPlan leg;
+    leg.decision = decision;
+    const auto strategy = decision.decide();
+    if (strategy == Strategy::UNNEST_LEFT_JOIN) {
+        info.subqueryType = SubqueryPlanningType::UNNEST_CORRELATED;
+        info.corrExprs = analyzer.getCorrelatedInternalIDs();
+        info.predicates = analyzer.getNonCorrelatedPredicates();
+        leg.innerPlan = planQueryGraphCollectionInNewContext(queryGraphCollection, info);
+        leg.joinConditions = analyzer.getJoinConditions();
+        leg.planningType = SubqueryPlanningType::UNNEST_CORRELATED;
+        return leg;
+    }
+    // Replay: the inner side reads the correlated expressions from an EXPRESSIONS_SCAN over the
+    // accumulated outer plan. A single node matched by primary key against outer expressions
+    // needs no table scan: it probes the PK index per outer binding (Left Join semantics
+    // preserved by PK uniqueness). The generic replay is also the safe fallback if a PK-eligible
+    // leg ever fails to build (eligibility and builder agree by construction; see
+    // findCorrelatedPrimaryKeyLookupKey).
+    if (strategy != Strategy::PRIMARY_KEY_LOOKUP ||
+        !tryPlanCorrelatedPrimaryKeyLookup(queryGraphCollection, predicates, correlatedExprs,
+            outerSchema, info.corrExprsCard, leg.innerPlan)) {
+        info.subqueryType = SubqueryPlanningType::CORRELATED;
+        info.corrExprs = correlatedExprs;
+        info.predicates = predicates;
+        leg.innerPlan = planQueryGraphCollectionInNewContext(queryGraphCollection, info);
+        if (decision.clause != CorrelatedClause::OPTIONAL_MATCH) {
+            appendBoundNodeNotNullFilters(queryGraphCollection, correlatedExprs, leg.innerPlan);
+        }
+    }
+    for (auto& expr : correlatedExprs) {
+        leg.joinConditions.emplace_back(expr, expr);
+    }
+    leg.planningType = SubqueryPlanningType::CORRELATED;
+    appendAccumulate(correlatedExprs, outerPlan);
+    return leg;
+}
+
+void Planner::appendUncorrelatedLegJoin(AccumulateType accumulateType,
+    std::shared_ptr<Expression> mark, const LogicalPlan& innerPlan, LogicalPlan& outerPlan) {
+    if (outerPlan.hasUpdate()) {
+        appendAccCrossProduct(accumulateType, std::move(mark), outerPlan, innerPlan, outerPlan);
+    } else {
+        appendCrossProduct(accumulateType, std::move(mark), outerPlan, innerPlan, outerPlan);
+    }
+}
+
+void Planner::appendCorrelatedLegJoin(CorrelatedLegPlan& leg, std::shared_ptr<Expression> mark,
+    LogicalPlan& outerPlan) {
+    const auto& decision = leg.decision;
+    const auto& joinConditions = leg.joinConditions;
+    auto& innerPlan = leg.innerPlan;
+    // With writes in the outer plan, the outer plan is accumulated and the inner plan runs after
+    // it, so the leg reads the writes.
+    const auto afterOuterWrites = outerPlan.hasUpdate();
+    if (afterOuterWrites) {
+        tryAppendAccumulate(outerPlan);
+    }
+    switch (decision.clause) {
+    case CorrelatedClause::OPTIONAL_MATCH: {
+        appendHashJoin(joinConditions, JoinType::LEFT, std::move(mark), outerPlan, innerPlan,
+            outerPlan);
+    } break;
+    case CorrelatedClause::EXISTS: {
+        appendMarkJoin(joinConditions, mark, outerPlan, innerPlan, outerPlan);
+    } break;
+    case CorrelatedClause::COUNT: {
+        appendHashJoin(joinConditions, JoinType::COUNT, nullptr /* mark */, outerPlan, innerPlan,
+            outerPlan);
+    } break;
+    }
+    auto& join = outerPlan.getLastOperator()->cast<LogicalHashJoin>();
+    if (afterOuterWrites) {
+        join.getSIPInfoUnsafe().direction = SIPDirection::PROBE_TO_BUILD;
+    }
+    if (leg.planningType == SubqueryPlanningType::CORRELATED) {
+        // Correlated decorrelation joins each outer row back to its own EXPRESSIONS_SCAN
+        // replay, so NULL correlated bindings must match (IS NOT DISTINCT FROM); see #1755.
+        join.setMatchNullKeys(true);
+    }
+}
+
 void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection,
     const expression_vector& predicates, std::shared_ptr<Expression> mark, LogicalPlan& leftPlan,
     std::shared_ptr<BoundJoinHintNode> hint) {
     expression_vector legPredicates = predicates;
-    // MERGE existence checks (mark != nullptr) and explicit join hints keep legacy
-    // behavior end to end (see below): the collect-membership rewrite above is skipped
-    // for them too.
-    bool legacyPath = mark != nullptr || hint != nullptr;
-    if (!leftPlan.isEmpty() && !legacyPath) {
+    auto decision = CorrelatedOptionalLegDecision::forClause(CorrelatedClause::OPTIONAL_MATCH,
+        mark != nullptr /* isMergeCheck */, hint != nullptr);
+    // The legacy path (MERGE existence checks and explicit join hints) also skips the
+    // collect-membership rewrite.
+    if (!leftPlan.isEmpty() && !decision.legacyPath) {
         // Unnest COLLECT-then-IN into (group key, element) rows before anything else;
         // on success legPredicates holds equalities and leftPlan carries element rows.
         tryUnnestCollectMembership(queryGraphCollection, legPredicates, leftPlan);
@@ -1886,133 +2057,20 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
         // Plan uncorrelated subquery (think of this as a CTE)
         info.predicates = legPredicates;
         auto rightPlan = planQueryGraphCollection(queryGraphCollection, info);
-        if (leftPlan.hasUpdate()) {
-            appendAccOptionalCrossProduct(mark, leftPlan, rightPlan, leftPlan);
-        } else {
-            appendOptionalCrossProduct(mark, leftPlan, rightPlan, leftPlan);
-        }
+        appendUncorrelatedLegJoin(AccumulateType::OPTIONAL_, std::move(mark), rightPlan, leftPlan);
         return;
     }
-    // Plan correlated subquery
-    // Legacy predicate analysis (no constant-equality rerouting): rerouting into the
-    // subplan breaks MERGE's existence-mark semantics (node-pattern values such as
-    // a.ID = 100 must stay on the outer join), and hints pin a join order that only
-    // exists under legacy analysis.
-    info.corrExprsCard = leftPlan.getCardinality();
-    auto analyzer =
-        SubqueryPredicatePullUpAnalyzer(*leftPlan.getSchema(), queryGraphCollection, !legacyPath);
-    bool canUnnest = analyzer.analyze(legPredicates);
-    // Unnesting re-plans the subquery standalone and joins afterward. That wins when the
-    // inner plan is selective on its own, i.e. every correlated node carries a constant
-    // filter inside the clause (e.g. LDBC SNB complex-14's legs filter a.ID and b.ID).
-    // comes only from the outer bindings, the standalone inner plan scans everything
-    // (e.g. LDBC SNB complex-7's like-branches would read all persons' likes) and correlated
-    // with outer-driven semi masks wins, so keep the correlated plan in that case.
-    bool innerSelective = true;
-    if (canUnnest && !leftPlan.isEmpty()) {
-        std::unordered_set<std::string> constFilteredVars;
-        for (auto& pred : legPredicates) {
-            if (!isRoutableConstantEquality(pred, queryGraphCollection)) {
-                continue;
-            }
-            auto collector = DependentVarNameCollector();
-            collector.visit(pred);
-            // Note: getVarNames() returns by value, so bind it once. Calling it twice for
-            // begin()/end() would make the insert range span two different temporaries
-            // (undefined behavior: the loop can spin forever or walk freed memory).
-            auto predVarNames = collector.getVarNames();
-            constFilteredVars.insert(predVarNames.begin(), predVarNames.end());
-        }
-        for (auto& node : queryGraphCollection.getQueryNodes()) {
-            if (leftPlan.getSchema()->isExpressionInScope(*node->getInternalID()) &&
-                !constFilteredVars.contains(node->getUniqueName())) {
-                innerSelective = false;
-                break;
-            }
-        }
-    }
-    // Recursive patterns (and the path variables they feed) do not unnest correctly:
-    // their path construction relies on correlated execution. Keep them correlated.
-    bool hasRecursiveRel = false;
-    for (auto& rel : queryGraphCollection.getQueryRels()) {
-        if (common::QueryRelTypeUtils::isRecursive(rel->getRelType())) {
-            hasRecursiveRel = true;
-            break;
-        }
-    }
-    // Legacy paths keep the pre-change branch decision as well: the selective-unnest gate
-    // below must not redirect a plan the legacy analysis chose to unnest (or vice versa).
-    CorrelatedOptionalLegDecision decision;
-    decision.legacyPath = legacyPath;
-    decision.canUnnest = canUnnest;
-    decision.innerSelective = innerSelective;
-    decision.hasRecursiveRel = hasRecursiveRel;
-    if (canUnnest) {
-        for (auto& joinCondition : analyzer.getJoinConditions()) {
-            if (joinCondition.first->getUniqueName() != joinCondition.second->getUniqueName()) {
-                decision.hasCrossVariableJoin = true;
-                break;
-            }
-        }
-    }
-    // Pure eligibility check (no plan mutation); the builder below revalidates.
-    std::shared_ptr<Expression> pkLookupKey;
-    expression_vector pkLookupResiduals;
-    decision.pkLookupEligible = findCorrelatedPrimaryKeyLookupKey(queryGraphCollection,
-        legPredicates, correlatedExprs, *leftPlan.getSchema(), pkLookupKey, pkLookupResiduals);
-    std::vector<expression_pair> joinConditions;
-    LogicalPlan rightPlan;
-    const auto strategy = decision.decide();
-    if (strategy == CorrelatedOptionalLegDecision::Strategy::PRIMARY_KEY_LOOKUP &&
-        tryPlanCorrelatedPrimaryKeyLookup(queryGraphCollection, legPredicates, correlatedExprs,
-            *leftPlan.getSchema(), info.corrExprsCard, rightPlan)) {
-        // A single node matched by primary key against outer expressions needs no
-        // table scan: probe the PK index per outer binding instead (Left Join
-        // semantics preserved by PK uniqueness).
-        info.subqueryType = SubqueryPlanningType::CORRELATED;
-        info.corrExprs = correlatedExprs;
-        info.predicates = legPredicates;
-        for (auto& expr : correlatedExprs) {
-            joinConditions.emplace_back(expr, expr);
-        }
-        appendAccumulate(correlatedExprs, leftPlan);
-    } else if (strategy == CorrelatedOptionalLegDecision::Strategy::UNNEST_LEFT_JOIN) {
-        // Unnest as left join
-        info.subqueryType = SubqueryPlanningType::UNNEST_CORRELATED;
-        info.corrExprs = analyzer.getCorrelatedInternalIDs();
-        info.predicates = analyzer.getNonCorrelatedPredicates();
-        rightPlan = planQueryGraphCollectionInNewContext(queryGraphCollection, info);
-        joinConditions = analyzer.getJoinConditions();
-    } else {
-        // Correlated: expression scan + distinct & inner join. Also the safe fallback
-        // if a PK-eligible leg ever fails to build (eligibility and builder agree by
-        // construction; see findCorrelatedPrimaryKeyLookupKey).
-        info.subqueryType = SubqueryPlanningType::CORRELATED;
-        info.corrExprs = correlatedExprs;
-        info.predicates = legPredicates;
-        for (auto& expr : correlatedExprs) {
-            joinConditions.emplace_back(expr, expr);
-        }
-        rightPlan = planQueryGraphCollectionInNewContext(queryGraphCollection, info);
-        appendAccumulate(correlatedExprs, leftPlan);
-    }
-    if (leftPlan.hasUpdate()) {
-        appendAccHashJoin(joinConditions, JoinType::LEFT, mark, leftPlan, rightPlan, leftPlan);
-    } else {
-        appendHashJoin(joinConditions, JoinType::LEFT, mark, leftPlan, rightPlan, leftPlan);
-    }
-    if (info.subqueryType == SubqueryPlanningType::CORRELATED) {
-        // Correlated decorrelation joins each outer row back to its own EXPRESSIONS_SCAN
-        // replay, so NULL correlated bindings must match (IS NOT DISTINCT FROM); see #1755.
-        leftPlan.getLastOperator()->cast<LogicalHashJoin>().setMatchNullKeys(true);
-    }
+    auto leg = planCorrelatedLeg(decision, queryGraphCollection, legPredicates, correlatedExprs,
+        std::move(hint), leftPlan);
+    appendCorrelatedLegJoin(leg, std::move(mark), leftPlan);
 }
 
 // Helpers for bound expand (generalized lookup join for adjacency). They mirror the
 // lookup-join credibility analysis in plan_join_order.cpp so the two INLJ paths share
 // one contract: a small flat trusted outer plus a cost comparison. Kept file-local to
-// avoid widening the Planner interface for a single caller; see plan_join_order.cpp:920
-// for why the estimate alone is unreliable on IC5-style outers.
+// avoid widening the Planner interface for a single caller; see the comment on
+// LookupOuterAnalysis in plan_join_order.cpp for why the estimate alone is unreliable on
+// IC5-style outers.
 struct BoundExpandOuterAnalysis {
     bool trusted = true;
     double uncertainty = 1.0;
@@ -2273,7 +2331,7 @@ bool Planner::tryPlanBoundExpand(const QueryGraphCollection& queryGraphCollectio
     }
     const auto numProbes = workingPlan.getCardinality();
     // Credibility + cost: the outer estimate alone is unreliable on skewed multi-hop
-    // shapes (see plan_join_order.cpp:920), so require a trusted outer and a
+    // shapes (see LookupOuterAnalysis in plan_join_order.cpp), so require a trusted outer and a
     // worst-case fan-out that still beats the eliminated scan. A literal LIMIT within
     // the cap anywhere in the outer skips both checks as a user-constrained-driving-side
     // heuristic (see boundExpandOuterHasLimitWithinCap); the pre/post-flatten caps above
@@ -2481,19 +2539,28 @@ void Planner::appendBoundNodeNotNullFilters(const QueryGraphCollection& queryGra
     }
 }
 
+static CorrelatedClause getCorrelatedClause(SubqueryType subqueryType) {
+    switch (subqueryType) {
+    case SubqueryType::EXISTS:
+        return CorrelatedClause::EXISTS;
+    case SubqueryType::COUNT:
+        return CorrelatedClause::COUNT;
+    }
+    UNREACHABLE_CODE;
+}
+
 void Planner::planSubquery(const std::shared_ptr<Expression>& expression, LogicalPlan& outerPlan) {
     DASSERT(expression->expressionType == ExpressionType::SUBQUERY);
     auto subquery = expression->ptrCast<SubqueryExpression>();
     auto correlatedExprs = getDependentExprs(expression, *outerPlan.getSchema());
     auto predicates = subquery->getPredicatesSplitOnAnd();
-    LogicalPlan innerPlan;
-    auto info = QueryGraphPlanningInfo();
-    info.hint = subquery->getHint();
     if (correlatedExprs.empty()) {
         // Plan uncorrelated subquery
+        auto info = QueryGraphPlanningInfo();
+        info.hint = subquery->getHint();
         info.subqueryType = SubqueryPlanningType::NONE;
         info.predicates = predicates;
-        innerPlan =
+        auto innerPlan =
             planQueryGraphCollectionInNewContext(*subquery->getQueryGraphCollection(), info);
         expression_vector emptyHashKeys;
         auto projectExprs = expression_vector{subquery->getProjectionExpr()};
@@ -2509,74 +2576,25 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
         default:
             UNREACHABLE_CODE;
         }
-        if (outerPlan.hasUpdate()) {
-            tryAppendAccumulate(outerPlan);
-            appendCrossProduct(outerPlan, innerPlan, outerPlan);
-            outerPlan.getLastOperator()->cast<LogicalCrossProduct>().getSIPInfoUnsafe().direction =
-                SIPDirection::PROBE_TO_BUILD;
-        } else {
-            appendCrossProduct(outerPlan, innerPlan, outerPlan);
-        }
+        appendUncorrelatedLegJoin(AccumulateType::REGULAR, nullptr /* mark */, innerPlan,
+            outerPlan);
         return;
     }
-    // Plan correlated subquery
-    info.corrExprsCard = outerPlan.getCardinality();
-    auto analyzer = SubqueryPredicatePullUpAnalyzer(*outerPlan.getSchema(),
-        *subquery->getQueryGraphCollection());
-    std::vector<expression_pair> joinConditions;
-    if (analyzer.analyze(predicates)) {
-        // Unnest as inner join
-        info.subqueryType = SubqueryPlanningType::UNNEST_CORRELATED;
-        info.corrExprs = analyzer.getCorrelatedInternalIDs();
-        info.predicates = analyzer.getNonCorrelatedPredicates();
-        innerPlan =
-            planQueryGraphCollectionInNewContext(*subquery->getQueryGraphCollection(), info);
-        joinConditions = analyzer.getJoinConditions();
-    } else {
-        // Unnest as expression scan + distinct & inner join
-        info.subqueryType = SubqueryPlanningType::CORRELATED;
-        info.corrExprs = correlatedExprs;
-        info.predicates = predicates;
-        for (auto& expr : correlatedExprs) {
-            joinConditions.emplace_back(expr, expr);
-        }
-        innerPlan =
-            planQueryGraphCollectionInNewContext(*subquery->getQueryGraphCollection(), info);
-        appendBoundNodeNotNullFilters(*subquery->getQueryGraphCollection(), correlatedExprs,
-            innerPlan);
-        appendAccumulate(correlatedExprs, outerPlan);
-    }
-    switch (subquery->getSubqueryType()) {
-    case common::SubqueryType::EXISTS: {
-        if (outerPlan.hasUpdate()) {
-            tryAppendAccumulate(outerPlan);
-            appendMarkJoin(joinConditions, expression, outerPlan, innerPlan, outerPlan);
-            outerPlan.getLastOperator()->cast<LogicalHashJoin>().getSIPInfoUnsafe().direction =
-                SIPDirection::PROBE_TO_BUILD;
-        } else {
-            appendMarkJoin(joinConditions, expression, outerPlan, innerPlan, outerPlan);
-        }
-    } break;
-    case common::SubqueryType::COUNT: {
+    const auto clause = getCorrelatedClause(subquery->getSubqueryType());
+    auto decision = CorrelatedOptionalLegDecision::forClause(clause, false /* isMergeCheck */,
+        subquery->getHint() != nullptr);
+    auto leg = planCorrelatedLeg(decision, *subquery->getQueryGraphCollection(), predicates,
+        correlatedExprs, subquery->getHint(), outerPlan);
+    if (clause == CorrelatedClause::COUNT) {
         expression_vector hashKeys;
-        for (auto& joinCondition : joinConditions) {
+        for (auto& joinCondition : leg.joinConditions) {
             hashKeys.push_back(joinCondition.second);
         }
-        appendAggregate(hashKeys, expression_vector{subquery->getProjectionExpr()}, innerPlan);
-        if (outerPlan.hasUpdate()) {
-            appendAccHashJoin(joinConditions, common::JoinType::COUNT, nullptr, outerPlan,
-                innerPlan, outerPlan);
-        } else {
-            appendHashJoin(joinConditions, common::JoinType::COUNT, nullptr, outerPlan, innerPlan,
-                outerPlan);
-        }
-    } break;
-    default:
-        UNREACHABLE_CODE;
+        appendAggregate(hashKeys, expression_vector{subquery->getProjectionExpr()}, leg.innerPlan);
     }
-    if (info.subqueryType == SubqueryPlanningType::CORRELATED) {
-        outerPlan.getLastOperator()->cast<LogicalHashJoin>().setMatchNullKeys(true);
-    }
+    // The mark of an EXISTS join is the subquery expression itself.
+    auto mark = clause == CorrelatedClause::EXISTS ? expression : nullptr;
+    appendCorrelatedLegJoin(leg, std::move(mark), outerPlan);
 }
 
 void Planner::planSubqueryIfNecessary(std::shared_ptr<Expression> expression, LogicalPlan& plan) {
