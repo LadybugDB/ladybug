@@ -54,7 +54,7 @@ This builds Ladybug itself (from the `ladybug/` submodule) plus:
 - `build/libhello.lbug_extension` (your extension)
 - `build/hello_extension_test` (smoke-test harness)
 
-Use `GEN=make make` if Ninja is not available.
+Use `make GEN="Unix Makefiles"` if Ninja is not available.
 
 ## Running your extension
 

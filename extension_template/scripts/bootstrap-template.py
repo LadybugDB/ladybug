@@ -7,9 +7,11 @@ Usage (from the root of your copied template repo):
 
 This rewrites file contents and renames files containing "hello"/"Hello"/
 "HELLO" (e.g. libhello.lbug_extension -> libmyextension.lbug_extension,
-HelloExtension -> MyextensionExtension, and the example HELLO(...) query
-in the test). Afterwards, replace the example function's behaviour in
-hello_function.cpp (renamed to match) with your own. Delete this script
+HelloExtension -> MyextensionExtension -- snake_case names are converted
+to PascalCase, so `my_extension` gives `MyExtensionExtension` -- and the
+example HELLO(...) query in the test). Afterwards, replace the example
+function's behaviour in hello_function.cpp (renamed to match) with your
+own. Delete this script
 once you are done bootstrapping.
 """
 
@@ -23,7 +25,7 @@ TEXT_SUFFIXES = {".cpp", ".h", ".hpp", ".txt", ".md", ".yml", ".yaml", ".py", ".
 
 
 def camel(name: str) -> str:
-    return name[:1].upper() + name[1:]
+    return "".join(part[:1].upper() + part[1:] for part in name.split("_") if part)
 
 
 def main() -> int:
