@@ -77,9 +77,9 @@ protected:
     virtual void writeInternal(processor::FactorizedTable& fTable, common::nodeID_t dstNodeID,
         common::LimitCounter* counter) = 0;
     // Emits the source's own row for a zero lower bound when the source already reached
-    // itself, i.e. when its non-empty walks were emitted by the table scan above and only
-    // the missing length-0 walk is left. The per-row preamble (output-node mask check and
-    // dst node ID) is already done by the caller, so implementations only emit the row.
+    // itself, i.e. when writeInternal emitted its non-empty walks and only the missing
+    // length-0 walk is left. The per-row preamble (output-node mask check and dst node ID)
+    // is already done by the caller, so implementations only emit the row.
     // Writers that never emit the source itself -- every shortest-path variant bails out on
     // dstNodeID == sourceNodeID_ -- have nothing to add and keep this no-op.
     virtual void writeCoveredSourceWalk(processor::FactorizedTable&, common::LimitCounter*) {}

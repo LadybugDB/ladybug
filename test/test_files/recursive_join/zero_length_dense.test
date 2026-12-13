@@ -1,0 +1,136 @@
+-DATASET CSV empty
+
+--
+
+# #1879: the first frontier crosses the default threshold and the source is reached
+# again at depth two. Dense output must include its one empty walk.
+-CASE DefaultDenseBoundary
+-STATEMENT CALL timeout=60000;
+---- ok
+-STATEMENT CALL threads=1;
+---- ok
+-STATEMENT CALL sparse_frontier_threshold=1000;
+---- ok
+-STATEMENT CREATE NODE TABLE N(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM N TO N);
+---- ok
+-STATEMENT UNWIND range(0,1001) AS i CREATE (:N {id:i});
+---- ok
+-STATEMENT MATCH (a:N {id:0}),(b:N) WHERE b.id>0 CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:N),(b:N {id:0}) WHERE a.id>0 CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N {id:0}) RETURN count(*) AS n;
+---- 1
+1002
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N {id:0}) RETURN length(r), count(*) ORDER BY length(r);
+---- 2
+0|1
+2|1001
+-STATEMENT CALL threads=4;
+---- ok
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N {id:0}) RETURN count(*);
+---- 1
+1002
+-STATEMENT CALL sparse_frontier_threshold=100000000;
+---- ok
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N {id:0}) RETURN count(*);
+---- 1
+1002
+-STATEMENT CALL sparse_frontier_threshold=0;
+---- ok
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N {id:0}) RETURN count(*);
+---- 1
+1002
+
+# Run the remaining cases with both SPARSE_FRONTIER_THRESHOLD=0 and a large value.
+# A predicate rejecting the closed walks must still leave exactly one empty walk.
+-CASE CoveredAndFilteredSource
+-STATEMENT CALL timeout=60000;
+---- ok
+-STATEMENT CALL threads=4;
+---- ok
+-STATEMENT CREATE NODE TABLE N(id INT64, score INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM N TO N);
+---- ok
+-STATEMENT UNWIND range(0,3) AS i CREATE (:N {id:i, score:CASE WHEN i=0 THEN 9 ELSE 1 END});
+---- ok
+-STATEMENT MATCH (a:N {id:0}),(b:N) WHERE b.id>0 CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:N),(b:N {id:0}) WHERE a.id>0 CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N {id:0}) RETURN count(*);
+---- 1
+4
+-STATEMENT MATCH (a:N {id:0})-[r:R* TRAIL 0..2]->(b:N {id:0}) RETURN count(*);
+---- 1
+4
+-STATEMENT MATCH (a:N {id:0})-[r:R* ACYCLIC 0..2]->(b:N {id:0}) RETURN count(*);
+---- 1
+4
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2 (e,n | WHERE n.score>3)]->(b:N {id:0}) RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2 (e,n | WHERE n.score>100)]->(b:N {id:0}) RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N) WHERE b.id>0 RETURN count(*);
+---- 1
+3
+-STATEMENT MATCH p=(a:N {id:0})-[r:R*0..2]->(b:N {id:0}) WHERE length(p)=0 RETURN properties(nodes(p),'id'), length(p);
+---- 1
+[0]|0
+-STATEMENT MATCH p=(a:N {id:0})-[r:R*0..2]->(b:N {id:0}) WITH p LIMIT 1 RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH p=(a:N {id:0})-[r:R*0..2]->(b:N {id:0}) WITH p LIMIT 0 RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH p=(a:N {id:0})-[r:R*0..2]->(b:N {id:0}) WITH p LIMIT 4 RETURN count(*);
+---- 1
+4
+
+-CASE SourceWithoutReturnPaths
+-STATEMENT CALL timeout=60000;
+---- ok
+-STATEMENT CREATE NODE TABLE N(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM N TO N);
+---- ok
+-STATEMENT UNWIND range(0,3) AS i CREATE (:N {id:i});
+---- ok
+-STATEMENT MATCH (a:N {id:0}),(b:N) WHERE b.id>0 CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N {id:0}) RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N) RETURN count(*);
+---- 1
+4
+-STATEMENT MATCH (a:N {id:0})-[r:R*0..2]->(b:N) WHERE b.id>0 RETURN count(*);
+---- 1
+3
+
+-CASE MultipleNodeTables
+-STATEMENT CALL timeout=60000;
+---- ok
+-STATEMENT CALL threads=4;
+---- ok
+-STATEMENT CREATE NODE TABLE A(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM A TO B, FROM B TO A);
+---- ok
+-STATEMENT CREATE (:A {id:0}), (:B {id:0}), (:B {id:1});
+---- ok
+-STATEMENT MATCH (a:A),(b:B) CREATE (a)-[:R]->(b), (b)-[:R]->(a);
+---- ok
+-STATEMENT MATCH (a:A {id:0})-[r:R*0..2]->(b:A {id:0}) RETURN count(*);
+---- 1
+3
+-STATEMENT MATCH (a:A {id:0})-[r:R*0..2]->(b:B) RETURN count(*);
+---- 1
+2
