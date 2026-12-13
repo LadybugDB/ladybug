@@ -14,7 +14,7 @@ namespace lbug {
 namespace testing {
 
 // Regression tests for the bound-expand review (generalized lookup join for
-// adjacency, see plan_subquery.cpp): the DISTINCT/AGGREGATE outer FLATTEN must
+// adjacency, see plan_bound_expand.cpp): the DISTINCT/AGGREGATE outer FLATTEN must
 // survive the optimizer, parameterized leg predicates must still push into the
 // property-attach scan, untrusted outers must fall back, and an ORDER BY only
 // forces the fallback when it reaches the extend on an order-preserving path.

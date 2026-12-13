@@ -22,14 +22,20 @@ add_library(lbug_planner_plan_operator
         append_set.cpp
         append_simple.cpp
         append_unwind.cpp
+        plan_bound_expand.cpp
+        plan_collect_membership.cpp
         plan_copy.cpp
+        plan_distinct_pre_aggregate.cpp
         plan_join_order.cpp
         plan_node_scan.cpp
         plan_node_semi_mask.cpp
+        plan_pk_lookup.cpp
         plan_projection.cpp
         plan_read.cpp
+        plan_seeded_chain.cpp
         plan_single_query.cpp
         plan_subquery.cpp
+        plan_subquery_helpers.cpp
         plan_update.cpp
         plan_port_db.cpp)
 
