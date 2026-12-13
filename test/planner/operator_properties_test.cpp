@@ -25,6 +25,66 @@ using namespace lbug::planner;
 namespace lbug {
 namespace testing {
 
+namespace {
+
+// An operator of any type whose schema holds `exprs`, for classifying the types that need no
+// instance inspection.
+class TypedTestOperator final : public LogicalOperator {
+public:
+    TypedTestOperator(LogicalOperatorType type, expression_vector exprs,
+        logical_op_vector_t children)
+        : LogicalOperator{type, children}, exprs{std::move(exprs)} {
+        computeFlatSchema();
+    }
+
+    void computeFactorizedSchema() override { computeFlatSchema(); }
+    void computeFlatSchema() override {
+        createEmptySchema();
+        auto pos = schema->createGroup();
+        schema->insertToGroupAndScope(exprs, pos);
+    }
+
+    std::string getExpressionsForPrinting() const override { return {}; }
+
+    std::unique_ptr<LogicalOperator> copy() override {
+        return std::make_unique<TypedTestOperator>(operatorType, exprs,
+            LogicalOperator::copy(children));
+    }
+
+private:
+    expression_vector exprs;
+};
+
+std::shared_ptr<LogicalOperator> makeLeaf(std::shared_ptr<Expression> expr) {
+    return std::make_shared<TypedTestOperator>(LogicalOperatorType::DUMMY_SCAN,
+        expression_vector{std::move(expr)}, logical_op_vector_t{});
+}
+
+std::shared_ptr<Expression> makeKey(const std::string& name) {
+    return std::make_shared<VariableExpression>(LogicalType::INT64(), name, name);
+}
+
+using T = LogicalOperatorType;
+
+const std::unordered_set<T> CYPHER_UPDATE_TYPES{T::INSERT, T::DELETE, T::SET_PROPERTY, T::MERGE};
+
+const std::unordered_set<T> META_OR_IO_TYPES{T::ALTER, T::ANALYZE, T::ATTACH_DATABASE, T::COPY_TO,
+    T::CREATE_CONSTRAINT, T::CREATE_GRAPH, T::CREATE_INDEX, T::CREATE_MACRO, T::CREATE_SEQUENCE,
+    T::CREATE_TABLE, T::CREATE_TYPE, T::DETACH_DATABASE, T::DROP, T::DROP_CONSTRAINT,
+    T::EXPORT_DATABASE, T::EXTENSION, T::EXTENSION_CLAUSE, T::IMPORT_DATABASE, T::STANDALONE_CALL,
+    T::TRANSACTION, T::USE_DATABASE, T::USE_GRAPH};
+
+// Read operators classified MAY_NULL_ANY; every write and META_OR_IO operator is too.
+const std::unordered_set<T> MAY_NULL_ANY_READ_TYPES{T::EXPLAIN, T::NOOP, T::UNWIND_DEDUPLICATE,
+    T::UNION_ALL, T::PARTITIONER, T::UNWIND, T::TABLE_FUNCTION_CALL, T::EXPRESSIONS_SCAN,
+    T::DUMMY_SINK};
+
+bool needsInstanceForNullSupply(T type) {
+    return type == T::HASH_JOIN || type == T::CROSS_PRODUCT || type == T::ACCUMULATE;
+}
+
+} // namespace
+
 TEST(OperatorPropertiesTest, AllLogicalOperatorsAreUniqueAndAlgebraicallyConsistent) {
     std::unordered_set<uint8_t> seen;
     for (auto type : ALL_LOGICAL_OPERATOR_TYPES) {
@@ -249,6 +309,105 @@ TEST(OperatorPropertiesTest, LimitPushDownCapsUnionAllBranchesAndFusesOrderBy) {
     auto& rewrittenOrderBy = unionOp->getChild(1)->constCast<LogicalOrderBy>();
     ASSERT_TRUE(rewrittenOrderBy.hasLimitNum());
     EXPECT_EQ(ExpressionUtil::evaluateAsSkipLimit(*rewrittenOrderBy.getLimitNum()), 7u);
+}
+
+// isUpdate (and so hasUpdateRecursive and LogicalPlan::hasUpdate) asks for a Cypher updating
+// clause. subtreeHasSideEffects also counts COPY_FROM and every META_OR_IO operator, so the two
+// stay separate predicates.
+TEST(OperatorPropertiesTest, HasWritesTable) {
+    for (auto type : ALL_LOGICAL_OPERATOR_TYPES) {
+        const auto name = LogicalOperatorUtils::logicalOperatorTypeToString(type);
+        const bool update = CYPHER_UPDATE_TYPES.contains(type);
+        const bool sideEffect = update || type == T::COPY_FROM || META_OR_IO_TYPES.contains(type);
+        EXPECT_EQ(LogicalOperatorUtils::isUpdate(type), update) << name;
+        TypedTestOperator op(type, {}, {});
+        EXPECT_EQ(op.hasUpdateRecursive(), update) << name;
+        EXPECT_EQ(subtreeHasSideEffects(op), sideEffect) << name;
+    }
+    TypedTestOperator projection(T::PROJECTION, {},
+        {std::make_shared<TypedTestOperator>(T::SET_PROPERTY, expression_vector{},
+            logical_op_vector_t{})});
+    EXPECT_TRUE(projection.hasUpdateRecursive());
+    EXPECT_TRUE(subtreeHasSideEffects(projection));
+}
+
+// Every operator type whose null supply needs no instance inspection, over a leaf child that holds
+// the key. Only an OPTIONAL accumulate (instance table below) makes a key NULL for keyCanBeNull.
+TEST(OperatorPropertiesTest, NullSupplyTableByType) {
+    auto key = makeKey("k");
+    for (auto type : ALL_LOGICAL_OPERATOR_TYPES) {
+        if (needsInstanceForNullSupply(type)) {
+            continue;
+        }
+        const auto name = LogicalOperatorUtils::logicalOperatorTypeToString(type);
+        const bool mayNull = MAY_NULL_ANY_READ_TYPES.contains(type) ||
+                             CYPHER_UPDATE_TYPES.contains(type) || type == T::COPY_FROM ||
+                             META_OR_IO_TYPES.contains(type);
+        TypedTestOperator op(type, {key}, {makeLeaf(key)});
+        EXPECT_EQ(getOperatorNullSupply(op),
+            mayNull ? NullSupplyBehavior::MAY_NULL_ANY : NullSupplyBehavior::NEVER_NULLS)
+            << name;
+        EXPECT_EQ(subtreeCanSupplyNulls(op), mayNull) << name;
+        EXPECT_FALSE(keyCanBeNull(op, *key)) << name;
+    }
+}
+
+// The instance rows of the null-supply table: getOperatorNullSupply, subtreeCanSupplyNulls, and
+// keyCanBeNull for a key from the build (or only) child and for a key from the probe child.
+TEST(OperatorPropertiesTest, NullSupplyTableByInstance) {
+    auto probeKey = makeKey("p");
+    auto buildKey = makeKey("b");
+    auto mark = std::make_shared<VariableExpression>(LogicalType::BOOL(), "m", "m");
+    struct Row {
+        std::string name;
+        std::shared_ptr<LogicalOperator> op;
+        NullSupplyBehavior nullSupply;
+        bool subtree;
+        bool buildKeyCanBeNull;
+    };
+    auto join = [&](JoinType joinType, std::shared_ptr<Expression> joinMark) {
+        return std::make_shared<LogicalHashJoin>(
+            std::vector<join_condition_t>{{probeKey, buildKey}}, joinType, std::move(joinMark),
+            makeLeaf(probeKey), makeLeaf(buildKey));
+    };
+    auto crossProduct = [&](AccumulateType accumulateType, std::shared_ptr<Expression> cpMark) {
+        return std::make_shared<LogicalCrossProduct>(accumulateType, std::move(cpMark),
+            makeLeaf(probeKey), makeLeaf(buildKey), 1);
+    };
+    auto accumulate = [&](AccumulateType accumulateType, std::shared_ptr<Expression> accMark) {
+        return std::make_shared<LogicalAccumulate>(accumulateType, expression_vector{},
+            std::move(accMark), makeLeaf(buildKey));
+    };
+    const auto never = NullSupplyBehavior::NEVER_NULLS;
+    const auto buildOnly = NullSupplyBehavior::MAY_NULL_BUILD_ONLY;
+    const auto any = NullSupplyBehavior::MAY_NULL_ANY;
+    const std::vector<Row> rows{
+        {"LEFT join", join(JoinType::LEFT, nullptr), buildOnly, true, true},
+        {"marked LEFT join", join(JoinType::LEFT, mark), never, true, false},
+        {"MARK join", join(JoinType::MARK, mark), never, true, false},
+        {"COUNT join", join(JoinType::COUNT, nullptr), never, false, false},
+        {"INNER join", join(JoinType::INNER, nullptr), never, false, false},
+        {"OPTIONAL cross product", crossProduct(AccumulateType::OPTIONAL_, nullptr), buildOnly,
+            true, true},
+        {"marked OPTIONAL cross product", crossProduct(AccumulateType::OPTIONAL_, mark), never,
+            false, false},
+        {"REGULAR cross product", crossProduct(AccumulateType::REGULAR, nullptr), never, false,
+            false},
+        {"OPTIONAL accumulate", accumulate(AccumulateType::OPTIONAL_, nullptr), any, true, true},
+        {"marked OPTIONAL accumulate", accumulate(AccumulateType::OPTIONAL_, mark), never, true,
+            false},
+        {"REGULAR accumulate", accumulate(AccumulateType::REGULAR, nullptr), never, false, false},
+    };
+    for (auto& row : rows) {
+        EXPECT_EQ(getOperatorNullSupply(*row.op), row.nullSupply) << row.name;
+        EXPECT_EQ(subtreeCanSupplyNulls(*row.op), row.subtree) << row.name;
+        EXPECT_EQ(keyCanBeNull(*row.op, *buildKey), row.buildKeyCanBeNull) << row.name;
+        EXPECT_FALSE(keyCanBeNull(*row.op, *probeKey)) << row.name;
+        // Both answers come from the subtree: a row-preserving parent passes them on.
+        TypedTestOperator parent(T::PROJECTION, {probeKey, buildKey}, {row.op});
+        EXPECT_EQ(subtreeCanSupplyNulls(parent), row.subtree) << row.name;
+        EXPECT_EQ(keyCanBeNull(parent, *buildKey), row.buildKeyCanBeNull) << row.name;
+    }
 }
 
 } // namespace testing

@@ -625,7 +625,8 @@ constexpr bool isOptionalAccumulate(common::AccumulateType accumulateType) {
 }
 
 // O(1) null-supply classification for a single operator node (never recurses into subtrees or
-// triggers 1:1 join analysis).
+// triggers 1:1 join analysis). subtreeCanSupplyNulls and keyCanBeNull derive from it, each with
+// one named exception in operator_properties.cpp.
 LBUG_API NullSupplyBehavior getOperatorNullSupply(const LogicalOperator& op);
 
 // Resolves full instance-aware semantics for a concrete LogicalOperator.
@@ -634,12 +635,13 @@ LBUG_API OperatorSemantics analyzeOperator(const LogicalOperator& op);
 // True if `op` or any descendant has SideEffectClass != PURE.
 LBUG_API bool subtreeHasSideEffects(const LogicalOperator& op);
 
-// True if `op` or any descendant can introduce NULL bindings (includes unmarked OPTIONAL
-// cross products, LEFT/MARK joins, and OPTIONAL accumulates).
+// True if `op` or any descendant is not NEVER_NULLS, or is a MARK join or a MERGE's marked LEFT
+// join or marked OPTIONAL accumulate.
 LBUG_API bool subtreeCanSupplyNulls(const LogicalOperator& op);
 
 // True if `key` may evaluate to NULL at the output of `op` due to an optional join, optional
-// cross product, or optional accumulate (replaces RemoveUnnecessaryJoinOptimizer's canBeNull).
+// cross product, or optional accumulate: a build-only key under MAY_NULL_BUILD_ONLY, or a key of
+// the child of an OPTIONAL accumulate, the only MAY_NULL_ANY operator that counts here.
 LBUG_API bool keyCanBeNull(const LogicalOperator& op, const binder::Expression& key);
 
 // True when `buildRoot` is an unfiltered, full-table node scan (optionally wrapped in EXACT_ONE

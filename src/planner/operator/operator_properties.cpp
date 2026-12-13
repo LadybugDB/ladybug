@@ -148,6 +148,44 @@ NullSupplyBehavior getOperatorNullSupply(const LogicalOperator& op) {
     return traits.nullSupply;
 }
 
+namespace {
+
+// Exception for subtreeCanSupplyNulls: these NEVER_NULLS operators still count as supplying NULLs.
+// The set is kept as it is, not derived from a rule. A MERGE's marked LEFT join and marked
+// OPTIONAL accumulate count, its marked OPTIONAL cross product does not, although all three pad
+// unmatched rows with NULL until the MERGE above fills those columns. A MARK join pads nothing;
+// counting it only makes callers more conservative.
+bool countsAsNullSupplyInSubtree(const LogicalOperator& op) {
+    switch (getStaticOperatorTraits(op.getOperatorType()).dynamicKind) {
+    case DynamicSemanticsKind::HASH_JOIN: {
+        const auto& join = op.constCast<LogicalHashJoin>();
+        return join.getJoinType() == JoinType::MARK ||
+               (join.getJoinType() == JoinType::LEFT && join.hasMark());
+    }
+    case DynamicSemanticsKind::ACCUMULATE: {
+        const auto& acc = op.constCast<LogicalAccumulate>();
+        return isOptionalAccumulate(acc.getAccumulateType()) && acc.hasMark();
+    }
+    case DynamicSemanticsKind::NONE:
+    case DynamicSemanticsKind::CROSS_PRODUCT:
+    case DynamicSemanticsKind::ORDER_BY:
+    case DynamicSemanticsKind::AGGREGATE:
+    case DynamicSemanticsKind::TABLE_FUNCTION_CALL:
+    case DynamicSemanticsKind::SCAN_NODE_TABLE:
+        return false;
+    }
+    return false;
+}
+
+// Exception for keyCanBeNull: of the MAY_NULL_ANY operators, it counts only an accumulate. This
+// keeps the answers keyCanBeNull has always given; it is not a proof that no other MAY_NULL_ANY
+// operator can make a key NULL.
+bool nullsReachKeys(const LogicalOperator& op) {
+    return op.getOperatorType() == LogicalOperatorType::ACCUMULATE;
+}
+
+} // namespace
+
 bool isUnfilteredUniqueNodeBuild(const LogicalOperator& buildRoot, const Expression& joinKey) {
     const LogicalOperator* current = &buildRoot;
     while (current != nullptr) {
@@ -181,8 +219,7 @@ bool keyCanBeNull(const LogicalOperator& op, const Expression& key) {
         break;
     }
     case NullSupplyBehavior::MAY_NULL_ANY: {
-        // For an unmarked OPTIONAL accumulate, all columns from its child can be NULL.
-        if (op.getOperatorType() == LogicalOperatorType::ACCUMULATE && op.getNumChildren() == 1 &&
+        if (nullsReachKeys(op) && op.getNumChildren() == 1 &&
             op.getChild(0)->getSchema()->isExpressionInScope(key)) {
             return true;
         }
@@ -358,24 +395,8 @@ bool subtreeHasSideEffects(const LogicalOperator& op) {
 }
 
 bool subtreeCanSupplyNulls(const LogicalOperator& op) {
-    // Returns true when `op` or any descendant can introduce NULL bindings: LEFT/MARK joins,
-    // any OPTIONAL accumulate, unmarked OPTIONAL cross products (fixing bound-expand over NULL
-    // nodes from uncorrelated OPTIONAL MATCH), or any conservatively-classified operator.
-    if (op.getOperatorType() == LogicalOperatorType::HASH_JOIN) {
-        const auto joinType = op.constCast<LogicalHashJoin>().getJoinType();
-        switch (joinType) {
-        case JoinType::LEFT:
-        case JoinType::MARK:
-            return true;
-        case JoinType::INNER:
-        case JoinType::COUNT:
-            break;
-        }
-    } else if (op.getOperatorType() == LogicalOperatorType::ACCUMULATE) {
-        if (isOptionalAccumulate(op.constCast<LogicalAccumulate>().getAccumulateType())) {
-            return true;
-        }
-    } else if (getOperatorNullSupply(op) != NullSupplyBehavior::NEVER_NULLS) {
+    if (getOperatorNullSupply(op) != NullSupplyBehavior::NEVER_NULLS ||
+        countsAsNullSupplyInSubtree(op)) {
         return true;
     }
     for (auto i = 0u; i < op.getNumChildren(); ++i) {

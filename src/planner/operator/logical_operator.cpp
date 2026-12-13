@@ -150,18 +150,9 @@ std::string LogicalOperatorUtils::logicalOperatorTypeToString(LogicalOperatorTyp
 // LCOV_EXCL_STOP
 
 bool LogicalOperatorUtils::isUpdate(LogicalOperatorType type) {
-    // Exhaustively backed by getStaticOperatorTraits(type); COPY_FROM is handled separately as a
-    // load statement rather than a Cypher updating clause, so keep isUpdate scoped to Cypher DML.
-    switch (type) {
-    case LogicalOperatorType::INSERT:
-    case LogicalOperatorType::DELETE:
-    case LogicalOperatorType::SET_PROPERTY:
-    case LogicalOperatorType::MERGE:
-        return true;
-    default:
-        return getStaticOperatorTraits(type).sideEffect == SideEffectClass::DATA_WRITE &&
-               type != LogicalOperatorType::COPY_FROM;
-    }
+    // COPY_FROM writes data too, but as a load statement rather than a Cypher updating clause.
+    return getStaticOperatorTraits(type).sideEffect == SideEffectClass::DATA_WRITE &&
+           type != LogicalOperatorType::COPY_FROM;
 }
 
 bool LogicalOperatorUtils::isAccHashJoin(const LogicalOperator& op) {
