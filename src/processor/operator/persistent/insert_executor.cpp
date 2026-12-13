@@ -15,6 +15,7 @@ namespace processor {
 
 void NodeInsertInfo::init(const ResultSet& resultSet) {
     nodeIDVector = resultSet.getValueVector(nodeIDPos).get();
+    columnVectors.clear();
     for (auto& pos : columnsPos) {
         if (pos.isValid()) {
             columnVectors.push_back(resultSet.getValueVector(pos).get());
@@ -41,13 +42,28 @@ nodeID_t NodeInsertInfo::getNodeID() const {
 }
 
 void NodeTableInsertInfo::init(const ResultSet& resultSet, main::ClientContext* context) {
+    columnDataVectors.clear();
+    const bool populateDefaultColumnIDs = columnIDs.empty();
     for (auto& evaluator : columnDataEvaluators) {
         evaluator->init(resultSet, context);
         columnDataVectors.push_back(evaluator->resultVector.get());
-        columnIDs.push_back(columnIDs.size());
+        if (populateDefaultColumnIDs) {
+            columnIDs.push_back(columnIDs.size());
+        }
     }
     const auto pkColumnID = table != nullptr ? table->getPKColumnID() : partitionPKColumnID;
-    pkVector = pkColumnID == INVALID_COLUMN_ID ? nullptr : columnDataVectors[pkColumnID];
+    pkVector = nullptr;
+    if (pkColumnID != INVALID_COLUMN_ID) {
+        for (auto i = 0u; i < columnIDs.size() && i < columnDataVectors.size(); ++i) {
+            if (columnIDs[i] == pkColumnID) {
+                pkVector = columnDataVectors[i];
+                break;
+            }
+        }
+        if (pkVector == nullptr && pkColumnID < columnDataVectors.size()) {
+            pkVector = columnDataVectors[pkColumnID];
+        }
+    }
 }
 
 void NodeInsertExecutor::init(ResultSet* resultSet, const ExecutionContext* context) {
@@ -201,15 +217,12 @@ nodeID_t NodeInsertExecutor::insert(main::ClientContext* context) {
     return resultNodeID;
 }
 
-void NodeInsertExecutor::skipInsert() const {
-    for (auto& evaluator : tableInfo.columnDataEvaluators) {
-        evaluator->evaluate();
-    }
-    info.nodeIDVector->setNull(info.nodeIDVector->state->getSelVector()[0], false);
-    writeColumnVectors(info.columnVectors, tableInfo.columnDataVectors);
-}
-
 void NodeInsertExecutor::skipInsert(nodeID_t nodeID, main::ClientContext* context) const {
+    if (nodeID.offset == INVALID_OFFSET) {
+        info.nodeIDVector->setNull(info.nodeIDVector->state->getSelVector()[0], true);
+        writeColumnVectorsToNull(info.columnVectors);
+        return;
+    }
     info.updateNodeID(nodeID);
     std::vector<column_id_t> columnIDs;
     std::vector<ValueVector*> outputVectors;
@@ -264,6 +277,8 @@ bool NodeInsertExecutor::checkConflict(const Transaction* transaction,
 void RelInsertInfo::init(const ResultSet& resultSet) {
     srcNodeIDVector = resultSet.getValueVector(srcNodeIDPos).get();
     dstNodeIDVector = resultSet.getValueVector(dstNodeIDPos).get();
+    relIDVector = relIDPos.isValid() ? resultSet.getValueVector(relIDPos).get() : nullptr;
+    columnVectors.clear();
     for (auto& pos : columnsPos) {
         if (pos.isValid()) {
             columnVectors.push_back(resultSet.getValueVector(pos).get());
@@ -274,6 +289,7 @@ void RelInsertInfo::init(const ResultSet& resultSet) {
 }
 
 void RelTableInsertInfo::init(const ResultSet& resultSet, main::ClientContext* context) {
+    columnDataVectors.clear();
     for (auto& evaluator : columnDataEvaluators) {
         evaluator->init(resultSet, context);
         columnDataVectors.push_back(evaluator->resultVector.get());
@@ -316,11 +332,50 @@ internalID_t RelInsertExecutor::insert(main::ClientContext* context) {
     return tableInfo.getRelID();
 }
 
-void RelInsertExecutor::skipInsert() const {
-    for (auto i = 1u; i < tableInfo.columnDataEvaluators.size(); ++i) {
-        tableInfo.columnDataEvaluators[i]->evaluate();
+void RelInsertExecutor::skipInsert(internalID_t relID, main::ClientContext* context) const {
+    if (relID.offset == INVALID_OFFSET) {
+        if (info.relIDVector != nullptr) {
+            info.relIDVector->setNull(info.relIDVector->state->getSelVector()[0], true);
+        }
+        writeColumnVectorsToNull(info.columnVectors);
+        return;
     }
-    writeColumnVectors(info.columnVectors, tableInfo.columnDataVectors);
+    auto setRelIDVec = [&](ValueVector* vec) {
+        if (vec != nullptr) {
+            auto pos = vec->state->getSelVector()[0];
+            vec->setNull(pos, false);
+            vec->setValue<internalID_t>(pos, relID);
+        }
+    };
+    setRelIDVec(info.relIDVector);
+    if (!info.columnVectors.empty() && info.columnVectors[0] != info.relIDVector) {
+        setRelIDVec(info.columnVectors[0]);
+    }
+    std::vector<column_id_t> lookupColumnIDs;
+    std::vector<ValueVector*> outputVectors;
+    for (auto i = 1u; i < info.columnVectors.size(); ++i) {
+        if (info.columnVectors[i] == nullptr) {
+            continue;
+        }
+        DASSERT(i < tableInfo.columnIDs.size());
+        lookupColumnIDs.push_back(tableInfo.columnIDs[i]);
+        outputVectors.push_back(info.columnVectors[i]);
+    }
+    if (outputVectors.empty()) {
+        return;
+    }
+    auto* transaction = Transaction::Get(*context);
+    if (info.relIDVector != nullptr) {
+        tableInfo.table->lookup(transaction, *info.srcNodeIDVector, *info.dstNodeIDVector,
+            *info.relIDVector, lookupColumnIDs, outputVectors);
+    } else {
+        auto singleState = DataChunkState::getSingleValueDataChunkState();
+        ValueVector singleRelIDVec(LogicalType::INTERNAL_ID(),
+            storage::MemoryManager::Get(*context), singleState);
+        singleRelIDVec.setValue<internalID_t>(0, relID);
+        tableInfo.table->lookup(transaction, *info.srcNodeIDVector, *info.dstNodeIDVector,
+            singleRelIDVec, lookupColumnIDs, outputVectors);
+    }
 }
 
 } // namespace processor

@@ -16,6 +16,7 @@
 #include "planner/operator/logical_multiplcity_reducer.h"
 #include "planner/operator/logical_order_by.h"
 #include "planner/operator/logical_path_property_probe.h"
+#include "planner/operator/operator_properties.h"
 #include "planner/operator/scan/logical_scan_node_table.h"
 #include "planner/operator/sip/logical_semi_masker.h"
 
@@ -364,6 +365,9 @@ static std::shared_ptr<LogicalOperator> tryApplySemiMask(std::shared_ptr<Express
 
 static bool tryProbeToBuildHJSIP(LogicalOperator* op) {
     auto& hashJoin = op->cast<LogicalHashJoin>();
+    if (subtreeHasSideEffects(*op->getChild(1))) {
+        return false;
+    }
     if (!isProbeSideQualified(op->getChild(0).get())) {
         return false;
     }
@@ -432,7 +436,7 @@ static bool tryBuildToProbeHJSIP(LogicalOperator* op, bool& appliedRecExtendMask
         return false;
     }
     // See subPlanContainsLimit: masking the probe side is not result-preserving under LIMIT.
-    if (subPlanContainsLimit(op->getChild(0).get())) {
+    if (subPlanContainsLimit(op->getChild(0).get()) || subtreeHasSideEffects(*op->getChild(0))) {
         return false;
     }
     if (hashJoin.getSIPInfo().direction != SIPDirection::FORCE_BUILD_TO_PROBE &&
@@ -498,7 +502,7 @@ static void tryBuildToProbeIntersectSIP(LogicalIntersect& intersect,
     std::unordered_set<const LogicalOperator*>& maskedScans) {
     auto probeRoot = intersect.getChild(0).get();
     // Same as hash join: masking the probe side is not result-preserving under LIMIT.
-    if (subPlanContainsLimit(probeRoot)) {
+    if (subPlanContainsLimit(probeRoot) || subtreeHasSideEffects(*probeRoot)) {
         return;
     }
     auto hasSemiMaskApplied = false;

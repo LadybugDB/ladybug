@@ -356,6 +356,11 @@ std::shared_ptr<Expression> ExpressionBinder::simplifyBooleanExpression(
 std::shared_ptr<Expression> ExpressionBinder::simplifyCaseExpression(
     const std::shared_ptr<Expression>& expression) {
     auto& caseExpression = expression->constCast<CaseExpression>();
+    // Preserve synthetic 0-alternative snapshot wrappers (used to isolate WITH property aliases
+    // from subsequent SET mutations).
+    if (caseExpression.getNumCaseAlternatives() == 0) {
+        return expression;
+    }
     auto elseExpression = simplifyExpression(caseExpression.getElseExpression());
     auto simplifiedCaseExpression = std::make_shared<CaseExpression>(expression->dataType.copy(),
         elseExpression, expression->getUniqueName());
