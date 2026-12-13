@@ -11,7 +11,8 @@
 namespace lbug {
 namespace binder {
 class Expression;
-}
+class PropertyExpression;
+} // namespace binder
 namespace planner {
 
 class LogicalHashJoin;
@@ -606,6 +607,12 @@ LBUG_API bool isGuaranteedOneToOneInnerJoin(const LogicalHashJoin& join);
 // node ID matches `*requiredNodeID`.
 LBUG_API bool isUniqueKeyPreservingSubtree(const LogicalOperator& op,
     const binder::Expression* requiredNodeID = nullptr);
+
+// True when `op` is a linear chain of non-duplicating unary operators above a DISTINCT or
+// AGGREGATE keyed solely on `nodeID` (plus any of that node's own properties), so each bound
+// node is yielded at most once.
+LBUG_API bool isGroupedUniquelyOnNode(const LogicalOperator& op,
+    const binder::PropertyExpression& nodeID);
 
 } // namespace planner
 } // namespace lbug

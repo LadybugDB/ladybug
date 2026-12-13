@@ -91,7 +91,8 @@ struct ClientConfig {
     uint64_t timeoutInMS = ClientConfigDefault::TIMEOUT_IN_MS;
     // Variable length maximum depth.
     uint32_t varLengthMaxDepth = ClientConfigDefault::VAR_LENGTH_MAX_DEPTH;
-    // Threshold determines when to switch from sparse frontier to dense frontier
+    // Minimum frontier size before switching to dense; nonzero values also require
+    // at least 1% of the graph's node-offset scan space. Zero forces dense execution.
     uint64_t sparseFrontierThreshold = ClientConfigDefault::SPARSE_FRONTIER_THRESHOLD;
     // If using progress bar.
     bool enableProgressBar = ClientConfigDefault::ENABLE_PROGRESS_BAR;

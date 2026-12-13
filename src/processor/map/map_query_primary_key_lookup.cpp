@@ -49,7 +49,7 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapQueryPrimaryKeyLookup(
         auto table = storageManager->getTable(tableID)->ptrCast<storage::NodeTable>();
         // An internal-ID key resolves to the offset without the primary-key index.
         DASSERT(lookup.getKey()->dataType.getLogicalTypeID() == LogicalTypeID::INTERNAL_ID ||
-                table->tryGetPrimaryKeyIndex() != nullptr);
+                table->hasUsablePrimaryKeyIndex());
         // The operator calls the non-virtual NodeTable::lookupPKWithTarget, which is only correct
         // for native tables. Every planner site is gated on tryGetNativeNodeTable.
         DASSERT(typeid(*table) == typeid(storage::NodeTable));

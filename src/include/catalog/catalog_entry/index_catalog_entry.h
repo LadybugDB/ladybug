@@ -112,11 +112,6 @@ public:
         return isLoaded() ? auxInfo->getTableEntryToExport(context) : nullptr;
     }
 
-    std::unique_ptr<IndexCatalogEntry> copy() const {
-        return std::make_unique<IndexCatalogEntry>(type, tableID, indexName, propertyIDs,
-            auxInfo->copy());
-    }
-
 protected:
     std::string type;
     common::table_id_t tableID = common::INVALID_TABLE_ID;

@@ -12,6 +12,8 @@
 
 #include "api_test/api_test.h"
 #include "common/exception/io.h"
+#include "storage/buffer_manager/buffer_manager.h"
+#include "storage/buffer_manager/memory_manager.h"
 
 using namespace lbug::common;
 using namespace lbug::main;
@@ -118,11 +120,18 @@ TEST_F(ApiTest, ExplainPrimaryKeyIndexChoice) {
     ASSERT_TRUE(conn->query("CREATE NODE TABLE ExplainNoIndex(id INT64, PRIMARY KEY(id));"
                             "CREATE (:ExplainNoIndex {id: 1});")
                     ->isSuccess());
+    auto inMemHashPlan =
+        conn->query("EXPLAIN MATCH (n:ExplainNoIndex) WHERE n.id = 1 RETURN n.id")->toString();
+    EXPECT_NE(inMemHashPlan.find("PRIMARY_KEY_SCAN_NODE_TABLE"), std::string::npos);
+    EXPECT_NE(inMemHashPlan.find("Index: IN_MEM_HASH"), std::string::npos);
+
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false")->isSuccess());
     auto noIndexPlan =
         conn->query("EXPLAIN MATCH (n:ExplainNoIndex) WHERE n.id = 1 RETURN n.id")->toString();
     EXPECT_NE(noIndexPlan.find("FILTER"), std::string::npos);
     EXPECT_NE(noIndexPlan.find("SCAN_NODE_TABLE"), std::string::npos);
     EXPECT_EQ(noIndexPlan.find("PRIMARY_KEY_SCAN_NODE_TABLE"), std::string::npos);
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=true")->isSuccess());
 
     ASSERT_TRUE(conn->query("CREATE NODE TABLE ExplainHashIndex(id INT64, PRIMARY KEY(id));"
                             "CREATE (:ExplainHashIndex {id: 1});"
@@ -201,6 +210,7 @@ TEST_F(ApiTest, UnwindQueryPrimaryKeyLookup) {
 
 TEST_F(ApiTest, UnwindQueryPrimaryKeyLookupFallsBackWithoutIndex) {
     ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
     ASSERT_TRUE(conn->query("CREATE NODE TABLE LookupNoIndex(id INT64, PRIMARY KEY(id));"
                             "CREATE (:LookupNoIndex {id: 1});")
                     ->isSuccess());
@@ -215,6 +225,277 @@ TEST_F(ApiTest, UnwindQueryPrimaryKeyLookupFallsBackWithoutIndex) {
                               "MATCH (n:LookupNoIndex {id: id}) RETURN n.id");
     ASSERT_TRUE(result->isSuccess());
     ASSERT_EQ(TestHelper::convertResultToString(*result), std::vector<std::string>{"1"});
+
+    // Re-enabling in-memory hash index allows QUERY_PRIMARY_KEY_LOOKUP without a persistent index.
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=true;")->isSuccess());
+    auto explainInMem = conn->query("EXPLAIN UNWIND [1] AS id "
+                                    "MATCH (n:LookupNoIndex {id: id}) RETURN n.id");
+    ASSERT_TRUE(explainInMem->isSuccess());
+    EXPECT_NE(explainInMem->toString().find("QUERY_PRIMARY_KEY_LOOKUP"), std::string::npos);
+    auto resultInMem = conn->query("UNWIND [1, 999] AS id "
+                                   "MATCH (n:LookupNoIndex {id: id}) RETURN n.id");
+    ASSERT_TRUE(resultInMem->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*resultInMem), std::vector<std::string>{"1"});
+}
+
+TEST_F(ApiTest, InMemoryHashIndexOneTwoHopAndMVCC) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=true;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL threads=4;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE User(id INT64, name STRING, PRIMARY KEY(id));"
+                            "CREATE NODE TABLE Tag(name STRING, score DOUBLE, PRIMARY KEY(name));"
+                            "CREATE REL TABLE Follows(FROM User TO User);"
+                            "CREATE REL TABLE Tagged(FROM User TO Tag);")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("UNWIND range(0, 1999) AS i "
+                            "CREATE (:User {id: i, name: 'u' + cast(i AS STRING)});")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("UNWIND range(0, 1998) AS i "
+                            "MATCH (a:User {id: i}), (b:User {id: i + 1}) "
+                            "CREATE (a)-[:Follows]->(b);")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Tag {name: 'alpha', score: 1.5}), "
+                            "(:Tag {name: 'beta', score: 2.5});")
+                    ->isSuccess());
+
+    // 1-hop and 2-hop queries use IN_MEM_HASH index.
+    auto explain1Hop =
+        conn->query("EXPLAIN MATCH (a:User {id: 42})-[:Follows]->(b:User) RETURN b.id;");
+    ASSERT_TRUE(explain1Hop->isSuccess());
+    EXPECT_NE(explain1Hop->toString().find("Index: IN_MEM_HASH"), std::string::npos);
+
+    auto res1Hop = conn->query("MATCH (a:User {id: 42})-[:Follows]->(b:User) RETURN b.id;");
+    ASSERT_TRUE(res1Hop->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*res1Hop), std::vector<std::string>{"43"});
+
+    auto res2Hop = conn->query(
+        "MATCH (a:User {id: 42})-[:Follows]->(b:User)-[:Follows]->(c:User) RETURN c.id;");
+    ASSERT_TRUE(res2Hop->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*res2Hop), std::vector<std::string>{"44"});
+
+    // IN-list and string PK lookups.
+    auto resInList =
+        conn->query("MATCH (a:User) WHERE a.id IN [10, 500, 99999] RETURN a.id ORDER BY a.id;");
+    ASSERT_TRUE(resInList->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*resInList),
+        (std::vector<std::string>{"10", "500"}));
+
+    auto resStr = conn->query("MATCH (t:Tag {name: 'beta'}) RETURN t.score;");
+    ASSERT_TRUE(resStr->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*resStr), std::vector<std::string>{"2.500000"});
+
+    // Uncommitted insert, delete, and rollback.
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:User {id: 5000, name: 'u5000'});")->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (u:User {id: 42}) DETACH DELETE u;")->isSuccess());
+    auto resUncommitted = conn->query("MATCH (u:User {id: 5000}) RETURN u.name;");
+    ASSERT_TRUE(resUncommitted->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*resUncommitted),
+        std::vector<std::string>{"u5000"});
+    auto resDeletedInTrx = conn->query("MATCH (u:User {id: 42}) RETURN u.name;");
+    ASSERT_TRUE(resDeletedInTrx->isSuccess());
+    ASSERT_EQ(resDeletedInTrx->getNumTuples(), 0u);
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+
+    // After rollback: 5000 is gone, 42 is back.
+    auto resAfterRollback1 = conn->query("MATCH (u:User {id: 5000}) RETURN u.name;");
+    ASSERT_TRUE(resAfterRollback1->isSuccess());
+    ASSERT_EQ(resAfterRollback1->getNumTuples(), 0u);
+    auto resAfterRollback2 = conn->query("MATCH (u:User {id: 42}) RETURN u.name;");
+    ASSERT_TRUE(resAfterRollback2->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*resAfterRollback2),
+        std::vector<std::string>{"u42"});
+
+    // Delete + re-insert same key across commits and checkpoint.
+    ASSERT_TRUE(conn->query("MATCH (u:User {id: 42}) DETACH DELETE u;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:User {id: 42, name: 'u42_new'});")->isSuccess());
+    auto resReinserted = conn->query("MATCH (u:User {id: 42}) RETURN u.name;");
+    ASSERT_TRUE(resReinserted->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*resReinserted),
+        std::vector<std::string>{"u42_new"});
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    auto resAfterCheckpoint = conn->query("MATCH (u:User {id: 42}) RETURN u.name;");
+    ASSERT_TRUE(resAfterCheckpoint->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*resAfterCheckpoint),
+        std::vector<std::string>{"u42_new"});
+
+    // MVCC snapshot isolation: an open read transaction still sees a row deleted by another
+    // connection after the read transaction began.
+    auto readerConn = std::make_unique<lbug::main::Connection>(database.get());
+    ASSERT_TRUE(readerConn->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (u:User {id: 100}) DETACH DELETE u;")->isSuccess());
+    auto writerRes = conn->query("MATCH (u:User {id: 100}) RETURN u.name;");
+    ASSERT_TRUE(writerRes->isSuccess());
+    ASSERT_EQ(writerRes->getNumTuples(), 0u);
+    auto readerRes = readerConn->query("MATCH (u:User {id: 100}) RETURN u.name;");
+    ASSERT_TRUE(readerRes->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*readerRes), std::vector<std::string>{"u100"});
+    ASSERT_TRUE(readerConn->query("COMMIT;")->isSuccess());
+}
+
+TEST_F(ApiTest, InMemoryHashIndexConcurrentInsertThenLookup) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE RaceNoIndex(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY RaceNoIndex FROM (UNWIND range(0, 99999) AS i RETURN i, i);")
+                    ->isSuccess());
+    // More writers than cores: the race needs a writer to be descheduled between its snapshot
+    // check and its index build.
+    const auto numWriters = 2 * std::max(2u, std::thread::hardware_concurrency());
+    const auto numInsertsPerWriter = 20u;
+    std::atomic<uint64_t> numFailedInserts{0};
+    std::atomic<uint64_t> numMissingKeys{0};
+    std::atomic<uint64_t> numDuplicatesAccepted{0};
+    std::vector<std::thread> writers;
+    for (auto w = 0u; w < numWriters; ++w) {
+        writers.emplace_back([&, w]() {
+            lbug::main::Connection writerConn(database.get());
+            for (auto i = 0u; i < numInsertsPerWriter; ++i) {
+                const auto key = std::to_string(1000000 * (w + 1) + i);
+                if (!writerConn.query("CREATE (:RaceNoIndex {id: " + key + ", v: 0});")
+                         ->isSuccess()) {
+                    numFailedInserts++;
+                    continue;
+                }
+                const auto lookup =
+                    writerConn.query("MATCH (n:RaceNoIndex {id: " + key + "}) RETURN n.v;");
+                if (!lookup->isSuccess() || lookup->getNumTuples() != 1) {
+                    numMissingKeys++;
+                }
+                if (writerConn.query("CREATE (:RaceNoIndex {id: " + key + ", v: 1});")
+                        ->isSuccess()) {
+                    numDuplicatesAccepted++;
+                }
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    EXPECT_EQ(numFailedInserts.load(), 0u);
+    EXPECT_EQ(numMissingKeys.load(), 0u);
+    EXPECT_EQ(numDuplicatesAccepted.load(), 0u);
+    auto counts = conn->query("MATCH (n:RaceNoIndex) RETURN count(*) = count(DISTINCT n.id);");
+    ASSERT_TRUE(counts->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*counts), std::vector<std::string>{"True"});
+}
+
+TEST_F(ApiTest, InMemoryHashIndexSeesOwnUncommittedCopy) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE CopyNoIndex(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE REL TABLE CopyNoIndexRel(FROM CopyNoIndex TO CopyNoIndex);")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY CopyNoIndex FROM (UNWIND range(0, 4999) AS i RETURN i, i);")
+                    ->isSuccess());
+    auto lookup = conn->query("MATCH (n:CopyNoIndex {id: 5}) RETURN n.v;");
+    ASSERT_TRUE(lookup->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*lookup), std::vector<std::string>{"5"});
+    auto batch =
+        conn->query("UNWIND [5, 6, 7] AS k MATCH (n:CopyNoIndex {id: k}) RETURN count(*);");
+    ASSERT_TRUE(batch->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*batch), std::vector<std::string>{"3"});
+    auto relCopy =
+        conn->query("COPY CopyNoIndexRel FROM (UNWIND range(0, 4998) AS i RETURN i, i + 1);");
+    ASSERT_TRUE(relCopy->isSuccess()) << relCopy->getErrorMessage();
+    ASSERT_FALSE(conn->query("CREATE (:CopyNoIndex {id: 5, v: -1});")->isSuccess());
+}
+
+TEST_F(ApiTest, InMemoryHashIndexOpenReadTransactionAcrossCommits) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE SnapT(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("COPY SnapT FROM (UNWIND range(0, 9999) AS i RETURN i, i);")->isSuccess());
+
+    auto readerConn = std::make_unique<lbug::main::Connection>(database.get());
+    ASSERT_TRUE(readerConn->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+
+    // Writer commits new rows and deletes an existing row while reader stays open.
+    ASSERT_TRUE(conn->query("CREATE (:SnapT {id: 20000, v: 20000});")->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (n:SnapT {id: 500}) DELETE n;")->isSuccess());
+
+    // Reader uses its own private snapshot index: sees 500, does not see 20000.
+    auto r1 = readerConn->query("UNWIND [0, 500, 9999, 20000] AS k "
+                                "MATCH (n:SnapT {id: k}) RETURN n.id ORDER BY n.id;");
+    ASSERT_TRUE(r1->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*r1),
+        (std::vector<std::string>{"0", "500", "9999"}));
+
+    // Writer sees 20000 and does not see 500.
+    auto w1 = conn->query("UNWIND [0, 500, 9999, 20000] AS k "
+                          "MATCH (n:SnapT {id: k}) RETURN n.id ORDER BY n.id;");
+    ASSERT_TRUE(w1->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*w1, true /* checkOrder */),
+        (std::vector<std::string>{"0", "9999", "20000"}));
+    ASSERT_TRUE(readerConn->query("COMMIT;")->isSuccess());
+}
+
+TEST_F(ApiTest, InMemoryHashIndexGraphInheritsSettingAndBufferPoolAccounted) {
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE GRAPH g_inmem_test;")->isSuccess());
+    ASSERT_TRUE(conn->query("USE GRAPH g_inmem_test;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE GNode(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:GNode {id: 1, v: 10});")->isSuccess());
+    auto explainOff = conn->query("EXPLAIN MATCH (n:GNode {id: 1}) RETURN n.v;");
+    ASSERT_TRUE(explainOff->isSuccess());
+    EXPECT_EQ(explainOff->toString().find("IN_MEM_HASH"), std::string::npos);
+
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=true;")->isSuccess());
+    auto explainOn = conn->query("EXPLAIN MATCH (n:GNode {id: 1}) RETURN n.v;");
+    ASSERT_TRUE(explainOn->isSuccess());
+    EXPECT_NE(explainOn->toString().find("IN_MEM_HASH"), std::string::npos);
+
+    // Verify buffer pool accounting: building the in-memory hash index increases BufferManager
+    // usedMemory, and disabling it releases that memory back to BufferManager.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE GNodeBulk(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("COPY GNodeBulk FROM (UNWIND range(0, 49999) AS i RETURN i, i);")->isSuccess());
+    auto* bm = database->getMemoryManager()->getBufferManager();
+    const auto usedBefore = bm->getUsedMemory();
+    auto probe = conn->query("MATCH (n:GNodeBulk {id: 42000}) RETURN n.v;");
+    ASSERT_TRUE(probe->isSuccess());
+    ASSERT_EQ(TestHelper::convertResultToString(*probe), std::vector<std::string>{"42000"});
+    const auto usedAfterBuild = bm->getUsedMemory();
+    EXPECT_GT(usedAfterBuild, usedBefore);
+
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+    const auto usedAfterDisable = bm->getUsedMemory();
+    EXPECT_LT(usedAfterDisable, usedAfterBuild);
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=true;")->isSuccess());
+
+    // Dropping the graph unregisters its eviction callback cleanly.
+    ASSERT_TRUE(conn->query("DROP GRAPH g_inmem_test;")->isSuccess());
+}
+
+TEST_F(ApiTest, InMemoryHashIndexFallsBackGracefullyUnderSmallBufferPool) {
+    SystemConfig smallCfg;
+    smallCfg.bufferPoolSize = 16 * 1024 * 1024;
+    smallCfg.maxNumThreads = 2;
+    smallCfg.enableDefaultHashIndex = false;
+    auto smallDB = std::make_unique<Database>(databasePath + "_small_bp", smallCfg);
+    auto smallConn = std::make_unique<lbug::main::Connection>(smallDB.get());
+    ASSERT_TRUE(
+        smallConn->query("CREATE NODE TABLE BigT(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    // 300k rows * 16B * 3 = ~14.4MB > 75% of 16MB buffer pool -> pre-check gracefully falls back
+    // to column scan instead of OOMing or exceeding the buffer pool.
+    auto copyRes =
+        smallConn->query("COPY BigT FROM (UNWIND range(0, 299999) AS i RETURN i, i * 2);");
+    ASSERT_TRUE(copyRes->isSuccess()) << copyRes->getErrorMessage();
+    auto res = smallConn->query("MATCH (n:BigT {id: 250000}) RETURN n.v;");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    ASSERT_EQ(TestHelper::convertResultToString(*res), std::vector<std::string>{"500000"});
+    auto batchRes = smallConn->query("UNWIND [0, 123456, 299999, 999999] AS k MATCH (n:BigT {id: "
+                                     "k}) RETURN n.id ORDER BY n.id;");
+    ASSERT_TRUE(batchRes->isSuccess()) << batchRes->getErrorMessage();
+    ASSERT_EQ(TestHelper::convertResultToString(*batchRes, true /* checkOrder */),
+        (std::vector<std::string>{"0", "123456", "299999"}));
+    EXPECT_LE(smallDB->getMemoryManager()->getBufferManager()->getUsedMemory(),
+        smallCfg.bufferPoolSize);
 }
 
 // Regression: when the first row(s) of an UNWIND-driven MATCH miss the primary-key index, the
