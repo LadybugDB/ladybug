@@ -121,6 +121,8 @@ private:
     std::unique_ptr<common::ValueVector> hashVector;
     std::unique_ptr<common::ValueVector> tmpHashVector;
     common::SelectionVector hashSelVec;
+    // The probe rows of a mark join, kept while probing drops their NULL keys.
+    common::SelectionVector markInputSelVector;
 };
 
 } // namespace processor
