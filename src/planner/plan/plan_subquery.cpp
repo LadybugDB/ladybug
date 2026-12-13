@@ -15,6 +15,17 @@ using namespace lbug::common;
 namespace lbug {
 namespace planner {
 
+static expression_vector getOuterBoundNodeIDs(const QueryGraphCollection& collection,
+    const Schema& outerSchema) {
+    expression_vector nodeIDs;
+    for (auto& node : collection.getQueryNodes()) {
+        if (outerSchema.isExpressionInScope(*node->getInternalID())) {
+            nodeIDs.push_back(node->getInternalID());
+        }
+    }
+    return nodeIDs;
+}
+
 expression_vector Planner::getCorrelatedExprs(const QueryGraphCollection& collection,
     const expression_vector& predicates, Schema* outerSchema) {
     expression_vector result;
@@ -23,10 +34,8 @@ expression_vector Planner::getCorrelatedExprs(const QueryGraphCollection& collec
             result.push_back(expression);
         }
     }
-    for (auto& node : collection.getQueryNodes()) {
-        if (outerSchema->isExpressionInScope(*node->getInternalID())) {
-            result.push_back(node->getInternalID());
-        }
+    for (auto& nodeID : getOuterBoundNodeIDs(collection, *outerSchema)) {
+        result.push_back(nodeID);
     }
     return ExpressionUtil::removeDuplication(result);
 }
@@ -97,10 +106,8 @@ public:
             }
             joinConditions.emplace_back(left, right);
         }
-        for (auto& node : queryGraphCollection.getQueryNodes()) {
-            if (schema.isExpressionInScope(*node->getInternalID())) {
-                joinConditions.emplace_back(node->getInternalID(), node->getInternalID());
-            }
+        for (auto& nodeID : getOuterBoundNodeIDs(queryGraphCollection, schema)) {
+            joinConditions.emplace_back(nodeID, nodeID);
         }
         return true;
     }
@@ -109,13 +116,7 @@ public:
     std::vector<binder::expression_pair> getJoinConditions() const { return joinConditions; }
 
     expression_vector getCorrelatedInternalIDs() const {
-        expression_vector exprs;
-        for (auto& node : queryGraphCollection.getQueryNodes()) {
-            if (schema.isExpressionInScope(*node->getInternalID())) {
-                exprs.push_back(node->getInternalID());
-            }
-        }
-        return exprs;
+        return getOuterBoundNodeIDs(queryGraphCollection, schema);
     }
 
 private:
@@ -187,15 +188,6 @@ static bool isInnerSelective(const QueryGraphCollection& queryGraphCollection,
 static bool hasCrossVariableJoin(const std::vector<expression_pair>& joinConditions) {
     for (auto& [probeKey, buildKey] : joinConditions) {
         if (probeKey->getUniqueName() != buildKey->getUniqueName()) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool hasRecursiveRel(const QueryGraphCollection& queryGraphCollection) {
-    for (auto& rel : queryGraphCollection.getQueryRels()) {
-        if (QueryRelTypeUtils::isRecursive(rel->getRelType())) {
             return true;
         }
     }

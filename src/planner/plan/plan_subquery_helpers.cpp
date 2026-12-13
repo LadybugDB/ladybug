@@ -18,7 +18,7 @@ expression_vector getDependentExprs(std::shared_ptr<Expression> expr, const Sche
     return analyzer.getDependentExprs();
 }
 
-bool isNodePrimaryKey(const Expression& expression, const NodeExpression& node,
+static bool isNodePrimaryKey(const Expression& expression, const NodeExpression& node,
     table_id_t tableID) {
     if (expression.expressionType != ExpressionType::PROPERTY) {
         return false;
@@ -26,6 +26,16 @@ bool isNodePrimaryKey(const Expression& expression, const NodeExpression& node,
     auto& property = expression.constCast<PropertyExpression>();
     return property.getVariableName() == node.getInternalID()->getVariableName() &&
            property.isPrimaryKey(tableID);
+}
+
+std::shared_ptr<Expression> getPrimaryKeyEqualityOperand(const Expression& equality,
+    const NodeExpression& node, table_id_t tableID) {
+    auto lhs = equality.getChild(0);
+    auto rhs = equality.getChild(1);
+    if (isNodePrimaryKey(*rhs, node, tableID)) {
+        std::swap(lhs, rhs);
+    }
+    return isNodePrimaryKey(*lhs, node, tableID) ? rhs : nullptr;
 }
 
 bool isListContainsFunc(const std::shared_ptr<Expression>& pred) {
@@ -66,8 +76,8 @@ bool subtreeHasNullSupply(planner::LogicalOperator* op) {
     return op != nullptr && subtreeCanSupplyNulls(*op);
 }
 
-// Collects the operator path from root down to (excluding) target. Returns false when
-// target is not under root.
+// Collects the operators between root and target, excluding target, starting with the one
+// above target. Returns false when target is not under root.
 bool findPath(planner::LogicalOperator* op, planner::LogicalOperator* target,
     std::vector<planner::LogicalOperator*>& path) {
     if (op == target) {
@@ -82,11 +92,10 @@ bool findPath(planner::LogicalOperator* op, planner::LogicalOperator* target,
     return false;
 }
 
-// True when every op on the path preserves row count (no fan-out), so the
-// (group key, element) rows formed at the top correspond 1:1 to collect groups
-// modulo reduction. Restricts to unary non-lookup operators (plus INTERSECT), since
-// the collect-membership rewrites do not rewrite across joins (MARK/COUNT/INNER) or
-// primary-key lookups.
+// True when some op on the path may not preserve row count: a fan-out, a non-unary operator
+// or a primary-key lookup. When false, the (group key, element) rows formed at the top
+// correspond 1:1 to collect groups modulo reduction. The collect-membership rewrites do not
+// rewrite across joins (MARK/COUNT/INNER) or primary-key lookups.
 bool pathHasFanOut(const std::vector<planner::LogicalOperator*>& path) {
     for (auto* op : path) {
         const auto type = op->getOperatorType();
@@ -133,6 +142,15 @@ std::unordered_set<std::string> collectGraphVarNames(const QueryGraphCollection&
         names.insert(rel->getUniqueName());
     }
     return names;
+}
+
+bool hasRecursiveRel(const QueryGraphCollection& queryGraphCollection) {
+    for (auto& rel : queryGraphCollection.getQueryRels()) {
+        if (QueryRelTypeUtils::isRecursive(rel->getRelType())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 common::ExtendDirection chainExtendDirection(const RelExpression& rel,
