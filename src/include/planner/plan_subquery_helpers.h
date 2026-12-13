@@ -17,8 +17,10 @@ namespace planner {
 
 binder::expression_vector getDependentExprs(std::shared_ptr<binder::Expression> expr,
     const Schema& schema);
-bool isNodePrimaryKey(const binder::Expression& expression, const binder::NodeExpression& node,
-    common::table_id_t tableID);
+// The side of the equality compared with the node's primary key, or nullptr if neither side is
+// that key.
+std::shared_ptr<binder::Expression> getPrimaryKeyEqualityOperand(const binder::Expression& equality,
+    const binder::NodeExpression& node, common::table_id_t tableID);
 
 bool isListContainsFunc(const std::shared_ptr<binder::Expression>& pred);
 bool containsRef(const std::shared_ptr<binder::Expression>& expr, const std::string& uniqueName);
@@ -33,6 +35,7 @@ std::unordered_set<std::string> collectOuterScopeNames(Schema& schema);
 std::unordered_set<std::string> collectGraphVarNames(
     const binder::QueryGraphCollection& collection);
 
+bool hasRecursiveRel(const binder::QueryGraphCollection& queryGraphCollection);
 common::ExtendDirection chainExtendDirection(const binder::RelExpression& rel,
     const binder::NodeExpression& boundNode);
 

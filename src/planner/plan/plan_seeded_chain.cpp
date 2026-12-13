@@ -13,14 +13,28 @@
 #include "planner/operator/scan/logical_query_primary_key_lookup.h"
 #include "planner/plan_subquery_helpers.h"
 #include "planner/planner.h"
-#include "storage/storage_manager.h"
-#include "storage/table/node_table.h"
 
 using namespace lbug::binder;
 using namespace lbug::common;
 
 namespace lbug {
 namespace planner {
+
+bool Planner::appendMissingNodeProperties(const NodeExpression& node, LogicalPlan& plan) {
+    expression_vector missing;
+    for (auto& prop : getProperties(node)) {
+        if (!plan.getSchema()->isExpressionInScope(*prop)) {
+            missing.push_back(prop);
+        }
+    }
+    if (missing.empty()) {
+        return false;
+    }
+    LogicalPlan propsPlan;
+    appendScanNodeTable(node.getInternalID(), node.getTableIDs(), missing, propsPlan, &node);
+    appendHashJoin(expression_vector{node.getInternalID()}, JoinType::INNER, plan, propsPlan, plan);
+    return true;
+}
 
 // ---- Property collect-membership unnest with PK-seeded chain ----
 // Shape: WITH ... COLLECT(n.Prop) AS list ... MATCH <linear chain> WHERE m.Prop IN list,
@@ -98,10 +112,8 @@ bool Planner::tryPlanPropertySeededChain(const QueryGraphCollection& queryGraphC
     if (queryGraph->getNumQueryRels() == 0) {
         return false;
     }
-    for (auto i = 0u; i < queryGraph->getNumQueryRels(); ++i) {
-        if (queryGraph->getQueryRel(i)->getRelType() != QueryRelType::NON_RECURSIVE) {
-            return false;
-        }
+    if (hasRecursiveRel(queryGraphCollection)) {
+        return false;
     }
     // 1. Find the single convertible IN predicate: outer-scope list, leg-local
     // single-label property element.
@@ -213,9 +225,7 @@ bool Planner::tryPlanPropertySeededChain(const QueryGraphCollection& queryGraphC
     if (!elemPropRef.isPrimaryKey(seedTableID)) {
         return false;
     }
-    auto* seedTable =
-        storage::StorageManager::tryGetNativeNodeTable(*clientContext, *seedNode->getEntry(0));
-    if (!seedTable || !seedTable->hasUsablePrimaryKeyIndex()) {
+    if (!hasUsablePrimaryKeyIndex(*seedNode)) {
         return false;
     }
     // Anchor: a constant PK equality on another single-table node (at most one), and no
@@ -241,8 +251,6 @@ bool Planner::tryPlanPropertySeededChain(const QueryGraphCollection& queryGraphC
             }
             continue;
         }
-        auto lhs = pred->getChild(0);
-        auto rhs = pred->getChild(1);
         bool matched = false;
         for (auto n = 0u; n < queryGraph->getNumQueryNodes(); ++n) {
             auto node = queryGraph->getQueryNode(n);
@@ -250,12 +258,8 @@ bool Planner::tryPlanPropertySeededChain(const QueryGraphCollection& queryGraphC
                 continue;
             }
             auto tableID = node->getTableIDs()[0];
-            auto l = lhs;
-            auto r = rhs;
-            if (isNodePrimaryKey(*r, *node, tableID)) {
-                std::swap(l, r);
-            }
-            if (isNodePrimaryKey(*l, *node, tableID) && isVarFree(r)) {
+            auto r = getPrimaryKeyEqualityOperand(*pred, *node, tableID);
+            if (r != nullptr && isVarFree(r)) {
                 if (anchorNode != nullptr || node->getUniqueName() == seedNode->getUniqueName()) {
                     return false;
                 }
@@ -415,21 +419,7 @@ bool Planner::tryPlanPropertySeededChain(const QueryGraphCollection& queryGraphC
     // Attach any still-missing leg-node properties (extends bind IDs only; the seed
     // lookup and anchor scan carry their own).
     for (auto i = 0u; i < queryGraph->getNumQueryNodes(); ++i) {
-        auto node = queryGraph->getQueryNode(i);
-        expression_vector missing;
-        for (auto& prop : getProperties(*node)) {
-            if (!leftPlan.getSchema()->isExpressionInScope(*prop)) {
-                missing.push_back(prop);
-            }
-        }
-        if (missing.empty()) {
-            continue;
-        }
-        LogicalPlan propsPlan;
-        appendScanNodeTable(node->getInternalID(), node->getTableIDs(), missing, propsPlan,
-            node.get());
-        appendHashJoin(expression_vector{node->getInternalID()}, JoinType::INNER, leftPlan,
-            propsPlan, leftPlan);
+        appendMissingNodeProperties(*queryGraph->getQueryNode(i), leftPlan);
     }
     // Residual predicates (none may touch leg variables by construction).
     for (auto i = 0u; i < predicates.size(); ++i) {
@@ -474,10 +464,8 @@ bool Planner::tryPlanScalarSeededChain(const QueryGraphCollection& queryGraphCol
     if (queryGraph->getNumQueryRels() == 0) {
         return false;
     }
-    for (auto i = 0u; i < queryGraph->getNumQueryRels(); ++i) {
-        if (queryGraph->getQueryRel(i)->getRelType() != QueryRelType::NON_RECURSIVE) {
-            return false;
-        }
+    if (hasRecursiveRel(queryGraphCollection)) {
+        return false;
     }
     auto outerScope = collectOuterScopeNames(*leftPlan.getSchema());
     auto legVars = collectGraphVarNames(queryGraphCollection);
@@ -497,20 +485,14 @@ bool Planner::tryPlanScalarSeededChain(const QueryGraphCollection& queryGraphCol
         if (pred->expressionType != ExpressionType::EQUALS) {
             continue;
         }
-        auto lhs = pred->getChild(0);
-        auto rhs = pred->getChild(1);
         for (auto n = 0u; n < queryGraph->getNumQueryNodes(); ++n) {
             auto node = queryGraph->getQueryNode(n);
             if (node->getTableIDs().size() != 1) {
                 continue;
             }
             auto tableID = node->getTableIDs()[0];
-            auto l = lhs;
-            auto r = rhs;
-            if (isNodePrimaryKey(*r, *node, tableID)) {
-                std::swap(l, r);
-            }
-            if (!isNodePrimaryKey(*l, *node, tableID)) {
+            auto r = getPrimaryKeyEqualityOperand(*pred, *node, tableID);
+            if (r == nullptr) {
                 continue;
             }
             if (!leftPlan.getSchema()->evaluable(*r) ||
@@ -533,9 +515,7 @@ bool Planner::tryPlanScalarSeededChain(const QueryGraphCollection& queryGraphCol
         return false;
     }
     auto seedTableID = seedNode->getTableIDs()[0];
-    auto* seedTable =
-        storage::StorageManager::tryGetNativeNodeTable(*clientContext, *seedNode->getEntry(0));
-    if (!seedTable || !seedTable->hasUsablePrimaryKeyIndex()) {
+    if (!hasUsablePrimaryKeyIndex(*seedNode)) {
         return false;
     }
     // Every other predicate must be a (possibly deferred) filter: no hidden constructs,
@@ -705,21 +685,9 @@ bool Planner::tryPlanScalarSeededChain(const QueryGraphCollection& queryGraphCol
     appendAccumulate(expression_vector{keyOuter}, leftPlan);
     appendHashJoin(joinConditions, JoinType::INNER, nullptr, leftPlan, build, leftPlan);
     for (auto i = 0u; i < queryGraph->getNumQueryNodes(); ++i) {
-        auto node = queryGraph->getQueryNode(i);
-        expression_vector missing;
-        for (auto& prop : getProperties(*node)) {
-            if (!leftPlan.getSchema()->isExpressionInScope(*prop)) {
-                missing.push_back(prop);
-            }
-        }
-        if (missing.empty()) {
+        if (!appendMissingNodeProperties(*queryGraph->getQueryNode(i), leftPlan)) {
             continue;
         }
-        LogicalPlan propsPlan;
-        appendScanNodeTable(node->getInternalID(), node->getTableIDs(), missing, propsPlan,
-            node.get());
-        appendHashJoin(expression_vector{node->getInternalID()}, JoinType::INNER, leftPlan,
-            propsPlan, leftPlan);
         // The probe carries the whole outer row, so a probe-to-build mask materializes
         // wide rows to prune a small dimension scan: never worth it. Build-to-probe
         // masks still apply.

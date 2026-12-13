@@ -18,6 +18,14 @@ using namespace lbug::common;
 namespace lbug {
 namespace planner {
 
+bool Planner::hasUsablePrimaryKeyIndex(const NodeExpression& node) const {
+    if (node.getNumEntries() != 1) {
+        return false;
+    }
+    auto* table = storage::StorageManager::tryGetNativeNodeTable(*clientContext, *node.getEntry(0));
+    return table != nullptr && table->hasUsablePrimaryKeyIndex();
+}
+
 // Correlated variant of tryPlanQueryPrimaryKeyLookup for OPTIONAL MATCH: when the optional
 // clause matches a single node by primary key against outer expressions (e.g.
 // OPTIONAL MATCH (p:Post {ID: msgId})), plan the right side as an expressions scan of the
@@ -28,7 +36,7 @@ namespace planner {
 bool Planner::findCorrelatedPrimaryKeyLookupKey(const QueryGraphCollection& queryGraphCollection,
     const expression_vector& predicates, const expression_vector& corrExprs,
     const Schema& outerSchema, std::shared_ptr<Expression>& key,
-    expression_vector& residualPredicates) {
+    expression_vector& residualPredicates) const {
     key = nullptr;
     residualPredicates.clear();
     if (queryGraphCollection.getNumQueryGraphs() != 1) {
@@ -44,9 +52,7 @@ bool Planner::findCorrelatedPrimaryKeyLookupKey(const QueryGraphCollection& quer
         return false;
     }
     auto tableID = tableIDs[0];
-    auto* table =
-        storage::StorageManager::tryGetNativeNodeTable(*clientContext, *node->getEntry(0));
-    if (!table || !table->hasUsablePrimaryKeyIndex()) {
+    if (!hasUsablePrimaryKeyIndex(*node)) {
         return false;
     }
     std::unordered_set<std::string> corrNames;
@@ -58,17 +64,13 @@ bool Planner::findCorrelatedPrimaryKeyLookupKey(const QueryGraphCollection& quer
             residualPredicates.push_back(predicate);
             continue;
         }
-        auto lhs = predicate->getChild(0);
-        auto rhs = predicate->getChild(1);
-        if (isNodePrimaryKey(*rhs, *node, tableID)) {
-            std::swap(lhs, rhs);
-        }
+        auto rhs = getPrimaryKeyEqualityOperand(*predicate, *node, tableID);
         // The key must be computable from the correlated bindings alone: every outer
         // expression it depends on has to be part of the expressions scan below.
         // A constant key (no outer dependents) never qualifies, so this check cannot
         // steal legs the unnest branch serves.
         auto usableKey = false;
-        if (key == nullptr && isNodePrimaryKey(*lhs, *node, tableID)) {
+        if (key == nullptr && rhs != nullptr) {
             usableKey = true;
             for (auto& dep : getDependentExprs(rhs, outerSchema)) {
                 if (!corrNames.contains(dep->getUniqueName())) {
@@ -185,13 +187,8 @@ static std::shared_ptr<Expression> findQueryPrimaryKeyLookupKey(const NodeExpres
         if (usedPredicates[i] || predicate->expressionType != ExpressionType::EQUALS) {
             continue;
         }
-        auto lhs = predicate->getChild(0);
-        auto rhs = predicate->getChild(1);
-        if (isNodePrimaryKey(*rhs, node, tableID)) {
-            std::swap(lhs, rhs);
-        }
-        if (isNodePrimaryKey(*lhs, node, tableID) && schema.evaluable(*rhs) &&
-            dependsOnOneGroup(rhs, schema)) {
+        auto rhs = getPrimaryKeyEqualityOperand(*predicate, node, tableID);
+        if (rhs != nullptr && schema.evaluable(*rhs) && dependsOnOneGroup(rhs, schema)) {
             usedPredicates[i] = true;
             return rhs;
         }
@@ -224,9 +221,7 @@ bool Planner::tryPlanQueryPrimaryKeyLookup(const QueryGraphCollection& queryGrap
         if (tableIDs.size() != 1 || plan.getSchema()->isExpressionInScope(*node->getInternalID())) {
             return false;
         }
-        auto* table =
-            storage::StorageManager::tryGetNativeNodeTable(*clientContext, *node->getEntry(0));
-        if (!table || !table->hasUsablePrimaryKeyIndex()) {
+        if (!hasUsablePrimaryKeyIndex(*node)) {
             return false;
         }
         auto key = findQueryPrimaryKeyLookupKey(*node, tableIDs[0], predicates, *plan.getSchema(),

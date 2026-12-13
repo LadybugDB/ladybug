@@ -370,6 +370,8 @@ public:
     void appendScanNodeTable(std::shared_ptr<binder::Expression> nodeID,
         std::vector<common::table_id_t> tableIDs, const binder::expression_vector& properties,
         LogicalPlan& plan, const binder::NodeOrRelExpression* nodeOrRel = nullptr);
+    // Whether the node has exactly one table, a native node table with a primary-key index.
+    bool hasUsablePrimaryKeyIndex(const binder::NodeExpression& node) const;
     bool tryPlanQueryPrimaryKeyLookup(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& predicates, LogicalPlan& plan);
     void appendQueryPrimaryKeyLookup(const binder::NodeExpression& node, common::table_id_t tableID,
@@ -385,7 +387,7 @@ public:
     bool findCorrelatedPrimaryKeyLookupKey(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& predicates, const binder::expression_vector& corrExprs,
         const Schema& outerSchema, std::shared_ptr<binder::Expression>& key,
-        binder::expression_vector& residualPredicates);
+        binder::expression_vector& residualPredicates) const;
     // Unnest an IN-membership test over an outer COLLECT-built node list: WITH k,
     // COLLECT(x) AS C ... OPTIONAL MATCH ... WHERE y IN C becomes (group key, element)
     // rows plus y = x, so the membership test hash-joins instead of scanning a list
@@ -404,6 +406,9 @@ public:
     // ACCUMULATE + EXPRESSIONS_SCAN (see plan_seeded_chain.cpp). Consumes the whole leg.
     bool tryPlanScalarSeededChain(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& predicates, LogicalPlan& leftPlan);
+    // Scans the node's properties that are not in the plan yet and joins them on the node ID.
+    // Returns false, appending nothing, when every property is already in scope.
+    bool appendMissingNodeProperties(const binder::NodeExpression& node, LogicalPlan& plan);
     // Bound expand: single-hop regular MATCH with exactly one bound endpoint as a
     // correlated index-nested-loop over CSR instead of scan + hash join. Shares the
     // lookup-join guards (small flat trusted outer, same cardinality cap) so the two
