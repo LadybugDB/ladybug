@@ -72,6 +72,16 @@ public:
         EXPECT_EQ(planner::LogicalOperatorType::FILTER, parent->getOperatorType()) << predicate;
         EXPECT_EQ(expected, parent->getCardinality()) << predicate;
     }
+    void expectFilterEstimateNear(const std::string& table, const std::string& predicate,
+        common::cardinality_t expected, common::cardinality_t absError) {
+        auto plan = getRoot(
+            std::format("EXPLAIN LOGICAL MATCH (u:{}) WHERE {} RETURN u.id", table, predicate));
+        auto [parent, source] = getSource(plan->getLastOperator().get());
+        EXPECT_EQ(planner::LogicalOperatorType::FILTER, parent->getOperatorType()) << predicate;
+        EXPECT_NEAR(static_cast<double>(expected), static_cast<double>(parent->getCardinality()),
+            static_cast<double>(absError))
+            << predicate;
+    }
 };
 
 TEST_F(CardinalityTest, TestOperators) {
@@ -249,10 +259,11 @@ TEST_F(CardinalityTest, RangeFilterAcrossTemporalUnits) {
     for (const auto* column : {"d", "ts", "ttz", "tms", "tns", "tsec"}) {
         const auto prop = std::format("u.{}", column);
         for (const auto& constant : constants) {
-            // 268 of Daily's 1,000 days lie after 2022-01-01 and 731 before it.
-            expectFilterEstimate("Daily", prop + " > " + constant, 268);
-            expectFilterEstimate("Daily", prop + " < " + constant, 731);
-            expectFilterEstimate("Daily", constant + " < " + prop, 268);
+            // 268 of Daily's 1,000 days lie after 2022-01-01 and 731 before it. HLL variance on
+            // 1,000 distinct values can shift exclusive estimates by at most 1 row via truncation.
+            expectFilterEstimateNear("Daily", prop + " > " + constant, 268, 1);
+            expectFilterEstimateNear("Daily", prop + " < " + constant, 731, 1);
+            expectFilterEstimateNear("Daily", constant + " < " + prop, 268, 1);
             // SameDay's one value equals the constant: >= keeps all 100 rows, > keeps none.
             expectFilterEstimate("SameDay", prop + " >= " + constant, 100);
             expectFilterEstimate("SameDay", prop + " > " + constant, 1);
@@ -298,16 +309,17 @@ TEST_F(CardinalityTest, RangeFilterThroughRoundingCast) {
                                     x, t, table))
                         ->isSuccess());
     }
-    // Rounding to an integer splits Spread's x at 0.5: 44 rows above, 56 below (estimated 55).
+    // Rounding to an integer splits Spread's x at 0.5: 44 rows above, 56 below (HLL variance can
+    // shift exclusive estimates by at most 1 row via truncation).
     for (const auto* predicate :
         {"CAST(u.x AS INT64) >= 1", "CAST(u.x AS INT64) > 0", "1 <= CAST(u.x AS INT64)",
             "CAST(u.x AS INT32) > 0.2", "CAST(u.x AS int) >= 1", "CAST(u.f AS INT16) >= 1"}) {
-        expectFilterEstimate("Spread", predicate, 44);
+        expectFilterEstimateNear("Spread", predicate, 44, 1);
     }
-    expectFilterEstimate("Spread", "CAST(u.x AS INT64) < 1", 55);
-    expectFilterEstimate("Spread", "CAST(u.x AS INT64) <= 0", 55);
-    // Truncating to DATE splits Spread's timestamps at a midnight: 52 rows from 2022-01-03 on
-    // (estimated 51), 48 before it.
+    expectFilterEstimate("Spread", "CAST(u.x AS INT64) < 1", 56);
+    expectFilterEstimate("Spread", "CAST(u.x AS INT64) <= 0", 56);
+    // Truncating to DATE splits Spread's timestamps at a midnight: 52 rows from 2022-01-03 on,
+    // 48 before it.
     std::vector<std::string> afterSecondDay{"CAST(u.ts AS DATE) > date('2022-01-02')",
         "CAST(u.ts AS DATE) >= timestamp('2022-01-02 12:00:00')",
         "CAST(CAST(u.ts AS TIMESTAMP_SEC) AS DATE) > date('2022-01-02')"};
@@ -315,20 +327,21 @@ TEST_F(CardinalityTest, RangeFilterThroughRoundingCast) {
         afterSecondDay.push_back(std::format("CAST(u.{} AS DATE) > date('2022-01-02')", column));
     }
     for (const auto& predicate : afterSecondDay) {
-        expectFilterEstimate("Spread", predicate, 51);
+        expectFilterEstimateNear("Spread", predicate, 52, 1);
     }
-    expectFilterEstimate("Spread", "CAST(u.ts AS DATE) <= date('2022-01-02')", 48);
+    expectFilterEstimateNear("Spread", "CAST(u.ts AS DATE) <= date('2022-01-02')", 48, 1);
     // These keep the plain estimate. An INT32 property compares as CAST(u.i AS INT64) and is
-    // already on that grid: 49 as for an INT64 column, though 50 rows match. DECIMAL counts as
-    // continuous (61 match). A user function named like a built-in cast, or the one CAST() calls
-    // for a CREATE TYPE type, does something unknown, so it falls back to the fixed 10% (10).
+    // already on that grid: 50 of its 100 values, as for an INT64 column. DECIMAL counts as
+    // continuous for cast snapping (61 match). A user function named like a built-in cast is not a
+    // cast, so it falls back to the fixed 10% (10). The cast CAST() calls for a CREATE TYPE type
+    // gets no grid, so x is estimated as it is stored (1).
     for (const auto* name : {"CAST_TO_INT16", "CAST_TO_FLOORED"}) {
         conn->createScalarFunction(name,
             std::vector<common::LogicalTypeID>{common::LogicalTypeID::DOUBLE},
             common::LogicalTypeID::INT16, &floorToInt16);
     }
     ASSERT_TRUE(conn->query("CREATE TYPE FLOORED AS INT16;")->isSuccess());
-    expectFilterEstimate("Spread", "u.i >= 50", 49);
+    expectFilterEstimateNear("Spread", "u.i >= 50", 50, 1);
     expectFilterEstimate("Spread", "CAST(u.x AS DECIMAL(2,1)) > 0.3", 66);
     expectFilterEstimate("Spread", "CAST_TO_INT16(u.x) >= 1", 10);
     expectFilterEstimate("Spread", "CAST(u.x AS FLOORED) >= 1", 1);
@@ -347,6 +360,139 @@ TEST_F(CardinalityTest, RangeFilterThroughRoundingCast) {
     // microsecond grid.
     expectFilterEstimate("Edge", "u.tns >= timestamp('2022-09-07 00:59:38.477008')", 100);
     expectFilterEstimate("Edge", "u.tns < timestamp('2022-09-07 00:59:38.477008')", 1);
+}
+
+TEST_F(CardinalityTest, RangeFilterUsesHLLDistinctShare) {
+    // Two holds two distinct values per column in 100 rows across integer, floating-point, date,
+    // timestamp, sparse integer, and > 2^53 integer domains. Skewed holds 18 in every row but one
+    // (which holds 17). Four holds -2..1. HalfTies tests rounding ties-to-even at the max endpoint.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Two(id INT64 PRIMARY KEY, age INT64, small UINT8, "
+                    "sparse INT64, big INT64, x DOUBLE, f FLOAT, d DATE, ts TIMESTAMP, "
+                    "ttz TIMESTAMP_TZ, tms TIMESTAMP_MS, tsec TIMESTAMP_SEC, tns TIMESTAMP_NS);")
+            ->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(0, 99) AS i "
+                    "WITH i, i % 2 AS b, timestamp('2022-01-01 00:00:00') + to_days(i % 2) AS t "
+                    "CREATE (:Two {id: i, age: 17 + b, small: CAST(17 + b AS UINT8), "
+                    "sparse: b * 10000, big: 18014398509481984 + b * 4, x: 17.0 + b, "
+                    "f: CAST(17.0 + b AS FLOAT), d: date('2022-01-01') + to_days(b), ts: t, "
+                    "ttz: CAST(t AS TIMESTAMP_TZ), tms: CAST(t AS TIMESTAMP_MS), "
+                    "tsec: CAST(t AS TIMESTAMP_SEC), tns: CAST(t AS TIMESTAMP_NS)});")
+            ->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Skewed(id INT64 PRIMARY KEY, age INT64);")->isSuccess());
+    ASSERT_TRUE(conn->query("UNWIND range(0, 99) AS i CREATE (:Skewed {id: i, age: CASE WHEN i = "
+                            "0 THEN 17 ELSE 18 END});")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE Four(id INT64 PRIMARY KEY, v INT64);")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(0, 99) AS i CREATE (:Four {id: i, v: i % 4 - 2});")->isSuccess());
+    ASSERT_TRUE(
+        conn->query(
+                "CREATE NODE TABLE HalfTies(id INT64 PRIMARY KEY, half DOUBLE, one_half DOUBLE);")
+            ->isSuccess());
+    ASSERT_TRUE(conn->query("UNWIND range(0, 99) AS i CREATE (:HalfTies {id: i, "
+                            "half: (i % 2) * 0.5, one_half: (i % 2) * 1.5});")
+                    ->isSuccess());
+
+    // Issue #1832 shape: 99 rows at max, 1 row at min; `age >= 18` gets 1/2 instead of 0.
+    expectFilterEstimate("Skewed", "u.age >= 18", 50);
+
+    // Every tracked type with 2 distinct values gives each endpoint 1/2 across all operators.
+    for (const auto* keepsOneValue : {
+             "u.age >= 18",
+             "u.age > 17",
+             "u.age <= 17",
+             "u.age < 18",
+             "18 <= u.age",
+             "17 < u.age",
+             "17 >= u.age",
+             "18 > u.age",
+             "u.small >= 18",
+             "u.small < 18",
+             // Sparse integer range (would collapse to 1/10001 under domain-step counting).
+             "u.sparse >= 10000",
+             "u.sparse > 0",
+             "u.sparse <= 0",
+             "u.sparse < 10000",
+             // Values above 2^53 (where double + 1 loses precision).
+             "u.big >= 18014398509481988",
+             "u.big > 18014398509481984",
+             "u.big <= 18014398509481984",
+             "u.big < 18014398509481988",
+             // Floating-point columns with discrete values.
+             "u.x >= 18.0",
+             "u.x > 17.0",
+             "u.x <= 17.0",
+             "u.x < 18.0",
+             "u.f >= 18.0",
+             "u.f < 18.0",
+             // DATE and every TIMESTAMP type.
+             "u.d >= date('2022-01-02')",
+             "u.d > date('2022-01-01')",
+             "u.d <= date('2022-01-01')",
+             "u.d < date('2022-01-02')",
+             "date('2022-01-02') <= u.d",
+             "u.ts >= timestamp('2022-01-02 00:00:00')",
+             "u.ts > timestamp('2022-01-01 00:00:00')",
+             "u.ts <= timestamp('2022-01-01 00:00:00')",
+             "u.ts < timestamp('2022-01-02 00:00:00')",
+             "u.ttz >= CAST('2022-01-02 00:00:00' AS TIMESTAMP_TZ)",
+             "u.tms >= CAST('2022-01-02 00:00:00' AS TIMESTAMP_MS)",
+             "u.tsec >= CAST('2022-01-02 00:00:00' AS TIMESTAMP_SEC)",
+             "u.tns >= CAST('2022-01-02 00:00:00' AS TIMESTAMP_NS)",
+             // Snapping cast whose split lands on the endpoint.
+             "CAST(u.ts AS DATE) >= date('2022-01-02')",
+             "CAST(u.ts AS DATE) > date('2022-01-01')",
+             "CAST(u.ts AS DATE) <= date('2022-01-01')",
+             "CAST(u.ts AS DATE) < date('2022-01-02')",
+         }) {
+        expectFilterEstimate("Two", keepsOneValue, 50);
+    }
+
+    // Rounding cast ties-to-even at the max endpoint: 0.5 rounds to 0, 1.5 rounds to 2.
+    expectFilterEstimate("HalfTies", "CAST(u.half AS INT64) >= 1", 1);
+    expectFilterEstimate("HalfTies", "CAST(u.half AS INT64) < 1", 100);
+    expectFilterEstimate("HalfTies", "CAST(u.one_half AS INT64) >= 2", 50);
+    expectFilterEstimate("HalfTies", "CAST(u.one_half AS INT64) < 2", 50);
+
+    // Four distinct values: endpoints keep 1/4 (or 3/4), interior values match exact uniformity.
+    expectFilterEstimate("Four", "u.v >= 1", 25);
+    expectFilterEstimate("Four", "u.v <= -2", 25);
+    expectFilterEstimate("Four", "u.v > -2", 75);
+    expectFilterEstimate("Four", "u.v < 1", 75);
+    expectFilterEstimate("Four", "u.v >= 0", 50);
+    expectFilterEstimate("Four", "u.v > 0", 25);
+
+    // Out-of-range and full-range guards.
+    for (const auto* keepsBoth : {
+             "u.age >= 17",
+             "u.age <= 18",
+             "u.age > 16",
+             "u.age < 18.5",
+             "u.x >= 17.0",
+             "u.x <= 18.0",
+             "u.d <= date('2022-01-02')",
+             "u.d >= timestamp('2021-12-31 12:00:00')",
+             "u.ts >= timestamp('2022-01-01 00:00:00')",
+             "u.ts <= timestamp('2022-01-02 00:00:00')",
+         }) {
+        expectFilterEstimate("Two", keepsBoth, 100);
+    }
+    for (const auto* keepsNone : {
+             "u.age > 18",
+             "u.age < 17",
+             "u.age >= 18.5",
+             "u.x > 18.0",
+             "u.x < 17.0",
+             "u.d > date('2022-01-02')",
+             "u.d < timestamp('2022-01-01 00:00:00')",
+             "u.ts > timestamp('2022-01-02 00:00:00')",
+             "u.ts < timestamp('2022-01-01 00:00:00')",
+         }) {
+        expectFilterEstimate("Two", keepsNone, 1);
+    }
 }
 
 TEST_F(CardinalityTest, UncommittedInsertAfterDropKeepsPlannerEstimates) {

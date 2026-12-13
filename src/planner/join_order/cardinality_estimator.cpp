@@ -349,9 +349,17 @@ static std::optional<cardinality_t> getTableStatsIfPossible(main::ClientContext*
     return getPropertyNumDistinct(context, *predicate.getChild(0), tableStats);
 }
 
-// Observed [min, max] of a single-label property's column, for range-selectivity
-// estimation. Empty when stats are unavailable or the type is not min/max-tracked.
-static std::optional<std::pair<double, double>> getPropertyMinMax(main::ClientContext* context,
+struct PropertyRangeStats {
+    double minValue;
+    double maxValue;
+    cardinality_t numDistinct;
+    cardinality_t tableCard;
+};
+
+// Observed [min, max], HLL distinct count, and table cardinality of a single-label property's
+// column, for range-selectivity estimation. Empty when stats are unavailable or the type is not
+// min/max-tracked.
+static std::optional<PropertyRangeStats> getPropertyRangeStats(main::ClientContext* context,
     const Expression& propertyExpr,
     const std::unordered_map<common::table_id_t, PlannerTableStats>& tableStats) {
     if (!isSingleLabelledProperty(propertyExpr)) {
@@ -373,7 +381,13 @@ static std::optional<std::pair<double, double>> getPropertyMinMax(main::ClientCo
     if (columnID == INVALID_COLUMN_ID || columnID == ROW_IDX_COLUMN_ID) {
         return {};
     }
-    return tableStats.at(tableID).storageStats.value().getColumnMinMax(columnID);
+    const auto& storageStats = tableStats.at(tableID).storageStats.value();
+    const auto minMax = storageStats.getColumnMinMax(columnID);
+    if (!minMax.has_value()) {
+        return {};
+    }
+    return PropertyRangeStats{minMax->first, minMax->second,
+        storageStats.getNumDistinctValues(columnID), storageStats.getTableCard()};
 }
 
 // Converts a folded literal to double in its type's physical domain (integers, DATE days,
@@ -464,6 +478,11 @@ static const Expression* unwrapCast(const Expression* expr) {
 
 namespace {
 
+struct SplitPoint {
+    double value;
+    bool includesSplit;
+};
+
 // The grid a cast snaps values to, in the comparison unit: a cast to DATE truncates to the start
 // of the day, a cast to an integer type rounds to the nearest integer (ties to even, as FLOAT and
 // DOUBLE casts do).
@@ -475,17 +494,38 @@ struct CastGrid {
         return (rounds ? std::nearbyint(x / step) : std::floor(x / step)) * step;
     }
 
-    // The x at which `snap(x) OP c` flips: >= and < split the grid at the first point at or above
-    // c, > and <= at the first point above it, and rounding reaches a point from half a step below.
-    double split(double c, ExpressionType op) const {
+    // The x at which `snap(x) OP c` flips, and whether x == split itself satisfies the predicate:
+    // >= and < split the grid at the first point at or above c, > and <= at the first point above
+    // it, and rounding reaches a point from half a step below (with ties going to the even point).
+    SplitPoint split(double c, ExpressionType op) const {
+        const auto keepsUpper =
+            op == ExpressionType::GREATER_THAN || op == ExpressionType::GREATER_THAN_EQUALS;
         const auto cells = c / step;
         const auto point =
             op == ExpressionType::GREATER_THAN || op == ExpressionType::LESS_THAN_EQUALS ?
                 std::floor(cells) + 1 :
                 std::ceil(cells);
-        return (rounds ? point - 0.5 : point) * step;
+        const auto value = (rounds ? point - 0.5 : point) * step;
+        const auto pointIsEven = std::fmod(point, 2.0) == 0.0;
+        const auto includesSplit = rounds ? (keepsUpper == pointIsEven) : keepsUpper;
+        return {value, includesSplit};
     }
 };
+
+bool evalOrderedComparison(double lhs, double rhs, ExpressionType op) {
+    switch (op) {
+    case ExpressionType::GREATER_THAN:
+        return lhs > rhs;
+    case ExpressionType::GREATER_THAN_EQUALS:
+        return lhs >= rhs;
+    case ExpressionType::LESS_THAN:
+        return lhs < rhs;
+    case ExpressionType::LESS_THAN_EQUALS:
+        return lhs <= rhs;
+    default:
+        UNREACHABLE_CODE;
+    }
+}
 
 } // namespace
 
@@ -524,12 +564,14 @@ static std::optional<CastGrid> getCastGrid(const Expression* expr, double unitNa
     return grid;
 }
 
-// Selectivity of `property OP constant` for ordered comparisons, as the fraction of the
-// observed [min, max] range satisfying OP under uniformity, clamped to [0, 1]. A filter
-// keeping every row (e.g. `c.length >= 0` when min is 0) estimates 1.0 instead of the
-// fixed 0.1 below, so the DP comparison sees true cardinalities; a filter outside the
-// range estimates 0 (exactly one row via atLeastOne at the call site). Anything else
-// (parameters, unresolvable columns, non-literal sides) stays empty for the fallback.
+// Selectivity of `property OP constant` for ordered comparisons, as the share of the observed
+// [min, max] range satisfying OP with the column's HLL distinct values spread evenly over it,
+// clamped to [0, 1]. Each distinct value holds share 1/ndv (matching the equality estimator), so
+// inclusive boundaries such as `x >= max` keep 1/ndv instead of 0 for any min/max-tracked type. A
+// filter keeping every row (e.g. `c.length >= 0` when min is 0) estimates 1.0 instead of the
+// fixed 0.1 below, so the DP comparison sees true cardinalities; a filter outside the range
+// estimates 0 (exactly one row via atLeastOne at the call site). Anything else (parameters,
+// unresolvable columns, non-literal sides) stays empty for the fallback.
 static std::optional<double> getRangeSelectivity(main::ClientContext* context,
     const Expression& predicate,
     const std::unordered_map<common::table_id_t, PlannerTableStats>& tableStats) {
@@ -571,8 +613,8 @@ static std::optional<double> getRangeSelectivity(main::ClientContext* context,
         return {};
     }
     const auto constant = literalToDouble(*constSide);
-    const auto minMax = getPropertyMinMax(context, *propSide, tableStats);
-    if (!constant.has_value() || !minMax.has_value()) {
+    const auto rangeStats = getPropertyRangeStats(context, *propSide, tableStats);
+    if (!constant.has_value() || !rangeStats.has_value()) {
         return {};
     }
     // Stripping a cast between temporal types leaves the range and the constant in different
@@ -588,38 +630,45 @@ static std::optional<double> getRangeSelectivity(main::ClientContext* context,
     const auto unitNanos = std::min(propNanos.value_or(1), constNanos.value_or(1));
     const auto propScale = propNanos.value_or(1) / unitNanos;
     const auto constScale = constNanos.value_or(1) / unitNanos;
-    const auto minValue = minMax->first * propScale;
-    const auto maxValue = minMax->second * propScale;
+    const auto minValue = rangeStats->minValue * propScale;
+    const auto maxValue = rangeStats->maxValue * propScale;
     const auto c = *constant * constScale;
     const auto grid = getCastGrid(propWithCasts, unitNanos);
     double selectivity;
     if (minValue >= maxValue) {
         // Single-valued column: the predicate is decided on the value after the cast.
         const auto value = grid.has_value() ? grid->snap(minValue) : minValue;
-        bool keeps = false;
-        switch (effectiveOp) {
-        case ExpressionType::GREATER_THAN:
-            keeps = value > c;
-            break;
-        case ExpressionType::GREATER_THAN_EQUALS:
-            keeps = value >= c;
-            break;
-        case ExpressionType::LESS_THAN:
-            keeps = value < c;
-            break;
-        default:
-            keeps = value <= c;
-            break;
-        }
-        selectivity = keeps ? 1.0 : 0.0;
+        selectivity = evalOrderedComparison(value, c, effectiveOp) ? 1.0 : 0.0;
     } else {
+        const auto range = maxValue - minValue;
+        if (!std::isfinite(range)) {
+            return {};
+        }
+        const auto keepsUpper = effectiveOp == ExpressionType::GREATER_THAN ||
+                                effectiveOp == ExpressionType::GREATER_THAN_EQUALS;
         // A cast that snaps the values moves the split from c to where the cast reaches it.
-        const auto split = grid.has_value() ? grid->split(c, effectiveOp) : c;
-        if (effectiveOp == ExpressionType::GREATER_THAN ||
-            effectiveOp == ExpressionType::GREATER_THAN_EQUALS) {
-            selectivity = (maxValue - split) / (maxValue - minValue);
+        const auto [split, includesSplit] =
+            grid.has_value() ? grid->split(c, effectiveOp) :
+                               SplitPoint{c, effectiveOp == ExpressionType::GREATER_THAN_EQUALS ||
+                                                 effectiveOp == ExpressionType::LESS_THAN_EQUALS};
+        if (split < minValue) {
+            selectivity = keepsUpper ? 1.0 : 0.0;
+        } else if (split > maxValue) {
+            selectivity = keepsUpper ? 0.0 : 1.0;
         } else {
-            selectivity = (split - minValue) / (maxValue - minValue);
+            // Model the column as `ndv` distinct values spread evenly over [min, max], including
+            // the observed endpoints. Each distinct value holds share 1/ndv; the remaining
+            // (1 - 1/ndv) is proportional to the range fraction. When HLL stats are absent
+            // (numDistinct == 0), pointMass = 0 recovers the continuous length ratio.
+            double pointMass = 0.0;
+            if (rangeStats->numDistinct > 0) {
+                const auto maxNdv = std::max<cardinality_t>(rangeStats->tableCard, 2);
+                const auto effectiveNdv =
+                    std::max<cardinality_t>(2, std::min(rangeStats->numDistinct, maxNdv));
+                pointMass = 1.0 / static_cast<double>(effectiveNdv);
+            }
+            const auto fraction = (keepsUpper ? maxValue - split : split - minValue) / range;
+            selectivity = (includesSplit ? pointMass : 0.0) + (1.0 - pointMass) * fraction;
         }
     }
     return std::min(1.0, std::max(0.0, selectivity));
