@@ -11,6 +11,8 @@ namespace processor {
 
 class JoinHashTable : public BaseHashTable {
 public:
+    static void copySelVector(const common::SelectionVector& from, common::SelectionVector& to);
+
     JoinHashTable(storage::MemoryManager& memoryManager, common::logical_type_vec_t keyTypes,
         FactorizedTableSchema tableSchema, bool matchNullKeys = false);
 

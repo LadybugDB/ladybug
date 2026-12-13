@@ -47,7 +47,7 @@ static bool mayHaveNullUnflatKeys(const std::vector<ValueVector*>& keyVectors) {
     });
 }
 
-static void copySelVector(const SelectionVector& from, SelectionVector& to) {
+void JoinHashTable::copySelVector(const SelectionVector& from, SelectionVector& to) {
     if (from.isUnfiltered()) {
         to.setToUnfiltered(from.getSelSize());
     } else {
