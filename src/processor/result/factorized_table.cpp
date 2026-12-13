@@ -230,6 +230,7 @@ void FactorizedTable::lookup(std::vector<ValueVector*>& vectors, const Selection
     std::vector<ft_col_idx_t>& colIdxesToScan, uint8_t* tupleToRead) const {
     DASSERT(vectors.size() == colIdxesToScan.size());
     for (auto i = 0u; i < colIdxesToScan.size(); i++) {
+        vectors[i]->resetAuxiliaryBuffer();
         ft_col_idx_t colIdx = colIdxesToScan[i];
         if (tableSchema.getColumn(colIdx)->isFlat()) {
             readFlatCol(&tupleToRead, colIdx, *vectors[i], 1);
@@ -628,24 +629,24 @@ void FactorizedTable::readUnflatCol(const uint8_t* tupleToRead, const SelectionV
     memcpy(&vectorOverflowValue, tupleToRead + tableSchema.getColOffset(colIdx),
         sizeof(overflow_value_t));
     DASSERT(vector.state->getSelVector().isUnfiltered());
+    auto numBytesPerValue = LogicalTypeUtils::getRowLayoutSize(vector.dataType);
     if (hasNoNullGuarantee(colIdx)) {
         vector.setAllNonNull();
         auto val = vectorOverflowValue.value;
         for (auto i = 0u; i < selVector.getSelSize(); i++) {
             auto pos = selVector[i];
-            vector.copyFromRowData(i, val + (pos * vector.getNumBytesPerValue()));
+            vector.copyFromRowData(i, val + pos * numBytesPerValue);
         }
     } else {
+        auto nullData =
+            vectorOverflowValue.value + vectorOverflowValue.numElements * numBytesPerValue;
         for (auto i = 0u; i < selVector.getSelSize(); i++) {
             auto pos = selVector[i];
-            if (isOverflowColNull(vectorOverflowValue.value + vectorOverflowValue.numElements *
-                                                                  vector.getNumBytesPerValue(),
-                    pos, colIdx)) {
+            if (isOverflowColNull(nullData, pos, colIdx)) {
                 vector.setNull(i, true);
             } else {
                 vector.setNull(i, false);
-                vector.copyFromRowData(i,
-                    vectorOverflowValue.value + pos * vector.getNumBytesPerValue());
+                vector.copyFromRowData(i, vectorOverflowValue.value + pos * numBytesPerValue);
             }
         }
     }

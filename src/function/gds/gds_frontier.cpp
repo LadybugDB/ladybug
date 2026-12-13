@@ -13,6 +13,23 @@ using namespace lbug::processor;
 namespace lbug {
 namespace function {
 
+SparseFrontier::SparseFrontier(const table_id_map_t<offset_t>& nodeMaxOffsetMap)
+    : sparseObjects{nodeMaxOffsetMap} {
+    for (const auto& [_, maxOffset] : nodeMaxOffsetMap) {
+        minDenseSize += maxOffset;
+    }
+    // Dense traversal scans every node offset at each hop, including isolated nodes.
+    // Keep sparse frontiers until they represent at least 1% of that scan space as well
+    // as exceeding the configured absolute threshold.
+    minDenseSize /= 100;
+}
+
+bool SparseFrontier::sizeExceedsDenseThreshold(uint64_t threshold) const {
+    auto numNodes = size();
+    // Preserve zero as a way to force dense execution for testing and tuning.
+    return numNodes > threshold && (threshold == 0 || numNodes > minDenseSize);
+}
+
 void SparseFrontier::pinTableID(table_id_t tableID) {
     curData = sparseObjects.getData(tableID);
 }

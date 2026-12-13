@@ -170,7 +170,7 @@ struct BinaryBooleanFunctionExecutor {
         auto lPos = left.state->getSelVector()[0];
         auto rPos = right.state->getSelVector()[0];
         uint8_t resultValue = 0;
-        FUNC::operation(left.getValue<bool>(lPos), right.getValue<bool>(rPos), resultValue,
+        FUNC::operation(left.getValue<uint8_t>(lPos), right.getValue<uint8_t>(rPos), resultValue,
             (bool)left.isNull(lPos), (bool)right.isNull(rPos));
         return resultValue == true;
     }

@@ -4292,7 +4292,9 @@ TEST_F(OptimizerTest, InListIndexScanFollowsDroppedIndexes) {
         return planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan);
     };
     ASSERT_EQ(execute(*preparedByKey), "IndexScan(n)");
-    // The cached plan names the dropped index; executing it again re-plans as a scan.
+    // The cached plan names the dropped index; with in-memory hash index disabled, executing it
+    // again re-plans as a scan.
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
     ASSERT_TRUE(conn->query("DROP INDEX indexed_in._PK;")->isSuccess());
     ASSERT_EQ(execute(*preparedByKey), "Filter()S(n)");
 }

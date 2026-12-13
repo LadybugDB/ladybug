@@ -87,7 +87,7 @@ bool Planner::findCorrelatedPrimaryKeyLookupKey(const QueryGraphCollection& quer
     auto tableID = tableIDs[0];
     auto* table =
         storage::StorageManager::tryGetNativeNodeTable(*clientContext, *node->getEntry(0));
-    if (!table || !table->tryGetPrimaryKeyIndex()) {
+    if (!table || !table->hasUsablePrimaryKeyIndex()) {
         return false;
     }
     std::unordered_set<std::string> corrNames;
@@ -267,7 +267,7 @@ bool Planner::tryPlanQueryPrimaryKeyLookup(const QueryGraphCollection& queryGrap
         }
         auto* table =
             storage::StorageManager::tryGetNativeNodeTable(*clientContext, *node->getEntry(0));
-        if (!table || !table->tryGetPrimaryKeyIndex()) {
+        if (!table || !table->hasUsablePrimaryKeyIndex()) {
             return false;
         }
         auto key = findQueryPrimaryKeyLookupKey(*node, tableIDs[0], predicates, *plan.getSchema(),
@@ -995,7 +995,7 @@ bool Planner::tryPlanPropertySeededChain(const QueryGraphCollection& queryGraphC
     }
     auto* seedTable =
         storage::StorageManager::tryGetNativeNodeTable(*clientContext, *seedNode->getEntry(0));
-    if (!seedTable || !seedTable->tryGetPrimaryKeyIndex()) {
+    if (!seedTable || !seedTable->hasUsablePrimaryKeyIndex()) {
         return false;
     }
     // Anchor: a constant PK equality on another single-table node (at most one), and no
@@ -1315,7 +1315,7 @@ bool Planner::tryPlanScalarSeededChain(const QueryGraphCollection& queryGraphCol
     auto seedTableID = seedNode->getTableIDs()[0];
     auto* seedTable =
         storage::StorageManager::tryGetNativeNodeTable(*clientContext, *seedNode->getEntry(0));
-    if (!seedTable || !seedTable->tryGetPrimaryKeyIndex()) {
+    if (!seedTable || !seedTable->hasUsablePrimaryKeyIndex()) {
         return false;
     }
     // Every other predicate must be a (possibly deferred) filter: no hidden constructs,
@@ -2197,7 +2197,9 @@ static bool boundExpandOuterOrderReaches(const planner::LogicalOperator* op) {
 // - small flat trusted outer (same LOOKUP_JOIN_MAX_OUTER_CARDINALITY cap, checked
 //   before and after flattening, since an unflat outer understates the probe count;
 //   credibility analysis and extend-depth cap as in tryPlanLookupJoin);
-// - cost comparison of the worst-case fan-out against the eliminated scan, skipped
+// - cost comparison of the worst-case fan-out against the eliminated scan. An outer
+//   with one row per bound node (DISTINCT or GROUP BY on it) needs no trust and no
+//   worst case, and compares the rels read from either end instead. Both are skipped
 //   only when the outer carries a literal LIMIT within the cap (a user-constrained
 //   driving side where the INLJ win is largest, even though a deep LIMIT does not
 //   prove the outer small);
@@ -2275,7 +2277,33 @@ bool Planner::tryPlanBoundExpand(const QueryGraphCollection& queryGraphCollectio
     // the cap anywhere in the outer skips both checks as a user-constrained-driving-side
     // heuristic (see boundExpandOuterHasLimitWithinCap); the pre/post-flatten caps above
     // still guard the estimate.
-    if (!boundExpandOuterHasLimitWithinCap(workingPlan.getLastOperator().get())) {
+    const auto hasLimitWithinCap =
+        boundExpandOuterHasLimitWithinCap(workingPlan.getLastOperator().get());
+    if (!hasLimitWithinCap &&
+        isGroupedUniquelyOnNode(*leftPlan.getLastOperator(), *boundNode->getInternalID())) {
+        // One row per bound node: each rel list is read at most once, as a rel scan from
+        // the bound side would. The hash join can only read less by starting from the
+        // neighbours when a predicate leaves few of them: compare the estimated rels read
+        // from either end.
+        LogicalPlan nbrPlan;
+        appendScanNodeTable(nbrNode->getInternalID(), nbrNode->getTableIDs(),
+            getProperties(*nbrNode), nbrPlan, nbrNode.get());
+        for (auto& pred : predicates) {
+            if (boundExpandPredicateOnlyOnTarget(pred, *nbrNode)) {
+                appendFilter(pred, nbrPlan);
+            }
+        }
+        auto* transaction = transaction::Transaction::Get(*clientContext);
+        const auto relsFromBound =
+            static_cast<double>(numProbes) *
+            cardinalityEstimator.getExtensionRate(*rel, *boundNode, dir, transaction);
+        const auto relsFromNbr = static_cast<double>(nbrPlan.getCardinality()) *
+                                 cardinalityEstimator.getExtensionRate(*rel, *nbrNode,
+                                     chainExtendDirection(*rel, *nbrNode), transaction);
+        if (relsFromBound > relsFromNbr) {
+            return false;
+        }
+    } else if (!hasLimitWithinCap) {
         BoundExpandOuterAnalysis analysis;
         analyzeBoundExpandOuterPlan(workingPlan.getLastOperator().get(), cardinalityEstimator, 0,
             analysis);

@@ -47,8 +47,7 @@ class LBUG_API SparseFrontier : public Frontier {
     friend class DenseSparseDynamicFrontierPair;
 
 public:
-    explicit SparseFrontier(const common::table_id_map_t<common::offset_t>& nodeMaxOffsetMap)
-        : sparseObjects{nodeMaxOffsetMap} {}
+    explicit SparseFrontier(const common::table_id_map_t<common::offset_t>& nodeMaxOffsetMap);
 
     void pinTableID(common::table_id_t tableID) override;
 
@@ -60,6 +59,8 @@ public:
 
     uint64_t size() const { return sparseObjects.size(); }
 
+    bool sizeExceedsDenseThreshold(uint64_t threshold) const;
+
     const std::unordered_map<common::offset_t, iteration_t>& getCurrentData() const {
         return *curData;
     }
@@ -67,6 +68,7 @@ public:
 private:
     GDSSpareObjectManager<iteration_t> sparseObjects;
     std::unordered_map<common::offset_t, iteration_t>* curData = nullptr;
+    uint64_t minDenseSize = 0;
 };
 
 // Sparse frontier implementation that refers to the data owned by another sparse frontier.
@@ -244,7 +246,8 @@ public:
 
     GDSDensityState getState() const override { return state; }
     bool needSwitchToDense(uint64_t threshold) const override {
-        return state == GDSDensityState::SPARSE && sparseFrontier->size() > threshold;
+        return state == GDSDensityState::SPARSE &&
+               sparseFrontier->sizeExceedsDenseThreshold(threshold);
     }
     void switchToDense(processor::ExecutionContext* context, graph::Graph* graph) override;
 
@@ -270,7 +273,8 @@ public:
 
     GDSDensityState getState() const override { return state; }
     bool needSwitchToDense(uint64_t threshold) const override {
-        return state == GDSDensityState::SPARSE && nextSparseFrontier->size() > threshold;
+        return state == GDSDensityState::SPARSE &&
+               nextSparseFrontier->sizeExceedsDenseThreshold(threshold);
     }
     void switchToDense(processor::ExecutionContext* context, graph::Graph* graph) override;
 

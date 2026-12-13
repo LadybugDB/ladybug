@@ -1,0 +1,49 @@
+-DATASET CSV empty
+
+--
+
+# Rel STRUCT and UNION properties are read from the build side at the positions the intersection
+# selected. The HINT pins the INTERSECT plan.
+-CASE IntersectStructPayloads
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, st STRUCT(a INT64, b INT64), u UNION(i INT64, j INT64));
+---- ok
+-STATEMENT CREATE (:P {id:1}), (:P {id:2}), (:P {id:3}), (:P {id:4}), (:P {id:5});
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (b:P {id:2}) CREATE (a)-[:K {st:{a:0,b:0}, u:union_value(i := 0)}]->(b);
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (c:P) WHERE c.id >= 3 CREATE (a)-[:K {st:{a:c.id, b:c.id*100}, u:union_value(i := c.id)}]->(c);
+---- ok
+-STATEMENT MATCH (b:P {id:2}), (c:P) WHERE c.id IN [3, 5] CREATE (b)-[:K {st:{a:c.id*10, b:c.id*1000}, u:union_value(j := c.id*10)}]->(c);
+---- ok
+-STATEMENT MATCH (b:P {id:2}), (c:P {id:4}) CREATE (b)-[:K]->(c);
+---- ok
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c)
+           HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
+           RETURN c.id, e2.st, e3.st, e2.u, union_tag(e2.u), e3.u, union_tag(e3.u);
+---- 3
+3|{a: 30, b: 3000}|{a: 3, b: 300}|30|j|3|i
+4||{a: 4, b: 400}|||4|i
+5|{a: 50, b: 5000}|{a: 5, b: 500}|50|j|5|i
+
+-CASE IntersectStructWithStringPayloads
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, st STRUCT(a INT64, b STRING));
+---- ok
+-STATEMENT CREATE (:P {id:1}), (:P {id:2}), (:P {id:3}), (:P {id:4}), (:P {id:5});
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (b:P {id:2}) CREATE (a)-[:K {st:{a:0,b:'x'}}]->(b);
+---- ok
+-STATEMENT MATCH (a:P {id:1}), (c:P) WHERE c.id >= 3 CREATE (a)-[:K {st:{a:c.id, b:concat('a long string value number ', cast(c.id AS STRING))}}]->(c);
+---- ok
+-STATEMENT MATCH (b:P {id:2}), (c:P) WHERE c.id >= 3 CREATE (b)-[:K {st:{a:c.id*10, b:concat('b long string value number ', cast(c.id AS STRING))}}]->(c);
+---- ok
+-STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c)
+           HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
+           RETURN c.id, e2.st, e3.st;
+---- 3
+3|{a: 30, b: b long string value number 3}|{a: 3, b: a long string value number 3}
+4|{a: 40, b: b long string value number 4}|{a: 4, b: a long string value number 4}
+5|{a: 50, b: b long string value number 5}|{a: 5, b: a long string value number 5}

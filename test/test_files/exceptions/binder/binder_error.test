@@ -279,6 +279,21 @@ Conversion exception: Cast failed. Could not convert "hh" to INT64.
 ---- error
 Binder exception: Expression 12 has data type INT64 but expected DATE. Implicit cast is not supported.
 
+-LOG SetNodeRowID
+-STATEMENT MATCH (a:person) SET a.rowid = 5
+---- error
+Binder exception: Cannot set expression a.rowid with type SCALAR_FUNCTION. Expect node or rel property.
+
+-LOG SetNodeRowIDByDict
+-STATEMENT MATCH (a:person) SET a = {age: 1, rowid: 5}
+---- error
+Binder exception: Cannot set expression a.rowid with type SCALAR_FUNCTION. Expect node or rel property.
+
+-LOG SetRelRowID
+-STATEMENT MATCH (a:person)-[e:knows]->(b:person) SET e.rowid = 5
+---- error
+Binder exception: Cannot set expression e.rowid with type SCALAR_FUNCTION. Expect node or rel property.
+
 -LOG DeleteNodeProperty
 -STATEMENT MATCH (a:person) DELETE a.age
 ---- error

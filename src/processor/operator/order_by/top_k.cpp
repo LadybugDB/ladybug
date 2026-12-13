@@ -219,27 +219,32 @@ static void appendPositionsByNull(const ValueVector& vector, bool isNull,
     });
 }
 
-bool TopKBuffer::compareFlatKeys(idx_t vectorIdxToCompare, std::vector<ValueVector*> keyVectors) {
+bool TopKBuffer::compareFlatKeys(idx_t vectorIdxToCompare,
+    const std::vector<ValueVector*>& keyVectors) {
     DASSERT(!keyVectors.empty());
     const bool keyIsNull = isFlatNull(*keyVectors[vectorIdxToCompare]);
     const bool boundaryIsNull = isBoundaryNull(vectorIdxToCompare);
     if (keyIsNull && boundaryIsNull) {
         return vectorIdxToCompare < keyVectors.size() - 1 &&
-               compareFlatKeys(vectorIdxToCompare + 1, std::move(keyVectors));
+               compareFlatKeys(vectorIdxToCompare + 1, keyVectors);
     }
     if (keyIsNull || boundaryIsNull) {
         return keyIsNull == nullsFirst(vectorIdxToCompare);
     }
-    auto selVector = std::make_shared<common::SelectionVector>(common::DEFAULT_VECTOR_CAPACITY);
-    selVector->setToFiltered();
-
+    // Called for every row. The keys and the boundary values are flat, and a comparison of two
+    // flat vectors takes a selection vector and leaves it unused.
+    if (flatKeySelVector == nullptr) {
+        flatKeySelVector =
+            std::make_unique<common::SelectionVector>(common::DEFAULT_VECTOR_CAPACITY);
+        flatKeySelVector->setToFiltered();
+    }
     if (vectorIdxToCompare < keyVectors.size() - 1 &&
         equalsFuncs[vectorIdxToCompare](*keyVectors[vectorIdxToCompare],
-            *boundaryVecs[vectorIdxToCompare], *selVector, nullptr /* dataPtr */)) {
-        return compareFlatKeys(vectorIdxToCompare + 1, std::move(keyVectors));
+            *boundaryVecs[vectorIdxToCompare], *flatKeySelVector, nullptr /* dataPtr */)) {
+        return compareFlatKeys(vectorIdxToCompare + 1, keyVectors);
     } else {
         return compareFuncs[vectorIdxToCompare](*keyVectors[vectorIdxToCompare],
-            *boundaryVecs[vectorIdxToCompare], *selVector, nullptr /* dataPtr */);
+            *boundaryVecs[vectorIdxToCompare], *flatKeySelVector, nullptr /* dataPtr */);
     }
 }
 

@@ -108,7 +108,7 @@ private:
     bool nullsFirst(common::idx_t keyIdx) const { return !orderByDataInfo->isAscOrder[keyIdx]; }
 
     bool compareFlatKeys(common::idx_t vectorIdxToCompare,
-        const std::vector<common::ValueVector*> keyVectors);
+        const std::vector<common::ValueVector*>& keyVectors);
 
     void compareUnflatKeys(common::idx_t vectorIdxToCompare,
         const std::vector<common::ValueVector*> keyVectors);
@@ -130,6 +130,7 @@ private:
     // Holds the ownership of all temp vectors.
     std::vector<std::unique_ptr<common::ValueVector>> tmpVectors;
     std::vector<std::unique_ptr<common::ValueVector>> boundaryVecs;
+    std::unique_ptr<common::SelectionVector> flatKeySelVector;
 
     std::vector<common::ValueVector*> payloadVecsToScan;
     std::vector<common::ValueVector*> keyVecsToScan;

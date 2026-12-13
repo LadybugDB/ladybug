@@ -267,6 +267,148 @@ TEST_F(ApiTest, MultipleExecutionOfPreparedStatement) {
     ASSERT_EQ(groundTruth, TestHelper::convertResultToString(*result));
 }
 
+static std::unique_ptr<Value> makeStructValue(std::vector<std::pair<std::string, Value>> fields) {
+    std::vector<StructField> structFields;
+    std::vector<std::unique_ptr<Value>> children;
+    for (auto& [name, value] : fields) {
+        structFields.emplace_back(name, value.getDataType().copy());
+        children.push_back(value.copy());
+    }
+    return std::make_unique<Value>(LogicalType::STRUCT(std::move(structFields)),
+        std::move(children));
+}
+
+static std::unordered_map<std::string, std::unique_ptr<Value>> makeParams(std::string name,
+    std::unique_ptr<Value> value) {
+    std::unordered_map<std::string, std::unique_ptr<Value>> params;
+    params[std::move(name)] = std::move(value);
+    return params;
+}
+
+// A cached plan reads a STRUCT parameter's fields by position, so it serves only parameters whose
+// fields have the names it was bound with.
+TEST_F(ApiTest, RepeatedExecuteStructParameterWithOtherFieldNames) {
+    auto structOf = [](std::string name, int64_t value) {
+        return makeStructValue({{std::move(name), Value(value)}});
+    };
+    auto stmt = conn->prepare("RETURN $p.a");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto run = [&](std::unique_ptr<Value> value) {
+        auto result = conn->executeWithParams(stmt.get(), makeParams("p", std::move(value)));
+        return result->isSuccess() ? result->getNext()->toString() : result->getErrorMessage();
+    };
+    ASSERT_EQ(run(structOf("a", 1)), "1\n");
+    ASSERT_EQ(run(structOf("a", 2)), "2\n");
+    // The failed execution leaves no plan to reuse: repeating it fails again.
+    for (auto attempt = 0u; attempt < 2; attempt++) {
+        ASSERT_EQ(run(structOf("b", 3)), "Binder exception: Invalid struct field name: a.");
+    }
+    ASSERT_EQ(run(structOf("a", 4)), "4\n");
+
+    // Field names of a struct inside a struct.
+    auto nestedOf = [&](std::string name) {
+        auto inner = structOf(std::move(name), 6);
+        return makeStructValue({{"s", *inner}});
+    };
+    stmt = conn->prepare("RETURN $p.s.a");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    ASSERT_EQ(run(nestedOf("a")), "6\n");
+    ASSERT_EQ(run(nestedOf("b")), "Binder exception: Invalid struct field name: a.");
+
+    // The same inside a list, and with the statement prepared with a value.
+    auto listOf = [&](std::string name) {
+        std::vector<std::unique_ptr<Value>> rows;
+        rows.push_back(structOf(name, 5));
+        auto type = LogicalType::LIST(rows[0]->getDataType().copy());
+        return std::make_unique<Value>(std::move(type), std::move(rows));
+    };
+    stmt = conn->prepareWithParams("UNWIND $p AS row RETURN row.a", makeParams("p", listOf("a")));
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    ASSERT_EQ(run(listOf("a")), "5\n");
+    ASSERT_EQ(run(listOf("b")), "Binder exception: Invalid struct field name: a.");
+    ASSERT_EQ(run(listOf("a")), "5\n");
+
+    // A write must not store one field's value in the property of another.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, note STRING)")
+            ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {filename: 'a'})")->isSuccess());
+    stmt = conn->prepare("MATCH (n:Doc) SET n.title = $p.title");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto stringStructOf = [](std::string name, std::string value) {
+        return makeStructValue({{std::move(name), Value(LogicalType::STRING(), std::move(value))}});
+    };
+    ASSERT_TRUE(conn->executeWithParams(stmt.get(), makeParams("p", stringStructOf("title", "t")))
+                    ->isSuccess());
+    auto result = conn->executeWithParams(stmt.get(), makeParams("p", stringStructOf("note", "n")));
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_EQ(result->getErrorMessage(), "Binder exception: Invalid struct field name: title.");
+    ASSERT_EQ(std::vector<std::string>{"t|"},
+        TestHelper::convertResultToString(*conn->query("MATCH (n:Doc) RETURN n.title, n.note")));
+}
+
+// A parameter of another type binds the statement again. When that fails, the plan bound for the
+// earlier type must not serve a repeat of the failed execution.
+TEST_F(ApiTest, RepeatedExecuteAfterFailedRebind) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, count INT32, note STRING)")
+            ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {filename: 'a'})")->isSuccess());
+    auto stmt = conn->prepare("MATCH (n:Doc) SET n.count = $c");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    ASSERT_TRUE(
+        conn->executeWithParams(stmt.get(), makeParams("c", std::make_unique<Value>((int64_t)5)))
+            ->isSuccess());
+    for (auto attempt = 0u; attempt < 2; attempt++) {
+        auto result = conn->executeWithParams(stmt.get(),
+            makeParams("c", std::make_unique<Value>(LogicalType::STRING(), std::string("str"))));
+        ASSERT_FALSE(result->isSuccess()) << "attempt " << attempt;
+        ASSERT_EQ(result->getErrorMessage(),
+            "Binder exception: Expression $c has data type STRING but expected INT32. Implicit "
+            "cast is not supported.");
+    }
+    ASSERT_EQ(std::vector<std::string>{"5"},
+        TestHelper::convertResultToString(*conn->query("MATCH (n:Doc) RETURN n.count")));
+    ASSERT_TRUE(
+        conn->executeWithParams(stmt.get(), makeParams("c", std::make_unique<Value>((int64_t)7)))
+            ->isSuccess());
+    ASSERT_EQ(std::vector<std::string>{"7"},
+        TestHelper::convertResultToString(*conn->query("MATCH (n:Doc) RETURN n.count")));
+
+    // An execution that fails on a missing parameter has already stored the others.
+    stmt = conn->prepare("MATCH (n:Doc) SET n.count = $c, n.note = $t");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto strValue = [] {
+        return std::make_unique<Value>(LogicalType::STRING(), std::string("str"));
+    };
+    auto bothParams = [&](std::unique_ptr<Value> c) {
+        auto params = makeParams("c", std::move(c));
+        params["t"] = strValue();
+        return params;
+    };
+    ASSERT_TRUE(conn->executeWithParams(stmt.get(), bothParams(std::make_unique<Value>((int64_t)8)))
+                    ->isSuccess());
+    auto result = conn->executeWithParams(stmt.get(), makeParams("c", strValue()));
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_EQ(result->getErrorMessage(), "Parameter t not found.");
+    result = conn->executeWithParams(stmt.get(), bothParams(strValue()));
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_EQ(result->getErrorMessage(),
+        "Binder exception: Expression $c has data type STRING but expected INT32. Implicit cast "
+        "is not supported.");
+    ASSERT_EQ(std::vector<std::string>{"8"},
+        TestHelper::convertResultToString(*conn->query("MATCH (n:Doc) RETURN n.count")));
+}
+
+TEST_F(ApiTest, SetParameterStructWithOtherFieldNames) {
+    auto stmt = conn->prepareWithParams("RETURN $p.a",
+        makeParams("p", makeStructValue({{"a", Value((int64_t)1)}})));
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    stmt->setParameter("p", *makeStructValue({{"a", Value((int64_t)2)}}));
+    EXPECT_THROW(stmt->setParameter("p", *makeStructValue({{"b", Value((int64_t)3)}})),
+        lbug::common::Exception);
+}
+
 TEST_F(ApiTest, RepeatedExecutePreparedSetseedReseeds) {
     auto seed = conn->prepare("RETURN setseed(0.2)");
     ASSERT_TRUE(seed->isSuccess()) << seed->getErrorMessage();
