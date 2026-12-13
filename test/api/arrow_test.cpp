@@ -1,5 +1,6 @@
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "api_test/api_test.h"
@@ -8,6 +9,7 @@
 #include "common/arrow/arrow_row_batch.h"
 #include "common/arrow/arrow_schema_metadata.h"
 #include "common/exception/runtime.h"
+#include "common/types/interval_t.h"
 #include "common/types/types.h"
 #include "common/vector/value_vector.h"
 #include "main/query_result/arrow_query_result.h"
@@ -480,6 +482,35 @@ TEST(ArrowConverterTest, scansIntegerBackedSnowflakeDecimalMetadataIntoDecimalSt
     ASSERT_EQ(outputVector.getValue<int32_t>(3), 10000);
     array.release(&array);
     schema.release(&schema);
+}
+
+// Arrow durations in seconds and milliseconds are scaled up to INTERVAL microseconds.
+TEST(ArrowConverterTest, durationImportRejectsOverflow) {
+    for (auto [format, scale] :
+        {std::pair{"tDs", Interval::MICROS_PER_SEC}, std::pair{"tDm", Interval::MICROS_PER_MSEC}}) {
+        ArrowSchema schema{};
+        createSchema<int64_t>(&schema, "duration");
+        schema.format = format;
+        const int64_t max = INT64_MAX / scale;
+        ArrowArray array{};
+        createInt64Array(&array, {max, -max});
+        ValueVector outputVector{LogicalType::INTERVAL()};
+        ArrowConverter::fromArrowArray(&schema, &array, outputVector);
+        ASSERT_EQ(outputVector.getValue<interval_t>(0).micros, max * scale);
+        ASSERT_EQ(outputVector.getValue<interval_t>(1).micros, -max * scale);
+        array.release(&array);
+        for (auto value : {max + 1, -max - 1}) {
+            createInt64Array(&array, {value});
+            try {
+                ArrowConverter::fromArrowArray(&schema, &array, outputVector);
+                FAIL() << format << " " << value;
+            } catch (const Exception& e) {
+                ASSERT_STREQ(e.what(), "Overflow exception: Interval value is out of range");
+            }
+            array.release(&array);
+        }
+        schema.release(&schema);
+    }
 }
 
 TEST_F(ArrowTest, resultToArrow) {
