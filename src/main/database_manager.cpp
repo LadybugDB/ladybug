@@ -220,7 +220,8 @@ void DatabaseManager::createGraph(const std::string& graphName,
                          storage::StorageUtils::getGraphPath(dbPath, graphName);
     auto storageManager = std::make_unique<storage::StorageManager>(graphPath, false, false,
         *memoryManager, false, clientContext->getDBConfig()->enableDefaultHashIndex,
-        common::VirtualFileSystem::GetUnsafe(*clientContext));
+        common::VirtualFileSystem::GetUnsafe(*clientContext),
+        clientContext->getDBConfig()->enableInMemoryHashIndex);
     storageManager->initDataFileHandle(common::VirtualFileSystem::GetUnsafe(*clientContext),
         clientContext);
     catalog->setStorageManager(std::move(storageManager));
@@ -420,9 +421,10 @@ bool DatabaseManager::loadGraph(main::ClientContext* clientContext,
         return false;
     }
 
-    auto storageManager = std::make_unique<storage::StorageManager>(graphPath,
-        clientContext->getDBConfig()->readOnly, false, *memoryManager, false,
-        clientContext->getDBConfig()->enableDefaultHashIndex, vfs);
+    auto storageManager =
+        std::make_unique<storage::StorageManager>(graphPath, clientContext->getDBConfig()->readOnly,
+            false, *memoryManager, false, clientContext->getDBConfig()->enableDefaultHashIndex, vfs,
+            clientContext->getDBConfig()->enableInMemoryHashIndex);
     storageManager->initDataFileHandle(vfs, clientContext);
     storage::WALReplayer walReplayer{*clientContext};
     auto recoveryState = walReplayer.prepareGraphCheckpoint(*storageManager, checkpointBundle,

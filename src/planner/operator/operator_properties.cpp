@@ -5,6 +5,7 @@
 #include "planner/operator/logical_accumulate.h"
 #include "planner/operator/logical_aggregate.h"
 #include "planner/operator/logical_cross_product.h"
+#include "planner/operator/logical_distinct.h"
 #include "planner/operator/logical_hash_join.h"
 #include "planner/operator/logical_order_by.h"
 #include "planner/operator/logical_table_function_call.h"
@@ -82,6 +83,33 @@ bool buildMasksRecursiveExtendOnKey(const LogicalOperator& buildRoot,
             }
         }
         cur = cur->getNumChildren() == 1 ? cur->getChild(0).get() : nullptr;
+    }
+    return false;
+}
+
+// True when `op` is a unary operator that preserves row uniqueness from child 0 on a
+// multiplicity-1 linear chain (used by both isUniqueKeyPreservingSubtree and
+// isGroupedUniquelyOnNode).
+bool preservesUnaryRowUniqueness(const LogicalOperator& op) {
+    // Only unary operators can form a linear uniqueness-preserving chain. Checking this before
+    // trait lookup also avoids running 1:1 join analysis on binary joins during planning.
+    if (op.getNumChildren() != 1) {
+        return false;
+    }
+    const auto type = op.getOperatorType();
+    // MULTIPLICITY_REDUCER is AT_LEAST_ONE in general, but on a linear chain above a unique
+    // source (multiplicity 1), it cannot introduce duplicates.
+    if (type == LogicalOperatorType::MULTIPLICITY_REDUCER) {
+        return true;
+    }
+    switch (analyzeOperator(op).child0Cardinality) {
+    case RowCardinalityEffect::EXACT_ONE:
+    case RowCardinalityEffect::AT_MOST_ONE:
+        return true;
+    case RowCardinalityEffect::AT_LEAST_ONE:
+    case RowCardinalityEffect::ZERO_OR_MORE:
+    case RowCardinalityEffect::GLOBAL:
+        return false;
     }
     return false;
 }
@@ -366,11 +394,6 @@ bool isUniqueKeyPreservingSubtree(const LogicalOperator& op, const Expression* r
         if (type == LogicalOperatorType::INDEX_LOOK_UP && requiredNodeID == nullptr) {
             return true;
         }
-        // Only unary operators can form a linear uniqueness-preserving chain. Checking this before
-        // trait lookup also avoids running 1:1 join analysis on binary joins during planning.
-        if (cur->getNumChildren() != 1) {
-            return false;
-        }
         // When `requiredNodeID` is null (DISTINCT elimination), stop at QUERY_PRIMARY_KEY_LOOKUP:
         // a lookup binds a second node from a key expression that can repeat across input rows,
         // even when the underlying scan is unique. When `requiredNodeID` is specified, the scan
@@ -378,18 +401,34 @@ bool isUniqueKeyPreservingSubtree(const LogicalOperator& op, const Expression* r
         if (requiredNodeID == nullptr && type == LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP) {
             return false;
         }
-        const auto traits = getStaticOperatorTraits(type);
-        RowCardinalityEffect card = traits.child0Cardinality;
-        if (type == LogicalOperatorType::ACCUMULATE) {
-            const auto& acc = cur->constCast<LogicalAccumulate>();
-            card = isOptionalAccumulate(acc.getAccumulateType()) ? RowCardinalityEffect::GLOBAL :
-                                                                   RowCardinalityEffect::EXACT_ONE;
+        if (!preservesUnaryRowUniqueness(*cur)) {
+            return false;
         }
-        const bool neverDuplicates =
-            card == RowCardinalityEffect::EXACT_ONE || card == RowCardinalityEffect::AT_MOST_ONE;
-        // MULTIPLICITY_REDUCER is AT_LEAST_ONE in general, but on a linear chain rooted at a
-        // unique node scan (multiplicity 1), it cannot introduce duplicates.
-        if (!neverDuplicates && type != LogicalOperatorType::MULTIPLICITY_REDUCER) {
+        cur = cur->getChild(0).get();
+    }
+    return false;
+}
+
+bool isGroupedUniquelyOnNode(const LogicalOperator& op, const PropertyExpression& nodeID) {
+    const LogicalOperator* cur = &op;
+    while (cur != nullptr) {
+        const auto type = cur->getOperatorType();
+        if (type == LogicalOperatorType::DISTINCT || type == LogicalOperatorType::AGGREGATE) {
+            const auto keys = type == LogicalOperatorType::DISTINCT ?
+                                  cur->constCast<LogicalDistinct>().getKeys() :
+                                  cur->constCast<LogicalAggregate>().getKeys();
+            auto hasNodeID = false;
+            for (const auto& key : keys) {
+                if (key->expressionType != ExpressionType::PROPERTY ||
+                    key->constCast<PropertyExpression>().getVariableName() !=
+                        nodeID.getVariableName()) {
+                    return false;
+                }
+                hasNodeID |= key->getUniqueName() == nodeID.getUniqueName();
+            }
+            return hasNodeID;
+        }
+        if (!preservesUnaryRowUniqueness(*cur)) {
             return false;
         }
         cur = cur->getChild(0).get();

@@ -39,7 +39,7 @@ class LBUG_API StorageManager {
 public:
     StorageManager(const std::string& databasePath, bool readOnly, bool enableChecksums,
         MemoryManager& memoryManager, bool enableCompression, bool enableDefaultHashIndex,
-        common::VirtualFileSystem* vfs);
+        common::VirtualFileSystem* vfs, bool enableInMemoryHashIndex = true);
     ~StorageManager();
 
     Table* getTable(common::table_id_t tableID);
@@ -91,6 +91,11 @@ public:
     bool isInMemory() const { return inMemory; }
     bool defaultHashIndexEnabled() const { return enableDefaultHashIndex; }
     void setDefaultHashIndexEnabled(bool enabled) { enableDefaultHashIndex = enabled; }
+    bool inMemoryHashIndexEnabled() const {
+        return enableInMemoryHashIndex.load(std::memory_order_acquire);
+    }
+    void setInMemoryHashIndexEnabled(bool enabled);
+    bool evictInMemPKIndexes();
 
     std::optional<PlannerTableStats> getCachedPlannerTableStats(common::table_id_t tableID) const;
     void setCachedPlannerTableStats(PlannerTableStats stats);
@@ -173,6 +178,8 @@ private:
     std::unordered_map<common::table_id_t, PlannerTableStats> plannerStatsCache;
     std::unordered_map<common::table_id_t, std::string> tableNameCache;
     common::VirtualFileSystem* vfs_; // non-owning, owned by Database
+    std::atomic<bool> enableInMemoryHashIndex{true};
+    uint64_t bmEvictCallbackID = 0;
 };
 
 } // namespace storage

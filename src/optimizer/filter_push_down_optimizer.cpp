@@ -1188,8 +1188,7 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         auto key = isConstantExpression(rhs) ?
                        IndexKeyUtil::castToKeyType(rhs, property->getDataType()) :
                        nullptr;
-        if (!isColumnarNodeTable(table) && table->tryGetPrimaryKeyIndex() != nullptr &&
-            key != nullptr) {
+        if (!isColumnarNodeTable(table) && table->hasUsablePrimaryKeyIndex() && key != nullptr) {
             auto extraInfo = std::make_unique<PrimaryKeyScanInfo>(key);
             scan.setScanType(LogicalScanNodeTableType::PRIMARY_KEY_SCAN);
             scan.setExtraInfo(std::move(extraInfo));
@@ -1202,9 +1201,10 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         auto* table = getResolvedTable(tableIDs[0]);
         auto* pkIndex = table->tryGetPrimaryKeyIndex();
         std::shared_ptr<Expression> primaryKeyList = nullptr;
-        if (pkIndex != nullptr && !isColumnarNodeTable(table)) {
-            const auto isHashIndex = pkIndex->getIndexInfo().indexType !=
-                                     storage::ArtPrimaryKeyIndex::getIndexType().typeName;
+        if ((pkIndex != nullptr || table->canUseInMemPKIndex()) && !isColumnarNodeTable(table)) {
+            const auto isHashIndex =
+                pkIndex == nullptr || pkIndex->getIndexInfo().indexType !=
+                                          storage::ArtPrimaryKeyIndex::getIndexType().typeName;
             primaryKeyList = popInListComparison(predicateSet, *nodeID,
                 [&](const PropertyExpression& property, const Expression& list) {
                     if (!property.isPrimaryKey(tableIDs[0])) {
@@ -1354,8 +1354,26 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::appendFilters(
     if (predicates.empty()) {
         return child;
     }
-    auto root = child;
+    // The first predicate becomes the innermost filter and runs first. Non-throwing
+    // predicates (e.g. `t.x <> 0`) run before fallible ones (e.g. `10 / t.x > 1`):
+    // splitting an AND into separate FILTERs loses row-level short-circuiting, so a
+    // fallible predicate ordered before its guard throws on rows the guard would have
+    // removed. Insertion order is preserved within each group.
+    const auto& schema = *child->getSchema();
+    expression_vector safe;
+    expression_vector fallible;
     for (auto& p : predicates) {
+        if (isNonThrowingInSchema(*p, schema)) {
+            safe.push_back(p);
+        } else {
+            fallible.push_back(p);
+        }
+    }
+    auto root = child;
+    for (auto& p : safe) {
+        root = appendFilter(p, root);
+    }
+    for (auto& p : fallible) {
         root = appendFilter(p, root);
     }
     return root;
@@ -1366,13 +1384,21 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::appendFiltersStatsAwar
     if (predicates.empty() || cardinalityEstimator == nullptr) {
         return appendFilters(predicates, std::move(child));
     }
+    // Like appendFilters, non-throwing predicates run before fallible ones (the AND
+    // split loses short-circuiting, and both the input order and the estimates can
+    // differ across platforms/compilers); selectivity decides within each group.
+    const auto& schema = *child->getSchema();
     auto root = child;
     while (!predicates.empty()) {
         auto bestIdx = 0u;
+        auto bestFallible = !isNonThrowingInSchema(*predicates[bestIdx], schema);
         auto bestCardinality = cardinalityEstimator->estimateFilter(*root, *predicates[bestIdx]);
         for (auto i = 1u; i < predicates.size(); ++i) {
+            const auto fallible = !isNonThrowingInSchema(*predicates[i], schema);
             const auto cardinality = cardinalityEstimator->estimateFilter(*root, *predicates[i]);
-            if (cardinality < bestCardinality) {
+            if (fallible < bestFallible ||
+                (fallible == bestFallible && cardinality < bestCardinality)) {
+                bestFallible = fallible;
                 bestCardinality = cardinality;
                 bestIdx = i;
             }

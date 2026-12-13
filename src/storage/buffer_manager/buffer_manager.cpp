@@ -469,6 +469,9 @@ bool BufferManager::reserve(uint64_t sizeToReserve) {
                 }
             }
             if (memoryClaimed == 0 && needMoreMemory()) {
+                if (evictRegisteredCaches()) {
+                    continue;
+                }
                 if (failedCount++ < 2) {
                     // If we failed to find any memory to free, try waiting briefly for other
                     // threads to stop using memory
@@ -645,6 +648,33 @@ void BufferManager::resetSpiller(std::string spillPath) {
 }
 
 BufferManager::~BufferManager() = default;
+
+uint64_t BufferManager::registerEvictCallback(std::function<bool()> callback) {
+    std::unique_lock lck{evictCallbacksMtx};
+    const auto id = nextEvictCallbackID++;
+    evictCallbacks.emplace_back(id, std::move(callback));
+    return id;
+}
+
+void BufferManager::unregisterEvictCallback(uint64_t callbackID) {
+    std::unique_lock lck{evictCallbacksMtx};
+    std::erase_if(evictCallbacks,
+        [callbackID](const auto& entry) { return entry.first == callbackID; });
+}
+
+bool BufferManager::evictRegisteredCaches() {
+    std::shared_lock lck{evictCallbacksMtx, std::try_to_lock};
+    if (!lck.owns_lock() || evictCallbacks.empty()) {
+        return false;
+    }
+    bool freedAny = false;
+    for (const auto& [_, cb] : evictCallbacks) {
+        if (cb()) {
+            freedAny = true;
+        }
+    }
+    return freedAny;
+}
 
 } // namespace storage
 } // namespace lbug

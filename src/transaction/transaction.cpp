@@ -7,6 +7,7 @@
 #include "main/database.h"
 #include "main/database_manager.h"
 #include "main/db_config.h"
+#include "storage/index/in_mem_pk_hash_index.h"
 #include "storage/local_storage/local_node_table.h"
 #include "storage/local_storage/local_storage.h"
 #include "storage/storage_manager.h"
@@ -79,6 +80,7 @@ void Transaction::writeCommitToWAL(storage::WAL* wal, uint64_t& walCommitSequenc
 }
 
 void Transaction::publishCommit() {
+    clearPrivateInMemPKIndexes();
     if (commitTS == common::INVALID_TRANSACTION) {
         throw common::RuntimeException{"Cannot publish commit with an invalid commit timestamp."};
     }
@@ -122,6 +124,7 @@ void Transaction::publishCommit() {
 }
 
 void Transaction::rollback(storage::WAL*) {
+    clearPrivateInMemPKIndexes();
     // Rolling back the local storage will free + evict all optimistically-allocated pages
     // Since the undo buffer may do some scanning (e.g. to delete inserted keys from the hash index)
     // this must be rolled back first
@@ -353,6 +356,73 @@ Transaction* Transaction::Get(const main::ClientContext& context) {
 bool Transaction::hasCatalogChanges() const {
     std::lock_guard lck{changedCatalogsMutex};
     return !changedCatalogs.empty();
+}
+
+void Transaction::markUncommittedNodeCopy(const storage::NodeTable* table) const {
+    if (table == nullptr || isDummy()) {
+        return;
+    }
+    std::lock_guard lck{inMemPKCacheMtx};
+    uncommittedCopyNodeTables.insert(table);
+    privateInMemPKIndexes.erase(table);
+    failedInMemPKBuildTables.erase(table);
+}
+
+bool Transaction::hasUncommittedNodeCopy(const storage::NodeTable* table) const {
+    if (table == nullptr || isDummy()) {
+        return false;
+    }
+    std::lock_guard lck{inMemPKCacheMtx};
+    return uncommittedCopyNodeTables.contains(table);
+}
+
+void Transaction::markInMemPKBuildFailed(const storage::NodeTable* table) const {
+    if (table == nullptr || isDummy()) {
+        return;
+    }
+    std::lock_guard lck{inMemPKCacheMtx};
+    failedInMemPKBuildTables.insert(table);
+}
+
+bool Transaction::hasInMemPKBuildFailed(const storage::NodeTable* table) const {
+    if (table == nullptr || isDummy()) {
+        return false;
+    }
+    std::lock_guard lck{inMemPKCacheMtx};
+    return failedInMemPKBuildTables.contains(table);
+}
+
+std::shared_ptr<storage::InMemPKHashIndex> Transaction::getPrivateInMemPKIndex(
+    const storage::NodeTable* table) const {
+    if (table == nullptr || isDummy()) {
+        return nullptr;
+    }
+    std::lock_guard lck{inMemPKCacheMtx};
+    const auto it = privateInMemPKIndexes.find(table);
+    if (it != privateInMemPKIndexes.end()) {
+        return it->second;
+    }
+    return nullptr;
+}
+
+void Transaction::setPrivateInMemPKIndex(const storage::NodeTable* table,
+    std::shared_ptr<storage::InMemPKHashIndex> index) const {
+    if (table == nullptr || isDummy()) {
+        return;
+    }
+    std::lock_guard lck{inMemPKCacheMtx};
+    if (index == nullptr) {
+        privateInMemPKIndexes.erase(table);
+    } else {
+        privateInMemPKIndexes[table] = std::move(index);
+    }
+}
+
+void Transaction::clearPrivateInMemPKIndexes() const {
+    std::lock_guard lck{inMemPKCacheMtx};
+    privateInMemPKIndexes.clear();
+    uncommittedCopyNodeTables.clear();
+    failedInMemPKBuildTables.clear();
 }
 
 Transaction DUMMY_TRANSACTION = Transaction(TransactionType::DUMMY);
