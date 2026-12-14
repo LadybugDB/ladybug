@@ -485,5 +485,97 @@ TEST_F(ArtMVCCAndCacheTest, IndexIsExtensionAndInMemHashIndexDeleteKeyNumEntries
     EXPECT_EQ(hashIndex.getIndexHeader().numEntries, 0u);
 }
 
+TEST_F(ArtMVCCAndCacheTest, SecondaryArtPagedRangeScanHonorsLimitWithoutFullMaterialization) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE R(id INT64 PRIMARY KEY, score INT64);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX r_score FOR (r:R) ON (r.score);")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(0, 499) AS i CREATE (:R {id: i, score: i});")->isSuccess());
+    // Move the first 100 rows out of [0, 500) so their old ART entries are stale and must be
+    // skipped incrementally across pages before collecting the next 10 live rows.
+    ASSERT_TRUE(
+        conn->query("MATCH (r:R) WHERE r.id < 100 SET r.score = 10000 + r.id;")->isSuccess());
+
+    auto* ctx = getClientContext(*conn);
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+    auto* txn = Transaction::Get(*ctx);
+    const auto tableID = catalog::Catalog::Get(*ctx)->getTableCatalogEntry(txn, "R")->getTableID();
+    auto& table = StorageManager::Get(*ctx)->getTable(tableID)->cast<NodeTable>();
+    auto& artIndex = table.getIndex("r_score").value()->cast<ArtPrimaryKeyIndex>();
+    auto* mm = MemoryManager::Get(*ctx);
+
+    ValueVector loVec(LogicalType::INT64(), mm);
+    loVec.state = DataChunkState::getSingleValueDataChunkState();
+    loVec.setValue<int64_t>(0, 0);
+    ValueVector hiVec(LogicalType::INT64(), mm);
+    hiVec.state = DataChunkState::getSingleValueDataChunkState();
+    hiVec.setValue<int64_t>(0, 500);
+
+    // lookupIndexRange with maxResults=10 returns exact rows 100..109 in index order.
+    std::vector<offset_t> results;
+    ASSERT_TRUE(
+        table.lookupIndexRange(txn, "r_score", &loVec, 0, true, &hiVec, 0, false, 10, results));
+    ASSERT_EQ(results.size(), 10u);
+    for (idx_t i = 0; i < 10; ++i) {
+        EXPECT_EQ(results[i], static_cast<offset_t>(100 + i));
+    }
+
+    // Verify scanPrimaryKeyRangePaged stops early instead of materializing all 500 candidates.
+    idx_t candidatesVisited = 0;
+    idx_t verifiedCount = 0;
+    artIndex.scanPrimaryKeyRangePaged(
+        &loVec, 0, true, &hiVec, 0, false, 64, [&](offset_t) { return true; },
+        [&](std::vector<offset_t>& page) {
+            candidatesVisited += page.size();
+            for (const auto offset : page) {
+                if (offset >= 100) {
+                    ++verifiedCount;
+                }
+            }
+            return verifiedCount < 10;
+        });
+    EXPECT_GE(verifiedCount, 10u);
+    EXPECT_LT(candidatesVisited, 200u);
+    ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+}
+
+TEST_F(ArtMVCCAndCacheTest, RetiredScanEntriesAreReclaimedAndBounded) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE RS(id INT64 PRIMARY KEY);")->isSuccess());
+    auto* ctx = getClientContext(*conn);
+    std::unique_ptr<catalog::TableCatalogEntry> protoEntry;
+    {
+        ASSERT_TRUE(conn->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+        auto* txn = Transaction::Get(*ctx);
+        protoEntry = catalog::Catalog::Get(*ctx)->getTableCatalogEntry(txn, "RS")->copy();
+        ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+    }
+
+    int token = 0;
+    // With no active reader pinning the horizon, retired entries are reclaimed immediately.
+    for (int i = 0; i < 20; ++i) {
+        database->bumpGlobalCatalogPlanVersion();
+        auto* retained = database->retainPartitionedScanEntry(protoEntry->copy(), &token);
+        ASSERT_NE(retained, nullptr);
+    }
+    EXPECT_EQ(database->getRetiredScanEntryCount(), 0u);
+
+    // With an open reader pinning the snapshot horizon, retired entries stay bounded.
+    auto reader = std::make_unique<Connection>(database.get());
+    ASSERT_TRUE(reader->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+    for (int i = 0; i < 400; ++i) {
+        database->bumpGlobalCatalogPlanVersion();
+        auto* retained = database->retainPartitionedScanEntry(protoEntry->copy(), &token);
+        ASSERT_NE(retained, nullptr);
+    }
+    EXPECT_GT(database->getRetiredScanEntryCount(), 0u);
+    EXPECT_LE(database->getRetiredScanEntryCount(), 256u);
+
+    // Once the pinning reader finishes, the next retain reclaims all retired entries.
+    ASSERT_TRUE(reader->query("COMMIT;")->isSuccess());
+    database->bumpGlobalCatalogPlanVersion();
+    ASSERT_NE(database->retainPartitionedScanEntry(protoEntry->copy(), &token), nullptr);
+    EXPECT_EQ(database->getRetiredScanEntryCount(), 0u);
+}
+
 } // namespace testing
 } // namespace lbug
