@@ -818,8 +818,7 @@ void RelTable::pushInsertInfo(const Transaction* transaction, RelDataDirection d
     getDirectedTableData(direction)->pushInsertInfo(transaction, nodeGroup, numRows_, source);
 }
 
-void RelTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntry,
-    LocalTable* localTable) {
+void RelTable::commit(main::ClientContext* context, TableCatalogEntry*, LocalTable* localTable) {
     auto& localRelTable = localTable->cast<LocalRelTable>();
     if (localRelTable.isEmpty()) {
         localTable->clear(*MemoryManager::Get(*context));
@@ -829,22 +828,20 @@ void RelTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntr
     updateRelOffsets(localRelTable);
     // For both forward and backward directions, re-org local storage into compact CSR node groups.
     auto& localNodeGroup = localRelTable.getLocalNodeGroup();
-    // Scan from local node group and write to WAL.
-    std::vector<column_id_t> columnIDsToScan;
-    for (auto i = 0u; i < localRelTable.getNumColumns(); i++) {
-        columnIDsToScan.push_back(i);
-    }
 
+    const auto numStorageCols = localRelTable.getNumColumns() - 1;
     std::vector<column_id_t> columnIDsToCommit;
-    columnIDsToCommit.push_back(0); // NBR column.
-    for (auto& property : tableEntry->getProperties()) {
-        auto columnID = tableEntry->getColumnID(property.getName());
-        columnIDsToCommit.push_back(columnID);
+    columnIDsToCommit.reserve(numStorageCols);
+    for (column_id_t colID = 0; colID < numStorageCols; ++colID) {
+        columnIDsToCommit.push_back(colID);
     }
     // commit rel table data
     auto transaction = transaction::Transaction::Get(*context);
     // After this, each list's rows are exactly its live rows, which the loop below commits.
     localRelTable.removeDeletedRows();
+    // Remap any uncommitted endpoint node offsets (>= MAX_NUM_ROWS_IN_TABLE) to the committed
+    // offsets assigned by NodeTable::commit() earlier in LocalStorage::commit().
+    remapLocalNodeOffsets(*transaction->getLocalStorage(), localRelTable);
     for (auto& relData : directedRelData) {
         const auto direction = relData->getDirection();
         const auto columnToSkip = (direction == RelDataDirection::FWD) ?
@@ -864,6 +861,18 @@ void RelTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntr
 
     localRelTable.clear(*MemoryManager::Get(*context));
     bumpCommittedChangeEpoch();
+}
+
+void RelTable::remapLocalNodeOffsets(const LocalStorage& localStorage,
+    LocalRelTable& localRelTable) const {
+    const auto& ownerCatalogName = getOwnerCatalogName();
+    localRelTable.remapNodeOffsets(
+        [&](offset_t offset) {
+            return localStorage.remapCommittedNodeOffset(ownerCatalogName, fromNodeTableID, offset);
+        },
+        [&](offset_t offset) {
+            return localStorage.remapCommittedNodeOffset(ownerCatalogName, toNodeTableID, offset);
+        });
 }
 
 void RelTable::reclaimStorage(PageAllocator& pageAllocator) const {

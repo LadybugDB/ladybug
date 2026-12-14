@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <mutex>
 
+#include "roaring.hh"
 #include <bit>
 
 namespace lbug {
@@ -126,6 +128,10 @@ struct BitmapSemiMask::Bits {
 
     std::array<std::atomic<chunk_ptr_t*>, NUM_TABLES> tables{};
     std::atomic<uint64_t> numMasked{0};
+    // Lazy 64-bit overflow bitmap for disjoint uncommitted node offsets (>= MAX_NUM_ROWS_IN_TABLE)
+    // masked into a 32-bit semi-mask; stays null on committed-only queries.
+    std::mutex overflowMtx;
+    std::unique_ptr<roaring::Roaring64Map> overflowRoaring;
 };
 
 BitmapSemiMask::BitmapSemiMask(offset_t maxOffset)
@@ -134,6 +140,14 @@ BitmapSemiMask::BitmapSemiMask(offset_t maxOffset)
 void BitmapSemiMask::maskMany(std::span<const offset_t> nodeOffsets) {
     uint64_t numNewlyMasked = 0;
     for (const auto offset : nodeOffsets) {
+        if (offset >= NUM_OFFSETS) {
+            std::lock_guard lock{bits->overflowMtx};
+            if (!bits->overflowRoaring) {
+                bits->overflowRoaring = std::make_unique<roaring::Roaring64Map>();
+            }
+            bits->overflowRoaring->add(offset);
+            continue;
+        }
         auto& word = bits->getOrCreateWord(static_cast<uint32_t>(offset));
         const auto bit = uint64_t{1} << (offset % 64);
         // A node that is masked already costs a read, which leaves the word's cache line with
@@ -146,6 +160,9 @@ void BitmapSemiMask::maskMany(std::span<const offset_t> nodeOffsets) {
 }
 
 void BitmapSemiMask::maskRange(offset_t startNodeOffset, offset_t endNodeOffset) {
+    if (startNodeOffset >= endNodeOffset) {
+        return;
+    }
     uint64_t numNewlyMasked = 0;
     const auto end = std::min(endNodeOffset, NUM_OFFSETS);
     for (auto offset = startNodeOffset; offset < end;) {
@@ -158,29 +175,56 @@ void BitmapSemiMask::maskRange(offset_t startNodeOffset, offset_t endNodeOffset)
         offset += numBits;
     }
     bits->numMasked.fetch_add(numNewlyMasked, std::memory_order_relaxed);
+    if (endNodeOffset > NUM_OFFSETS) {
+        std::lock_guard lock{bits->overflowMtx};
+        if (!bits->overflowRoaring) {
+            bits->overflowRoaring = std::make_unique<roaring::Roaring64Map>();
+        }
+        bits->overflowRoaring->addRange(std::max(startNodeOffset, NUM_OFFSETS), endNodeOffset);
+    }
 }
 
 bool BitmapSemiMask::isMasked(offset_t startNodeOffset) {
-    return bits->isMasked(static_cast<uint32_t>(startNodeOffset));
+    if (startNodeOffset < NUM_OFFSETS) {
+        return bits->isMasked(static_cast<uint32_t>(startNodeOffset));
+    }
+    return bits->overflowRoaring != nullptr && bits->overflowRoaring->contains(startNodeOffset);
 }
 
 sel_t BitmapSemiMask::selectMasked(table_id_t tableID, const nodeID_t* nodeIDs,
     std::span<const sel_t> positions, sel_t* selected) const {
-    return selectPositions(tableID, nodeIDs, positions, selected,
-        [&](offset_t offset) { return bits->isMasked(static_cast<uint32_t>(offset)); });
+    return selectPositions(tableID, nodeIDs, positions, selected, [&](offset_t offset) {
+        if (offset < NUM_OFFSETS) {
+            return bits->isMasked(static_cast<uint32_t>(offset));
+        }
+        return bits->overflowRoaring != nullptr && bits->overflowRoaring->contains(offset);
+    });
 }
 
 uint64_t BitmapSemiMask::getNumMaskedNodes() const {
-    return bits->numMasked.load(std::memory_order_relaxed);
+    return bits->numMasked.load(std::memory_order_relaxed) +
+           (bits->overflowRoaring != nullptr ? bits->overflowRoaring->cardinality() : 0);
 }
 
 offset_vec_t BitmapSemiMask::collectMaskedNodes(uint64_t size) const {
     offset_vec_t result;
     result.reserve(size);
+    if (size == 0) {
+        return result;
+    }
     bits->forEachMasked(0, NUM_OFFSETS, [&](offset_t offset) {
         result.push_back(offset);
         return result.size() != size;
     });
+    if (result.size() < size && bits->overflowRoaring != nullptr) {
+        for (auto ovIt = bits->overflowRoaring->begin(); ovIt != bits->overflowRoaring->end();
+             ++ovIt) {
+            result.push_back(*ovIt);
+            if (result.size() == size) {
+                break;
+            }
+        }
+    }
     return result;
 }
 

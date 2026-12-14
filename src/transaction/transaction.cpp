@@ -166,30 +166,24 @@ void Transaction::runCallbacks(bool committed) {
     rollbackCallbacks.clear();
 }
 
-bool Transaction::isUnCommitted(const storage::Table& table, common::offset_t nodeOffset) const {
-    return localStorage && localStorage->getLocalTable(table) &&
-           nodeOffset >= getMinUncommittedNodeOffset(table);
+bool Transaction::isUnCommitted(const storage::Table&, common::offset_t nodeOffset) const {
+    return nodeOffset != common::INVALID_OFFSET &&
+           nodeOffset >= common::StorageConstants::MAX_NUM_ROWS_IN_TABLE;
 }
 
-bool Transaction::isUnCommitted(common::table_id_t tableID, common::offset_t nodeOffset) const {
-    return localStorage && localStorage->getLocalTable(tableID) &&
-           nodeOffset >= getMinUncommittedNodeOffset(tableID);
+bool Transaction::isUnCommitted(common::table_id_t, common::offset_t nodeOffset) const {
+    return nodeOffset != common::INVALID_OFFSET &&
+           nodeOffset >= common::StorageConstants::MAX_NUM_ROWS_IN_TABLE;
 }
 
 std::optional<common::row_idx_t> Transaction::tryGetLocalRowIdx(const storage::Table& table,
     common::offset_t nodeOffset) const {
-    if (!localStorage) {
+    if (nodeOffset == common::INVALID_OFFSET ||
+        nodeOffset < common::StorageConstants::MAX_NUM_ROWS_IN_TABLE || !localStorage ||
+        !localStorage->getLocalTable(table)) {
         return std::nullopt;
     }
-    auto* localTable = localStorage->getLocalTable(table);
-    if (!localTable) {
-        return std::nullopt;
-    }
-    const auto startOffset = localTable->cast<storage::LocalNodeTable>().getStartOffset();
-    if (nodeOffset < startOffset) {
-        return std::nullopt;
-    }
-    return nodeOffset - startOffset;
+    return nodeOffset - common::StorageConstants::MAX_NUM_ROWS_IN_TABLE;
 }
 
 void Transaction::pushCreateDropCatalogEntry(CatalogSet& catalogSet, CatalogEntry& catalogEntry,
@@ -329,20 +323,12 @@ storage::RelRowLookupCache* Transaction::getRelRowLookupCache() {
     return relRowLookupCache.get();
 }
 
-common::offset_t Transaction::getMinUncommittedNodeOffset(const storage::Table& table) const {
-    if (localStorage && localStorage->getLocalTable(table)) {
-        return localStorage->getLocalTable(table)->cast<storage::LocalNodeTable>().getStartOffset();
-    }
-    return 0;
+common::offset_t Transaction::getMinUncommittedNodeOffset(const storage::Table&) const {
+    return common::StorageConstants::MAX_NUM_ROWS_IN_TABLE;
 }
 
-common::offset_t Transaction::getMinUncommittedNodeOffset(common::table_id_t tableID) const {
-    if (localStorage) {
-        if (auto* localTable = localStorage->getLocalTable(tableID)) {
-            return localTable->cast<storage::LocalNodeTable>().getStartOffset();
-        }
-    }
-    return 0;
+common::offset_t Transaction::getMinUncommittedNodeOffset(common::table_id_t) const {
+    return common::StorageConstants::MAX_NUM_ROWS_IN_TABLE;
 }
 
 void Transaction::recordCatalogChange(catalog::Catalog* catalog) {

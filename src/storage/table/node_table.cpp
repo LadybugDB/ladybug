@@ -129,10 +129,9 @@ namespace {
 
 struct UncommittedIndexInserter final : IndexScanHelper {
     UncommittedIndexInserter(row_idx_t startNodeOffset, NodeTable* table, Index* index,
-        const LocalNodeTable& localNodeTable, visible_func isVisible)
+        visible_func isVisible)
         : IndexScanHelper(table, index), startNodeOffset(startNodeOffset),
-          localNodeTable(localNodeTable), nodeIDVector(LogicalType::INTERNAL_ID()),
-          isVisible(std::move(isVisible)) {}
+          nodeIDVector(LogicalType::INTERNAL_ID()), isVisible(std::move(isVisible)) {}
 
     std::unique_ptr<NodeTableScanState> initScanState(const Transaction* transaction,
         DataChunk& dataChunk) override;
@@ -141,7 +140,6 @@ struct UncommittedIndexInserter final : IndexScanHelper {
         const std::vector<ValueVector*>& scannedVectors) override;
 
     row_idx_t startNodeOffset;
-    const LocalNodeTable& localNodeTable;
     ValueVector nodeIDVector;
     visible_func isVisible;
     std::unique_ptr<Index::InsertState> insertState;
@@ -188,9 +186,6 @@ std::unique_ptr<NodeTableScanState> UncommittedIndexInserter::initScanState(
     auto scanState = IndexScanHelper::initScanState(transaction, dataChunk);
     nodeIDVector.setState(dataChunk.state);
     scanState->source = TableScanSource::UNCOMMITTED;
-    for (auto& columnID : scanState->columnIDs) {
-        columnID = localNodeTable.getLocalColumnID(columnID);
-    }
     return scanState;
 }
 
@@ -572,7 +567,7 @@ void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) 
         std::vector<ValueVector*> indexedPropertyVectors;
         for (const auto columnID : index->getIndexInfo().columnIDs) {
             indexedPropertyVectors.push_back(
-                insertState.propertyVectors[localNodeTable.getLocalColumnID(columnID)]);
+                insertState.propertyVectors[localNodeTable.getPropertyVectorIdx(columnID)]);
         }
         index->insert(transaction, nodeInsertState.nodeIDVector, indexedPropertyVectors,
             *nodeInsertState.indexInsertStates[i]);
@@ -888,18 +883,15 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
     const auto startNodeOffset = nodeGroups->getNumTotalRows();
     auto& localNodeTable = localTable->cast<LocalNodeTable>();
 
-    std::vector<column_id_t> columnIDsToCommit;
-    for (auto& property : tableEntry->getProperties()) {
-        auto columnID = tableEntry->getColumnID(property.getName());
-        columnIDsToCommit.push_back(columnID);
-    }
-
     auto transaction = transaction::Transaction::Get(*context);
+    transaction->getLocalStorage()->recordCommittedNodeStartOffset(getOwnerCatalogName(), tableID,
+        startNodeOffset);
     // 1. Append all tuples from local storage to nodeGroups regardless of deleted or not.
     // Note: We cannot simply remove all deleted tuples in local node table, as they may have
     // connected local rels. Directly removing them will cause shift of committed node offset,
     // leading to an inconsistent result with connected rels.
-    nodeGroups->append(transaction, columnIDsToCommit, localNodeTable.getNodeGroups());
+    nodeGroups->append(transaction, localNodeTable.getStorageColumnIDs(),
+        localNodeTable.getNodeGroups());
     // 2. Set deleted flag for tuples that are deleted in local storage.
     row_idx_t numLocalRows = 0u;
     for (auto localNodeGroupIdx = 0u; localNodeGroupIdx < localNodeTable.getNumNodeGroups();
@@ -956,7 +948,7 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
             continue;
         }
         UncommittedIndexInserter indexInserter{startNodeOffset, this, index.getIndex(),
-            localNodeTable, getVisibleFunc(transaction)};
+            getVisibleFunc(transaction)};
         // We need to scan from local storage here because some tuples in local node groups might
         // have been deleted.
         scanIndexColumns(context, indexInserter, localNodeTable.getNodeGroups());
@@ -1251,7 +1243,7 @@ TableStats NodeTable::getStats(const Transaction* transaction) const {
     if (transaction != nullptr && transaction->getLocalStorage() != nullptr) {
         if (const auto localTable = transaction->getLocalStorage()->getLocalTable(*this)) {
             const auto& localNodeTable = localTable->cast<LocalNodeTable>();
-            stats.merge(localNodeTable.getColumnIDs(), localNodeTable.getStats());
+            stats.merge(localNodeTable.getStorageColumnIDs(), localNodeTable.getStats());
         }
     }
     return stats;
@@ -1327,7 +1319,9 @@ bool NodeTable::isRowVisible(const Transaction* transaction, offset_t offset,
     }
     if (transaction && transaction->isUnCommitted(*this, offset)) {
         const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
-        DASSERT(localTable);
+        if (localTable == nullptr) {
+            return false;
+        }
         return localTable->cast<LocalNodeTable>().isVisible(transaction, offset);
     }
     auto [nodeGroupIdx, offsetInGroup] = StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
@@ -1898,22 +1892,16 @@ void NodeTable::lookupUncommittedRows(const Transaction* transaction,
     }
     // An ART index covers one column; CREATE ART INDEX rejects more.
     const auto columnID = index.getIndexInfo().columnIDs[0];
-    // Local node groups hold the live columns in order, so a dropped column before the indexed
-    // one shifts it; map the storage column to its local position.
-    const auto& localColumnIDs = localNodeTable.getColumnIDs();
-    const auto localColumn = std::find(localColumnIDs.begin(), localColumnIDs.end(), columnID);
-    if (localColumn == localColumnIDs.end()) {
+    if (columnID >= localNodeTable.getNumColumns()) {
         return;
     }
-    const auto localColumnID =
-        static_cast<column_id_t>(std::distance(localColumnIDs.begin(), localColumn));
     auto& localNodeGroups = localNodeTable.getNodeGroups();
     auto dataChunk = constructDataChunkForColumns({columnID});
     std::vector<ValueVector*> outVectors = {&dataChunk.getValueVectorMutable(0)};
     auto scanState =
         std::make_unique<NodeTableScanState>(nullptr, std::move(outVectors), dataChunk.state);
     scanState->source = TableScanSource::UNCOMMITTED;
-    scanState->setToTable(transaction, const_cast<NodeTable*>(this), {localColumnID}, {});
+    scanState->setToTable(transaction, const_cast<NodeTable*>(this), {columnID}, {});
     for (node_group_idx_t nodeGroupIdx = 0; nodeGroupIdx < localNodeGroups.getNumNodeGroups();
          ++nodeGroupIdx) {
         auto* nodeGroup = localNodeGroups.getNodeGroupNoLock(nodeGroupIdx);

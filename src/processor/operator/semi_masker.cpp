@@ -77,18 +77,29 @@ void SemiMaskerSharedState::mergeToGlobal() {
             }
         } else {
             std::vector<roaring::Roaring*> masks;
+            std::vector<roaring::Roaring64Map*> overflowMasks;
             for (const auto& localInfo : localInfos) {
                 const auto mask = localInfo->masksPerTable.at(tableID).mask;
                 auto mask32 = static_cast<Roaring32BitmapSemiMask*>(mask);
                 if (!mask32->roaring->isEmpty()) {
                     masks.push_back(mask32->roaring.get());
                 }
+                if (mask32->overflowRoaring != nullptr && !mask32->overflowRoaring->isEmpty()) {
+                    overflowMasks.push_back(mask32->overflowRoaring.get());
+                }
             }
             auto mergedMask = std::make_shared<roaring::Roaring>(roaring::Roaring::fastunion(
                 masks.size(), const_cast<const roaring::Roaring**>(masks.data())));
+            std::shared_ptr<roaring::Roaring64Map> mergedOverflow;
+            if (!overflowMasks.empty()) {
+                mergedOverflow = std::make_shared<roaring::Roaring64Map>(
+                    roaring::Roaring64Map::fastunion(overflowMasks.size(),
+                        const_cast<const roaring::Roaring64Map**>(overflowMasks.data())));
+            }
             for (const auto& item : globalVector) {
                 auto mask32 = static_cast<Roaring32BitmapSemiMask*>(item);
                 mask32->roaring = mergedMask;
+                mask32->overflowRoaring = mergedOverflow;
             }
         }
     }

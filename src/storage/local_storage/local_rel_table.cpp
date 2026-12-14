@@ -4,9 +4,11 @@
 #include <iterator>
 
 #include "common/enums/rel_direction.h"
+#include "common/exception/runtime.h"
 #include "storage/storage_utils.h"
 #include "storage/table/rel_table.h"
 #include "transaction/transaction.h"
+#include <format>
 
 using namespace lbug::common;
 using namespace lbug::transaction;
@@ -14,24 +16,39 @@ using namespace lbug::transaction;
 namespace lbug {
 namespace storage {
 
-static std::vector<LogicalType> getTypesForLocalRelTable(const catalog::TableCatalogEntry& table) {
+static std::vector<LogicalType> getTypesForLocalRelTable(const RelTable& relTable) {
+    const auto directions = relTable.getStorageDirections();
+    DASSERT(!directions.empty());
+    const auto refDirection = directions[0];
+    const auto numStorageCols = relTable.getNumColumns();
     std::vector<LogicalType> types;
-    types.reserve(table.getNumProperties() + 2);
-    // Pre-append src and dst node ID columns.
+    types.reserve(numStorageCols + 1);
+    // Prepend src and dst node ID columns; storage column c >= 1 maps to local column c + 1.
     types.push_back(LogicalType::INTERNAL_ID());
     types.push_back(LogicalType::INTERNAL_ID());
-    for (auto& property : table.getProperties()) {
-        types.push_back(property.getType().copy());
+    for (column_id_t colID = 1; colID < numStorageCols; ++colID) {
+        const auto* col = relTable.getColumn(colID, refDirection);
+        types.push_back(col != nullptr ? col->getDataType().copy() : LogicalType::INT64());
     }
     return types;
 }
 
 LocalRelTable::LocalRelTable(const catalog::TableCatalogEntry* tableEntry, const Table& table,
     MemoryManager& mm)
-    : LocalTable{table} {
-    localNodeGroup = std::make_unique<NodeGroup>(mm, 0, false,
-        getTypesForLocalRelTable(*tableEntry), INVALID_ROW_IDX);
+    : LocalTable{table}, memoryManager{mm} {
     const auto& relTable = table.cast<RelTable>();
+    auto types = getTypesForLocalRelTable(relTable);
+    nullVectors.resize(types.size());
+    for (auto col = LOCAL_REL_ID_COLUMN_ID; col < types.size(); ++col) {
+        auto vec = std::make_unique<ValueVector>(types[col].copy(), &mm);
+        vec->state = DataChunkState::getSingleValueDataChunkState();
+        vec->setNull(0, true);
+        nullVectors[col] = std::move(vec);
+    }
+    for (const auto& property : tableEntry->getProperties()) {
+        liveColumnIDs.push_back(tableEntry->getColumnID(property.getName()));
+    }
+    localNodeGroup = std::make_unique<NodeGroup>(mm, 0, false, std::move(types), INVALID_ROW_IDX);
     for (auto relDirection : relTable.getStorageDirections()) {
         directedIndices.emplace_back(relDirection);
     }
@@ -71,11 +88,21 @@ bool LocalRelTable::insert(Transaction*, TableInsertState& state) {
         relIDVector->setNull(relIDPos, false);
     }
 
-    std::vector<ValueVector*> insertVectors;
-    insertVectors.push_back(&insertState.srcNodeIDVector);
-    insertVectors.push_back(&insertState.dstNodeIDVector);
-    for (auto i = 0u; i < insertState.propertyVectors.size(); i++) {
-        insertVectors.push_back(insertState.propertyVectors[i]);
+    if (insertState.propertyVectors.size() != liveColumnIDs.size()) {
+        throw RuntimeException(std::format("Cannot insert into table {}: its columns changed in "
+                                           "this transaction after rows were inserted into it.",
+            table.getTableName()));
+    }
+    std::vector<ValueVector*> insertVectors(localNodeGroup->getDataTypes().size());
+    insertVectors[LOCAL_BOUND_NODE_ID_COLUMN_ID] = &insertState.srcNodeIDVector;
+    insertVectors[LOCAL_NBR_NODE_ID_COLUMN_ID] = &insertState.dstNodeIDVector;
+    for (auto col = LOCAL_REL_ID_COLUMN_ID; col < insertVectors.size(); ++col) {
+        insertVectors[col] = nullVectors[col].get();
+    }
+    for (auto i = 0u; i < liveColumnIDs.size(); i++) {
+        const auto localColID = liveColumnIDs[i] + 1;
+        DASSERT(localColID < insertVectors.size());
+        insertVectors[localColID] = insertState.propertyVectors[i];
     }
     localNodeGroup->append(&DUMMY_TRANSACTION, insertVectors, 0, numRowsToAppend);
 
@@ -235,7 +262,63 @@ void LocalRelTable::removeDeletedRows() {
     deletedRows.clear();
 }
 
+void LocalRelTable::remapNodeOffsets(const std::function<offset_t(offset_t)>& remapSrc,
+    const std::function<offset_t(offset_t)>& remapDst) {
+    if (localNodeGroup != nullptr) {
+        for (auto i = 0u; i < localNodeGroup->getNumChunkedGroups(); ++i) {
+            auto* chunkedGroup = localNodeGroup->getChunkedNodeGroup(i);
+            DASSERT(chunkedGroup != nullptr);
+            auto& srcChunk = chunkedGroup->getColumnChunk(LOCAL_BOUND_NODE_ID_COLUMN_ID);
+            for (auto rowIdx = 0u; rowIdx < srcChunk.getNumValues(); ++rowIdx) {
+                const auto srcOffset = srcChunk.getValue<offset_t>(rowIdx);
+                if (srcOffset != INVALID_OFFSET &&
+                    srcOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
+                    srcChunk.setValue<offset_t>(remapSrc(srcOffset), rowIdx);
+                }
+            }
+            auto& dstChunk = chunkedGroup->getColumnChunk(LOCAL_NBR_NODE_ID_COLUMN_ID);
+            for (auto rowIdx = 0u; rowIdx < dstChunk.getNumValues(); ++rowIdx) {
+                const auto dstOffset = dstChunk.getValue<offset_t>(rowIdx);
+                if (dstOffset != INVALID_OFFSET &&
+                    dstOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
+                    dstChunk.setValue<offset_t>(remapDst(dstOffset), rowIdx);
+                }
+            }
+        }
+    }
+    for (auto& directedIndex : directedIndices) {
+        auto& indexMap = directedIndex.index;
+        if (indexMap.empty() ||
+            indexMap.rbegin()->first < StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
+            continue;
+        }
+        const auto& remapFn =
+            directedIndex.direction == RelDataDirection::FWD ? remapSrc : remapDst;
+        std::vector<std::pair<offset_t, LocalRelRows>> remapped;
+        auto firstUncommitted = indexMap.lower_bound(StorageConstants::MAX_NUM_ROWS_IN_TABLE);
+        for (auto it = firstUncommitted; it != indexMap.end(); ++it) {
+            remapped.emplace_back(remapFn(it->first), std::move(it->second));
+        }
+        indexMap.erase(firstUncommitted, indexMap.end());
+        for (auto& [committedOffset, list] : remapped) {
+            auto [it, inserted] = indexMap.emplace(committedOffset, std::move(list));
+            if (!inserted) {
+                auto& existing = it->second;
+                existing.rows.insert(existing.rows.end(), list.rows.begin(), list.rows.end());
+                existing.numDeleted += list.numDeleted;
+                std::sort(existing.rows.begin(), existing.rows.end());
+            }
+        }
+    }
+}
+
 bool LocalRelTable::addColumn(TableAddColumnState& addColumnState) {
+    liveColumnIDs.push_back(addColumnState.columnID);
+    auto vec = std::make_unique<ValueVector>(addColumnState.propertyDefinition.getType().copy(),
+        &memoryManager);
+    vec->state = DataChunkState::getSingleValueDataChunkState();
+    vec->setNull(0, true);
+    nullVectors.push_back(std::move(vec));
     localNodeGroup->addColumn(addColumnState, nullptr /* FileHandle */,
         nullptr /* newColumnStats */);
     return true;

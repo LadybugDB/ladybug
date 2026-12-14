@@ -166,23 +166,16 @@ void scanNodeTableIntoArt(transaction::Transaction* transaction, NodeTable* tabl
     if (auto* localTable = transaction->getLocalStorage()->getLocalTable(*table)) {
         auto& localNodeTable = localTable->cast<LocalNodeTable>();
         auto& localGroups = localNodeTable.getNodeGroups();
-        // LocalNodeTable stores columns positionally; map each storage columnID to its local idx.
-        const auto& localColMap = localNodeTable.getColumnIDs();
-        std::vector<column_id_t> localColumnIDs;
-        localColumnIDs.reserve(columnIDs.size());
         for (const auto colID : columnIDs) {
-            const auto it = std::find(localColMap.begin(), localColMap.end(), colID);
-            if (it == localColMap.end()) {
+            if (colID >= localNodeTable.getNumColumns()) {
                 return;
             }
-            localColumnIDs.push_back(
-                static_cast<column_id_t>(std::distance(localColMap.begin(), it)));
         }
         scanNodeGroupsIntoArt(
             transaction, table, localGroups.getNumNodeGroups(),
             [&](node_group_idx_t idx) { return localGroups.getNodeGroup(idx); },
-            TableScanSource::UNCOMMITTED, localColumnIDs, outVectors, chunk.state, art,
-            constraintName, failOnDuplicate);
+            TableScanSource::UNCOMMITTED, columnIDs, outVectors, chunk.state, art, constraintName,
+            failOnDuplicate);
     }
 }
 
@@ -238,8 +231,6 @@ void scanRelPairIntoArt(main::ClientContext* context, transaction::Transaction* 
         scanState->localTableScanState.reset();
     }
     scanState->packedMultiParentScan = true;
-    const auto numBoundNodes = boundNodeTable->getNumTotalRows(transaction);
-    auto nextOffset = 0u;
     std::vector<uint8_t> keyBuf;
     keyBuf.reserve(parts.size() * 8);
 
@@ -262,38 +253,55 @@ void scanRelPairIntoArt(main::ClientContext* context, transaction::Transaction* 
         }
     };
 
-    while (nextOffset < numBoundNodes) {
-        const auto batchSize =
-            std::min<row_idx_t>(DEFAULT_VECTOR_CAPACITY, numBoundNodes - nextOffset);
-        boundVector->state->setToUnflat();
-        boundVector->state->getSelVectorUnsafe().setToUnfiltered(batchSize);
-        for (auto i = 0u; i < batchSize; i++) {
-            boundVector->setValue<nodeID_t>(i, nodeID_t{nextOffset + i, boundTableID});
-        }
-        nextOffset += batchSize;
-        pairTable->initScanState(transaction, *scanState);
-        while (pairTable->scan(transaction, *scanState)) {
-            const auto& sel = scanState->outState->getSelVector();
-            const auto& boundSel = boundVector->state->getSelVector();
-            const auto boundSelSize = boundSel.getSelSize();
-            if (boundSelSize > 1) {
-                const auto& childOffsets = scanState->packedChildOffsets;
-                DASSERT(childOffsets.size() == size_t(boundSelSize) + 1);
-                for (auto p = 0u; p < static_cast<uint32_t>(boundSelSize); ++p) {
-                    const auto parentOffset = boundVector->readNodeOffset(boundSel[p]);
-                    for (auto r = childOffsets[p]; r < childOffsets[p + 1]; ++r) {
-                        emitRowKey(sel[r], parentOffset);
+    auto scanBoundOffsetRange = [&](offset_t startOffset, offset_t endOffset) {
+        auto nextOffset = startOffset;
+        while (nextOffset < endOffset) {
+            const auto batchSize =
+                std::min<row_idx_t>(DEFAULT_VECTOR_CAPACITY, endOffset - nextOffset);
+            boundVector->state->setToUnflat();
+            boundVector->state->getSelVectorUnsafe().setToUnfiltered(batchSize);
+            for (auto i = 0u; i < batchSize; i++) {
+                boundVector->setValue<nodeID_t>(i, nodeID_t{nextOffset + i, boundTableID});
+            }
+            nextOffset += batchSize;
+            pairTable->initScanState(transaction, *scanState);
+            while (pairTable->scan(transaction, *scanState)) {
+                const auto& sel = scanState->outState->getSelVector();
+                const auto& boundSel = boundVector->state->getSelVector();
+                const auto boundSelSize = boundSel.getSelSize();
+                if (boundSelSize > 1) {
+                    const auto& childOffsets = scanState->packedChildOffsets;
+                    DASSERT(childOffsets.size() == size_t(boundSelSize) + 1);
+                    for (auto p = 0u; p < static_cast<uint32_t>(boundSelSize); ++p) {
+                        const auto parentOffset = boundVector->readNodeOffset(boundSel[p]);
+                        for (auto r = childOffsets[p]; r < childOffsets[p + 1]; ++r) {
+                            emitRowKey(sel[r], parentOffset);
+                        }
+                    }
+                } else {
+                    const auto parentOffset = boundVector->readNodeOffset(boundSel[0]);
+                    for (auto s = 0u; s < sel.getSelSize(); s++) {
+                        emitRowKey(sel[s], parentOffset);
                     }
                 }
-            } else {
-                const auto parentOffset = boundVector->readNodeOffset(boundSel[0]);
-                for (auto s = 0u; s < sel.getSelSize(); s++) {
-                    emitRowKey(sel[s], parentOffset);
-                }
+            }
+            scanState->restoreBoundNodeBatch();
+            scanState->releaseScanPin();
+        }
+    };
+
+    const auto numCommittedBoundNodes =
+        boundNodeTable->getNumTotalRows(&transaction::DUMMY_TRANSACTION);
+    scanBoundOffsetRange(0, numCommittedBoundNodes);
+    if (includeUncommitted && transaction->getLocalStorage() != nullptr) {
+        if (auto* localBoundTable =
+                transaction->getLocalStorage()->getLocalTable(*boundNodeTable)) {
+            const auto numLocalBoundNodes = localBoundTable->getNumTotalRows();
+            if (numLocalBoundNodes > 0) {
+                scanBoundOffsetRange(StorageConstants::MAX_NUM_ROWS_IN_TABLE,
+                    StorageConstants::MAX_NUM_ROWS_IN_TABLE + numLocalBoundNodes);
             }
         }
-        scanState->restoreBoundNodeBatch();
-        scanState->releaseScanPin();
     }
 }
 
@@ -488,26 +496,16 @@ void NodeDeleteConstraintHelper::captureNode(const transaction::Transaction* tra
     nodeIDVec->setValue<nodeID_t>(0, nodeID_t{nodeOffset, tableID});
     NodeTableScanState* scanState = committedScanState.get();
     if (transaction->isUnCommitted(*table, nodeOffset)) {
-        if (!localScanStateInitialized) {
-            auto* localTable = transaction->getLocalStorage()->getLocalTable(*table);
-            if (localTable == nullptr) {
+        auto* localTable = transaction->getLocalStorage()->getLocalTable(*table);
+        if (localTable == nullptr) {
+            return;
+        }
+        const auto numLocalCols = localTable->cast<LocalNodeTable>().getNumColumns();
+        for (const auto colID : uniqueColIDs) {
+            if (colID >= numLocalCols) {
                 return;
             }
-            const auto& localColMap = localTable->cast<LocalNodeTable>().getColumnIDs();
-            std::vector<column_id_t> localColIDs = uniqueColIDs;
-            for (auto& colID : localColIDs) {
-                const auto it = std::find(localColMap.begin(), localColMap.end(), colID);
-                if (it == localColMap.end()) {
-                    return;
-                }
-                colID = static_cast<column_id_t>(std::distance(localColMap.begin(), it));
-            }
-            localScanState =
-                std::make_unique<NodeTableScanState>(nodeIDVec.get(), outVectors, chunk->state);
-            localScanState->setToTable(transaction, table, localColIDs, {});
-            localScanStateInitialized = true;
         }
-        scanState = localScanState.get();
     }
     table->initScanState(const_cast<transaction::Transaction*>(transaction), *scanState, tableID,
         nodeOffset);
@@ -903,13 +901,43 @@ void UniqueConstraintChecker::recordInsert(main::ClientContext* context, Table* 
         const auto parts = resolveParts(tableEntry, constraint);
         auto keyVectors = gatherInsertKeyVectors(parts, constraint->getConstraintName(), isRel,
             propertyVectors, srcNodeIDVector, dstNodeIDVector);
-        const auto key = ArtKey::encodeCompositeSelected(keyVectors);
-        if (!key.has_value()) {
+        std::vector<uint8_t> keyBuf;
+        keyBuf.reserve(keyVectors.size() * 8);
+        std::vector<LocalConstraintDelta::EndpointRemapPatch> endpointPatches;
+        bool hasNull = keyVectors.empty();
+        for (auto i = 0u; i < keyVectors.size(); ++i) {
+            auto* vec = keyVectors[i];
+            if (vec == nullptr) {
+                hasNull = true;
+                break;
+            }
+            DASSERT(vec->state->getSelVector().getSelSize() == 1);
+            const auto pos = vec->state->getSelVector()[0];
+            if (vec->isNull(pos)) {
+                hasNull = true;
+                break;
+            }
+            if (isRel && (parts[i].kind == ResolvedPart::Kind::SRC ||
+                             parts[i].kind == ResolvedPart::Kind::DST)) {
+                const auto nodeID = vec->getValue<nodeID_t>(pos);
+                if (nodeID.offset != INVALID_OFFSET &&
+                    nodeID.offset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
+                    endpointPatches.push_back(
+                        LocalConstraintDelta::EndpointRemapPatch{keyBuf.size() + sizeof(table_id_t),
+                            table->getOwnerCatalogName(), nodeID.tableID});
+                }
+            }
+            if (!ArtKey::appendExactKeyPart(keyBuf, vec, pos)) {
+                hasNull = true;
+                break;
+            }
+        }
+        if (hasNull || keyBuf.empty()) {
             continue;
         }
         auto* committedArt = getConstraintIndex(context, constraint);
         localStorage->recordConstraintInsert(storageManager, constraint->getOID(),
-            constraint->getConstraintName(), committedArt, *key);
+            constraint->getConstraintName(), committedArt, keyBuf, std::move(endpointPatches));
     }
 }
 

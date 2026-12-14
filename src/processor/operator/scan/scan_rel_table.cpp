@@ -7,6 +7,7 @@
 #include "processor/execution_context.h"
 #include "storage/buffer_manager/memory_manager.h"
 #include "storage/local_storage/local_rel_table.h"
+#include "storage/local_storage/local_storage.h"
 #include "storage/table/arrow_node_table.h"
 #include "storage/table/arrow_rel_table.h"
 #include "storage/table/external_table_hooks.h"
@@ -152,6 +153,8 @@ void ScanRelTable::initLocalStateInternal(ResultSet* resultSet, ExecutionContext
         }
     }
     if (sourceMode) {
+        sourceTableInitialized = false;
+        scanningLocalSourceNodes = false;
         currentSourceTableIdx = 0;
         nextSourceOffset = 0;
         currentSourceTableNumRows = 0;
@@ -221,11 +224,28 @@ bool ScanRelTable::fetchNextBoundNodeBatch(transaction::Transaction* transaction
     auto* boundNodeIDVector = scanState->nodeIDVector;
     while (currentSourceTableIdx < sourceNodeTables.size()) {
         auto* nodeTable = sourceNodeTables[currentSourceTableIdx];
-        if (currentSourceTableNumRows == 0) {
-            currentSourceTableNumRows = nodeTable->getNumTotalRows(transaction);
+        if (!sourceTableInitialized) {
+            currentSourceTableNumRows = nodeTable->getNumTotalRows(&transaction::DUMMY_TRANSACTION);
+            nextSourceOffset = 0;
+            scanningLocalSourceNodes = false;
+            sourceTableInitialized = true;
         }
         if (nextSourceOffset >= currentSourceTableNumRows) {
+            if (!scanningLocalSourceNodes && transaction->getLocalStorage() != nullptr) {
+                if (auto* localTable = transaction->getLocalStorage()->getLocalTable(*nodeTable)) {
+                    const auto numLocalRows = localTable->getNumTotalRows();
+                    if (numLocalRows > 0) {
+                        scanningLocalSourceNodes = true;
+                        nextSourceOffset = StorageConstants::MAX_NUM_ROWS_IN_TABLE;
+                        currentSourceTableNumRows =
+                            StorageConstants::MAX_NUM_ROWS_IN_TABLE + numLocalRows;
+                        continue;
+                    }
+                }
+            }
             currentSourceTableIdx++;
+            sourceTableInitialized = false;
+            scanningLocalSourceNodes = false;
             nextSourceOffset = 0;
             currentSourceTableNumRows = 0;
             continue;

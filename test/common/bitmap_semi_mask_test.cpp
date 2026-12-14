@@ -83,13 +83,35 @@ TEST(BitmapSemiMaskTest, HoldsNodesAddedAfterItWasCreated) {
     std::vector<sel_t> selected{0, 1, 2, 3, 4};
     selected.resize(mask.selectMasked(0, nodeIDs.data(), selected, selected.data()));
     EXPECT_EQ(selected, (std::vector<sel_t>{0, 2, 3}));
-    // The last offset that fits 32 bits ends a range.
+    // Ranges spanning across the 32-bit boundary mask both the 32-bit tail and 64-bit overflow.
     mask.maskRange(UINT32_MAX - 2, offset_t{UINT32_MAX} + 10);
     EXPECT_TRUE(mask.isMasked(UINT32_MAX));
-    EXPECT_EQ(mask.getNumMaskedNodes(), offsets.size() + 2);
-    const auto all = mask.collectMaskedNodes(offsets.size() + 2);
-    EXPECT_EQ(all.size(), offsets.size() + 2);
-    EXPECT_EQ(all.back(), UINT32_MAX);
+    EXPECT_TRUE(mask.isMasked(offset_t{UINT32_MAX} + 1));
+    EXPECT_TRUE(mask.isMasked(offset_t{UINT32_MAX} + 9));
+    EXPECT_FALSE(mask.isMasked(offset_t{UINT32_MAX} + 10));
+    EXPECT_EQ(mask.getNumMaskedNodes(), offsets.size() + 11);
+    const auto all = mask.collectMaskedNodes(offsets.size() + 11);
+    EXPECT_EQ(all.size(), offsets.size() + 11);
+    EXPECT_EQ(all.back(), offset_t{UINT32_MAX} + 9);
+}
+
+TEST(BitmapSemiMaskTest, Handles64BitOverflowOffsets) {
+    constexpr offset_t UNCOMMITTED_BASE = uint64_t{1} << 62;
+    BitmapSemiMask mask{100};
+    mask.maskMany(std::vector<offset_t>{0, 5, UNCOMMITTED_BASE, UNCOMMITTED_BASE + 7});
+    EXPECT_EQ(mask.getNumMaskedNodes(), 4u);
+    EXPECT_TRUE(mask.isMasked(0));
+    EXPECT_FALSE(mask.isMasked(7));
+    EXPECT_TRUE(mask.isMasked(UNCOMMITTED_BASE));
+    EXPECT_TRUE(mask.isMasked(UNCOMMITTED_BASE + 7));
+    EXPECT_FALSE(mask.isMasked(UNCOMMITTED_BASE + 5));
+    const std::vector<nodeID_t> nodeIDs{{0, 0}, {7, 0}, {UNCOMMITTED_BASE, 0},
+        {UNCOMMITTED_BASE + 5, 0}, {UNCOMMITTED_BASE + 7, 0}};
+    std::vector<sel_t> selected{0, 1, 2, 3, 4};
+    selected.resize(mask.selectMasked(0, nodeIDs.data(), selected, selected.data()));
+    EXPECT_EQ(selected, (std::vector<sel_t>{0, 2, 4}));
+    EXPECT_EQ(mask.collectMaskedNodes(4),
+        (offset_vec_t{0, 5, UNCOMMITTED_BASE, UNCOMMITTED_BASE + 7}));
 }
 
 TEST(BitmapSemiMaskTest, ThreadsMaskOverlappingNodes) {

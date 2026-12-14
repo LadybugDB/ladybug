@@ -142,7 +142,7 @@ void applyLocalPlannerTableStats(PlannerTableStats& plannerStats, StorageManager
             if (tableEntry.getTableType() == TableType::NODE) {
                 if (plannerStats.storageStats.has_value()) {
                     const auto& localNodeTable = localTable->cast<LocalNodeTable>();
-                    plannerStats.storageStats->merge(localNodeTable.getColumnIDs(),
+                    plannerStats.storageStats->merge(localNodeTable.getStorageColumnIDs(),
                         localNodeTable.getStats());
                 }
             } else if (tableEntry.getTableType() == TableType::REL) {
