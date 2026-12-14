@@ -58,6 +58,10 @@ public:
         [[maybe_unused]] TableUpdateState& updateState) override {
         throw common::RuntimeException("Cannot update foreign-backed rel table");
     }
+    bool tryUpdate(transaction::Transaction* transaction, TableUpdateState& updateState) override {
+        update(transaction, updateState);
+        return false;
+    }
     bool delete_([[maybe_unused]] transaction::Transaction* transaction,
         [[maybe_unused]] TableDeleteState& deleteState) override {
         throw common::RuntimeException("Cannot delete from foreign-backed rel table");

@@ -210,7 +210,7 @@ public:
     }
     void insert(transaction::Transaction* transaction, TableInsertState& insertState) override;
     void update(transaction::Transaction* transaction, TableUpdateState& updateState) override;
-    bool tryUpdate(transaction::Transaction* transaction, TableUpdateState& updateState);
+    virtual bool tryUpdate(transaction::Transaction* transaction, TableUpdateState& updateState);
     bool lookup(transaction::Transaction* transaction, common::ValueVector& srcNodeIDVector,
         common::ValueVector& dstNodeIDVector, const common::ValueVector& relIDVector,
         const std::vector<common::column_id_t>& columnIDs,

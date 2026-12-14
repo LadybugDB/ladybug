@@ -423,9 +423,9 @@ xaaa|[1,1,1]|3
 -STATEMENT MATCH (a:A {id: 3}) SET a.v = 42 RETURN EXISTS { MATCH (x:A) WHERE x.v = 42 }, COUNT { MATCH (x:A) WHERE x.v = 42 };
 ---- 1
 True|1
--STATEMENT MATCH (a:A {id: 4}) SET a.v = 99 RETURN a.id, EXISTS { MATCH (a)-[:E]->(b:B) }, COUNT { MATCH (x:A) WHERE x.id = a.id AND x.v = 99 };
+-STATEMENT MATCH (a:A {id: 4}) SET a.v = 99 RETURN a.id, EXISTS { MATCH (a)-[:E]->(b:B) }, COUNT { MATCH (x:A) WHERE x.id = a.id AND x.v = 99 }, COUNT { MATCH (x:A) WHERE x.id = a.id AND x.v = 999 };
 ---- 1
-4|False|1
+4|False|1|0
 
 -CASE DeleteRelAndNodeInSingleClauseAndSetAfterDelete
 -STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, v INT64);
@@ -447,18 +447,32 @@ True|1
 -STATEMENT MATCH ()-[r:E]->() RETURN count(*);
 ---- 1
 0
-# SET after DELETE on the same node or rel is a safe no-op
--STATEMENT CREATE (:A {id: 2, v: 20});
+# SET after DELETE on the same node or rel is a safe no-op and yields NULL when returned
+-STATEMENT CREATE (:A {id: 2, v: 20}), (:A {id: 3, v: 30});
 ---- ok
 -STATEMENT MATCH (a:A {id: 2}), (b:B {id: 10}) CREATE (a)-[:E {w: 7}]->(b);
 ---- ok
--STATEMENT MATCH (a:A {id: 2})-[r:E]->(b:B {id: 10}) DELETE r WITH r SET r.w = 99;
+-STATEMENT MATCH (a:A {id: 3}), (b:B {id: 20}) CREATE (a)-[:E {w: 8}]->(b);
 ---- ok
+-STATEMENT MATCH (a:A)-[r:E]->(b:B) WITH a, r ORDER BY a.id LIMIT 10 OPTIONAL MATCH (a)-[dr:E]->(db:B {id: 20}) DELETE dr WITH a, r SET r.w = 99 RETURN a.id, r.w ORDER BY a.id;
+-CHECK_ORDER
+---- 2
+2|99
+3|
+-STATEMENT MATCH (a:A {id: 2})-[r:E]->(b:B {id: 10}) DELETE r WITH r SET r.w = 99 RETURN r.w;
+---- 1
+
 -STATEMENT MATCH ()-[r:E]->() RETURN count(*);
 ---- 1
 0
--STATEMENT MATCH (a:A {id: 2}) DELETE a WITH a SET a.v = 99;
----- ok
+-STATEMENT MATCH (a:A) WITH a ORDER BY a.id LIMIT 10 OPTIONAL MATCH (da:A {id: 3}) WHERE da.id = a.id DELETE da WITH a SET a.v = 99 RETURN a.id, a.v ORDER BY a.id;
+-CHECK_ORDER
+---- 2
+2|99
+3|
+-STATEMENT MATCH (a:A {id: 2}) DELETE a WITH a SET a.v = 99 RETURN a.v;
+---- 1
+
 -STATEMENT MATCH (a:A) RETURN count(*);
 ---- 1
 0

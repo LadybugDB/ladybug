@@ -55,7 +55,7 @@ static void validateOrderByFollowedBySkipOrLimitInWithClause(
     }
 }
 
-BoundWithClause Binder::bindWithClause(const WithClause& withClause) {
+BoundWithClause Binder::bindWithClause(const WithClause& withClause, bool hasSubsequentUpdate) {
     auto projectionBody = withClause.getProjectionBody();
     auto projectionList = bindProjectionList(*projectionBody);
     auto& [projectionExprs, aliases, _] = projectionList;
@@ -66,27 +66,31 @@ BoundWithClause Binder::bindWithClause(const WithClause& withClause) {
         }
     }
     // When a WITH clause projects both an entity pattern and a property of that same entity
-    // (e.g. `WITH a, a.c1 AS old_c1`), wrap the aliased property in a 0-alternative CASE
-    // expression so it gets its own materialized vector and cannot be mutated by a later SET
-    // on `a.c1`.
-    std::unordered_set<std::string> projectedEntityVarNames;
-    for (auto& expr : projectionExprs) {
-        if (ExpressionUtil::isNodePattern(*expr) || ExpressionUtil::isRelPattern(*expr)) {
-            projectedEntityVarNames.insert(expr->getUniqueName());
-        }
-    }
-    if (!projectedEntityVarNames.empty()) {
-        for (auto i = 0u; i < projectionExprs.size(); ++i) {
-            if (projectionExprs[i]->expressionType != ExpressionType::PROPERTY) {
-                continue;
+    // (e.g. `WITH a, a.c1 AS old_c1`) and a later clause updates the graph, wrap the aliased
+    // property in a 0-alternative CASE expression so it gets its own materialized vector and
+    // cannot be mutated by a later SET on `a.c1`. Read-only queries skip the wrapper so
+    // optimizer rules keep seeing the raw PropertyExpression.
+    if (hasSubsequentUpdate) {
+        std::unordered_set<std::string> projectedEntityVarNames;
+        for (auto& expr : projectionExprs) {
+            if (ExpressionUtil::isNodePattern(*expr) || ExpressionUtil::isRelPattern(*expr)) {
+                projectedEntityVarNames.insert(expr->getUniqueName());
             }
-            auto& prop = projectionExprs[i]->constCast<PropertyExpression>();
-            if (!prop.isInternalID() && projectedEntityVarNames.contains(prop.getVariableName())) {
-                auto snapshotExpr =
-                    std::make_shared<CaseExpression>(projectionExprs[i]->dataType.copy(),
-                        projectionExprs[i], getUniqueExpressionName(aliases[i]));
-                snapshotExpr->setAlias(aliases[i]);
-                projectionExprs[i] = std::move(snapshotExpr);
+        }
+        if (!projectedEntityVarNames.empty()) {
+            for (auto i = 0u; i < projectionExprs.size(); ++i) {
+                if (projectionExprs[i]->expressionType != ExpressionType::PROPERTY) {
+                    continue;
+                }
+                auto& prop = projectionExprs[i]->constCast<PropertyExpression>();
+                if (!prop.isInternalID() &&
+                    projectedEntityVarNames.contains(prop.getVariableName())) {
+                    auto snapshotExpr =
+                        std::make_shared<CaseExpression>(projectionExprs[i]->dataType.copy(),
+                            projectionExprs[i], getUniqueExpressionName(aliases[i]));
+                    snapshotExpr->setAlias(aliases[i]);
+                    projectionExprs[i] = std::move(snapshotExpr);
+                }
             }
         }
     }
