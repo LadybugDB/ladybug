@@ -4,6 +4,7 @@
 
 #include "binder/ddl/bound_alter_info.h"
 #include "catalog/catalog.h"
+#include "catalog/catalog_entry/constraint_catalog_entry.h"
 #include "catalog/catalog_entry/dummy_catalog_entry.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "catalog/catalog_entry/table_catalog_entry.h"
@@ -274,6 +275,32 @@ TableCatalogEntry* CatalogSet::copyTableEntryForWrite(Transaction* transaction,
             true /* skipLoggingToWAL */);
     }
     return newEntry;
+}
+
+void CatalogSet::updateConstraintTableName(Transaction* transaction, const std::string& name,
+    const std::string& newTableName) {
+    CatalogEntry* oldEntry = nullptr;
+    {
+        std::unique_lock lck{mtx};
+        auto* entry = getEntryNoLock(transaction, name)->ptrCast<ConstraintCatalogEntry>();
+        if (checkWWConflict(transaction, entries.at(name).get())) {
+            throw CatalogException(
+                std::format("Write-write conflict on updating constraint {}.", name));
+        }
+        if (entry->getTimestamp() == transaction->getID()) {
+            entry->setTableName(newTableName);
+            return;
+        }
+        auto copy = entry->copy();
+        copy->setTableName(newTableName);
+        copy->setTimestamp(transaction->getID());
+        oldEntry = entry;
+        emplaceNoLock(std::move(copy));
+    }
+    if (transaction->shouldAppendToUndoBuffer()) {
+        transaction->pushCreateDropCatalogEntry(*this, *oldEntry, isInternal(),
+            true /* skipLoggingToWAL */);
+    }
 }
 
 CatalogEntrySet CatalogSet::getEntries(const Transaction* transaction) {

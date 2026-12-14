@@ -46,6 +46,9 @@ public:
     // reconstructed from child creation records; this copy supplies MVCC and undo.
     TableCatalogEntry* copyTableEntryForWrite(transaction::Transaction* transaction,
         const std::string& name);
+    // Versioned update of a constraint entry's cached tableName (used by ALTER TABLE RENAME).
+    void updateConstraintTableName(transaction::Transaction* transaction, const std::string& name,
+        const std::string& newTableName);
 
     CatalogEntrySet getEntries(const transaction::Transaction* transaction);
     CatalogEntry* getEntryOfOID(const transaction::Transaction* transaction, common::oid_t oid);

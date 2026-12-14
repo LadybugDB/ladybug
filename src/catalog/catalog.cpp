@@ -109,8 +109,11 @@ void Catalog::initCatalogSets() {
 
 bool Catalog::containsTable(const Transaction* transaction, const std::string& tableName,
     bool useInternal) const {
-    if (tables->containsEntry(transaction, tableName)) {
-        return true;
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        if (tables->containsEntry(transaction, tableName)) {
+            return true;
+        }
     }
     if (useInternal) {
         return internalTables->containsEntry(transaction, tableName);
@@ -120,8 +123,11 @@ bool Catalog::containsTable(const Transaction* transaction, const std::string& t
 
 bool Catalog::containsTable(const Transaction* transaction, table_id_t tableID,
     bool useInternal) const {
-    if (tables->getEntryOfOID(transaction, tableID) != nullptr) {
-        return true;
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        if (tables->getEntryOfOID(transaction, tableID) != nullptr) {
+            return true;
+        }
     }
     if (useInternal) {
         return internalTables->getEntryOfOID(transaction, tableID) != nullptr;
@@ -131,7 +137,11 @@ bool Catalog::containsTable(const Transaction* transaction, table_id_t tableID,
 
 TableCatalogEntry* Catalog::getTableCatalogEntry(const Transaction* transaction,
     table_id_t tableID) const {
-    auto result = tables->getEntryOfOID(transaction, tableID);
+    CatalogEntry* result = nullptr;
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        result = tables->getEntryOfOID(transaction, tableID);
+    }
     if (result == nullptr) {
         result = internalTables->getEntryOfOID(transaction, tableID);
     }
@@ -147,12 +157,15 @@ TableCatalogEntry* Catalog::getTableCatalogEntry(const Transaction* transaction,
 void Catalog::readLatestTableEntry(table_id_t tableID,
     const std::function<void(const CatalogEntry*)>& read) const {
     bool found = false;
-    tables->readHeadEntryOfOID(tableID, [&](const CatalogEntry* entry) {
-        if (entry != nullptr) {
-            found = true;
-            read(entry);
-        }
-    });
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        tables->readHeadEntryOfOID(tableID, [&](const CatalogEntry* entry) {
+            if (entry != nullptr) {
+                found = true;
+                read(entry);
+            }
+        });
+    }
     if (!found) {
         internalTables->readHeadEntryOfOID(tableID, read);
     }
@@ -161,14 +174,18 @@ void Catalog::readLatestTableEntry(table_id_t tableID,
 TableCatalogEntry* Catalog::getTableCatalogEntry(const Transaction* transaction,
     const std::string& tableName, bool useInternal) const {
     CatalogEntry* result = nullptr;
-    if (!tables->containsEntry(transaction, tableName)) {
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        if (tables->containsEntry(transaction, tableName)) {
+            result = tables->getEntry(transaction, tableName);
+        }
+    }
+    if (result == nullptr) {
         if (!useInternal) {
             throw CatalogException(std::format("{} does not exist in catalog.", tableName));
         } else {
             result = internalTables->getEntry(transaction, tableName);
         }
-    } else {
-        result = tables->getEntry(transaction, tableName);
     }
     // LCOV_EXCL_STOP
     return result->ptrCast<TableCatalogEntry>();
@@ -178,6 +195,7 @@ NodeTableCatalogEntry* Catalog::getPartitionParentForWrite(Transaction* transact
     table_id_t tableID) {
     auto* entry = getTableCatalogEntry(transaction, tableID)->ptrCast<NodeTableCatalogEntry>();
     DASSERT(entry->isPartitioned());
+    std::shared_lock tablesLck{tablesSwapMtx};
     return tables->copyTableEntryForWrite(transaction, entry->getName())
         ->ptrCast<NodeTableCatalogEntry>();
 }
@@ -186,11 +204,14 @@ template<TableCatalogEntryType T>
 std::vector<T*> Catalog::getTableEntries(const Transaction* transaction, bool useInternal,
     CatalogEntryType entryType) const {
     std::vector<T*> result;
-    for (auto& [_, entry] : tables->getEntries(transaction)) {
-        if (entry->getType() != entryType) {
-            continue;
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        for (auto& [_, entry] : tables->getEntries(transaction)) {
+            if (entry->getType() != entryType) {
+                continue;
+            }
+            result.push_back(entry->template ptrCast<T>());
         }
-        result.push_back(entry->template ptrCast<T>());
     }
     if (useInternal) {
         for (auto& [_, entry] : internalTables->getEntries(transaction)) {
@@ -218,8 +239,11 @@ std::vector<RelGroupCatalogEntry*> Catalog::getRelGroupEntries(const Transaction
 std::vector<TableCatalogEntry*> Catalog::getTableEntries(const Transaction* transaction,
     bool useInternal) const {
     std::vector<TableCatalogEntry*> result;
-    for (auto& [_, entry] : tables->getEntries(transaction)) {
-        result.push_back(entry->ptrCast<TableCatalogEntry>());
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        for (auto& [_, entry] : tables->getEntries(transaction)) {
+            result.push_back(entry->ptrCast<TableCatalogEntry>());
+        }
     }
     if (useInternal) {
         for (auto& [_, entry] : internalTables->getEntries(transaction)) {
@@ -256,18 +280,24 @@ void Catalog::dropTableEntry(Transaction* transaction, const TableCatalogEntry* 
             dropSerialSequence(transaction, child);
             notifyPartitionDropped(nodeEntry->getTableID(),
                 child->ptrCast<NodeTableCatalogEntry>()->getPartitionIndex());
-            if (tables->containsEntry(transaction, child->getName())) {
-                tables->dropEntry(transaction, child->getName(), child->getOID());
-            } else {
-                internalTables->dropEntry(transaction, child->getName(), child->getOID());
+            {
+                std::shared_lock tablesLck{tablesSwapMtx};
+                if (tables->containsEntry(transaction, child->getName())) {
+                    tables->dropEntry(transaction, child->getName(), child->getOID());
+                } else {
+                    internalTables->dropEntry(transaction, child->getName(), child->getOID());
+                }
             }
             dropNodeTableSubgraph(transaction, child->getName());
         }
     }
-    if (tables->containsEntry(transaction, entry->getName())) {
-        tables->dropEntry(transaction, entry->getName(), entry->getOID());
-    } else {
-        internalTables->dropEntry(transaction, entry->getName(), entry->getOID());
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        if (tables->containsEntry(transaction, entry->getName())) {
+            tables->dropEntry(transaction, entry->getName(), entry->getOID());
+        } else {
+            internalTables->dropEntry(transaction, entry->getName(), entry->getOID());
+        }
     }
     dropNodeTableSubgraph(transaction, entry->getName());
 }
@@ -281,24 +311,33 @@ void Catalog::dropMacroEntry(Transaction* transaction, const ScalarMacroCatalogE
 
 void Catalog::alterTableEntry(Transaction* transaction, const BoundAlterInfo& info) {
     // Capture whether the renamed entry is a node table before the rename clears its name.
-    const auto isNodeTable = tables->containsEntry(transaction, info.tableName) &&
-                             tables->getEntry(transaction, info.tableName)->getType() ==
-                                 CatalogEntryType::NODE_TABLE_ENTRY;
-    tables->alterTableEntry(transaction, info);
+    bool isNodeTable = false;
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        isNodeTable = tables->containsEntry(transaction, info.tableName) &&
+                      tables->getEntry(transaction, info.tableName)->getType() ==
+                          CatalogEntryType::NODE_TABLE_ENTRY;
+        tables->alterTableEntry(transaction, info);
+    }
     if (info.alterType == AlterType::RENAME) {
-        // Keep the cached table names on UNIQUE constraints in sync with the rename.
-        // The cache is display-only (SHOW CONSTRAINTS re-resolves live via tableID),
-        // so an in-place update is sufficient.
+        // Keep the cached table names on UNIQUE constraints in sync with the rename via MVCC
+        // versioning so concurrent snapshot readers and rollbacks observe consistent names.
         const auto& renameInfo = info.extraInfo->constPtrCast<BoundExtraRenameTableInfo>();
-        if (tables->containsEntry(transaction, renameInfo->newName)) {
-            auto* renamedEntry = tables->getEntry(transaction, renameInfo->newName);
-            if (renamedEntry->getType() == CatalogEntryType::NODE_TABLE_ENTRY ||
-                renamedEntry->getType() == CatalogEntryType::REL_GROUP_ENTRY) {
-                const auto renamedTableID =
-                    renamedEntry->ptrCast<TableCatalogEntry>()->getTableID();
-                for (auto* constraint : getConstraintEntries(transaction, renamedTableID)) {
-                    constraint->setTableName(renameInfo->newName);
+        auto renamedTableID = INVALID_TABLE_ID;
+        {
+            std::shared_lock tablesLck{tablesSwapMtx};
+            if (tables->containsEntry(transaction, renameInfo->newName)) {
+                auto* renamedEntry = tables->getEntry(transaction, renameInfo->newName);
+                if (renamedEntry->getType() == CatalogEntryType::NODE_TABLE_ENTRY ||
+                    renamedEntry->getType() == CatalogEntryType::REL_GROUP_ENTRY) {
+                    renamedTableID = renamedEntry->ptrCast<TableCatalogEntry>()->getTableID();
                 }
+            }
+        }
+        if (renamedTableID != INVALID_TABLE_ID) {
+            for (auto* constraint : getConstraintEntries(transaction, renamedTableID)) {
+                constraints->updateConstraintTableName(transaction, constraint->getName(),
+                    renameInfo->newName);
             }
         }
     }
@@ -321,9 +360,12 @@ void Catalog::alterTableEntry(Transaction* transaction, const BoundAlterInfo& in
                     std::make_unique<BoundExtraRenameTableInfo>(
                         std::format("{}_p{}", renameInfo->newName, child->getPartitionIndex())),
                     ConflictAction::ON_CONFLICT_THROW);
-                tables->alterTableEntry(transaction, childRenameInfo,
-                    true /* skipLoggingToWAL: implied by the parent's rename record; replaying
-                            that record re-runs this loop */);
+                {
+                    std::shared_lock tablesLck{tablesSwapMtx};
+                    tables->alterTableEntry(transaction, childRenameInfo,
+                        true /* skipLoggingToWAL: implied by the parent's rename record; replaying
+                                that record re-runs this loop */);
+                }
                 dropNodeTableSubgraph(transaction, oldChildName);
                 createNodeTableSubgraph(transaction,
                     childRenameInfo.extraInfo->constPtrCast<BoundExtraRenameTableInfo>()->newName);
@@ -333,10 +375,12 @@ void Catalog::alterTableEntry(Transaction* transaction, const BoundAlterInfo& in
 }
 
 void Catalog::addTableEntry(std::unique_ptr<TableCatalogEntry> entry) {
+    std::shared_lock tablesLck{tablesSwapMtx};
     tables->createEntry(&transaction::DUMMY_TRANSACTION, std::move(entry));
 }
 
 void Catalog::addTableEntry(Transaction* transaction, std::unique_ptr<TableCatalogEntry> entry) {
+    std::shared_lock tablesLck{tablesSwapMtx};
     tables->createEntry(transaction, std::move(entry), true /* skipLoggingToWAL */);
 }
 
@@ -345,9 +389,12 @@ CatalogEntry* Catalog::createRelGroupEntry(Transaction* transaction,
     const auto extraInfo = info.extraInfo->ptrCast<BoundExtraCreateRelTableGroupInfo>();
     std::vector<RelTableCatalogInfo> relTableInfos;
     DASSERT(extraInfo->relTableInfos.size() > 0);
-    for (auto& relTableInfo : extraInfo->relTableInfos) {
-        relTableInfos.emplace_back(relTableInfo.nodePair, tables->getNextOID(),
-            relTableInfo.srcMultiplicity, relTableInfo.dstMultiplicity);
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        for (auto& relTableInfo : extraInfo->relTableInfos) {
+            relTableInfos.emplace_back(relTableInfo.nodePair, tables->getNextOID(),
+                relTableInfo.srcMultiplicity, relTableInfo.dstMultiplicity);
+        }
     }
     auto relGroupEntry = std::make_unique<RelGroupCatalogEntry>(info.tableName,
         extraInfo->srcMultiplicity, extraInfo->dstMultiplicity, extraInfo->storageDirection,
@@ -360,6 +407,7 @@ CatalogEntry* Catalog::createRelGroupEntry(Transaction* transaction,
     DASSERT(info.hasParent == false);
     relGroupEntry->setHasParent(info.hasParent);
     createSerialSequence(transaction, relGroupEntry.get(), info.isInternal);
+    std::shared_lock tablesLck{tablesSwapMtx};
     auto catalogSet = info.isInternal ? internalTables.get() : tables.get();
     catalogSet->createEntry(transaction, std::move(relGroupEntry));
     return catalogSet->getEntry(transaction, info.tableName);
@@ -820,9 +868,13 @@ CatalogEntry* Catalog::createNodeTableEntry(Transaction* transaction,
     }
     entry->setHasParent(info.hasParent);
     createSerialSequence(transaction, entry.get(), info.isInternal);
-    auto catalogSet = info.isInternal ? internalTables.get() : tables.get();
-    catalogSet->createEntry(transaction, std::move(entry));
-    auto* parentEntry = catalogSet->getEntry(transaction, info.tableName);
+    CatalogEntry* parentEntry = nullptr;
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        auto catalogSet = info.isInternal ? internalTables.get() : tables.get();
+        catalogSet->createEntry(transaction, std::move(entry));
+        parentEntry = catalogSet->getEntry(transaction, info.tableName);
+    }
     // A node table is itself a subgraph; register it so SHOW_GRAPHS lists it.
     createNodeTableSubgraph(transaction, info.tableName);
 
@@ -851,7 +903,12 @@ CatalogEntry* Catalog::createNodeTableEntry(Transaction* transaction,
             child->setHasParent(info.hasParent);
             child->setParentInfo(parent->getTableID(), i);
             createSerialSequence(transaction, child.get(), info.isInternal);
-            auto childOID = catalogSet->createEntry(transaction, std::move(child));
+            oid_t childOID = INVALID_OID;
+            {
+                std::shared_lock tablesLck{tablesSwapMtx};
+                auto childCatalogSet = info.isInternal ? internalTables.get() : tables.get();
+                childOID = childCatalogSet->createEntry(transaction, std::move(child));
+            }
             // Each partition subgraph is a node table and therefore its own subgraph.
             createNodeTableSubgraph(transaction, childName);
             parent->addChildTableID(childOID);
@@ -926,7 +983,10 @@ void Catalog::dropGraph(Transaction* transaction, const std::string& name) {
 }
 
 void Catalog::serialize(Serializer& ser) const {
-    tables->serialize(ser);
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        tables->serialize(ser);
+    }
     sequences->serialize(ser);
     functions->serialize(ser);
     types->serialize(ser);
@@ -942,7 +1002,10 @@ void Catalog::serialize(Serializer& ser) const {
 void Catalog::serializeSnapshot(Serializer& ser, common::transaction_t snapshotTS) const {
     const Transaction snapshotTxn(TransactionType::CHECKPOINT, Transaction::DUMMY_TRANSACTION_ID,
         snapshotTS);
-    tables->serializeSnapshot(ser, &snapshotTxn);
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        tables->serializeSnapshot(ser, &snapshotTxn);
+    }
     sequences->serializeSnapshot(ser, &snapshotTxn);
     functions->serializeSnapshot(ser, &snapshotTxn);
     types->serializeSnapshot(ser, &snapshotTxn);
@@ -956,7 +1019,10 @@ void Catalog::serializeSnapshot(Serializer& ser, common::transaction_t snapshotT
 }
 
 void Catalog::deserialize(Deserializer& deSer, bool hasGraphs) {
-    tables = CatalogSet::deserialize(this, deSer);
+    {
+        std::unique_lock tablesLck{tablesSwapMtx};
+        tables = CatalogSet::deserialize(this, deSer);
+    }
     sequences = CatalogSet::deserialize(this, deSer);
     functions = CatalogSet::deserialize(this, deSer);
     registerBuiltInFunctions();

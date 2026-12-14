@@ -26,5 +26,6 @@ add_lbug_test(unique_constraint_art_test unique_constraint_art_test.cpp)
 add_lbug_test(legacy_catalog_test legacy_catalog_test.cpp)
 add_lbug_test(in_mem_file_writer_test in_mem_file_writer_test.cpp)
 add_lbug_test(index_holder_reclaim_test index_holder_reclaim_test.cpp)
+add_lbug_test(art_mvcc_and_cache_test art_mvcc_and_cache_test.cpp)
 
 target_include_directories(compression_test PRIVATE ${PROJECT_SOURCE_DIR}/third_party/alp/include)

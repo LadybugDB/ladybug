@@ -19,6 +19,9 @@ namespace transaction {
 class Transaction;
 } // namespace transaction
 
+namespace main {
+class ClientContext;
+} // namespace main
 namespace storage {
 class StorageManager;
 
@@ -42,6 +45,7 @@ struct PlannerTableStats {
     common::table_id_t tableID = common::INVALID_TABLE_ID;
     common::TableType tableType = common::TableType::NODE;
     uint64_t tableChangeEpoch = 0;
+    uint64_t catalogPlanVersion = 0;
     std::optional<TableStats> storageStats;
     std::array<std::optional<PlannerRelDirectionStats>, common::NUM_REL_DIRECTIONS>
         relDirectionStats;
@@ -52,6 +56,7 @@ struct PlannerTableStats {
         result.tableID = tableID;
         result.tableType = tableType;
         result.tableChangeEpoch = tableChangeEpoch;
+        result.catalogPlanVersion = catalogPlanVersion;
         if (storageStats.has_value()) {
             result.storageStats = storageStats->copy();
         }
@@ -60,6 +65,17 @@ struct PlannerTableStats {
         return result;
     }
 };
+
+PlannerTableStats buildCommittedPlannerTableStats(StorageManager& storageManager,
+    const catalog::Catalog& catalog, main::ClientContext* context,
+    const catalog::TableCatalogEntry& tableEntry,
+    common::table_id_t physicalTableID = common::INVALID_TABLE_ID,
+    PlannerStatsMode mode = PlannerStatsMode::ANALYZE);
+
+void applyLocalPlannerTableStats(PlannerTableStats& plannerStats, StorageManager& storageManager,
+    const catalog::Catalog& catalog, const transaction::Transaction* transaction,
+    const catalog::TableCatalogEntry& tableEntry,
+    common::table_id_t physicalTableID = common::INVALID_TABLE_ID);
 
 PlannerTableStats buildPlannerTableStats(StorageManager& storageManager,
     const catalog::Catalog& catalog, const transaction::Transaction* transaction,

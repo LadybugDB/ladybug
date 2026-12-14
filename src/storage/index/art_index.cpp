@@ -680,10 +680,6 @@ ArtPrimaryKeyIndex::ArtPrimaryKeyIndex(IndexInfo indexInfo,
 }
 
 ArtPrimaryKeyIndex::~ArtPrimaryKeyIndex() {
-    {
-        std::lock_guard lck{undoTarget->mutex};
-        undoTarget->index = nullptr;
-    }
     if (!shouldPrintDestructorStats()) {
         clear();
         return;
@@ -890,8 +886,23 @@ bool ArtPrimaryKeyIndex::insertInternal(const ArtKey& key, offset_t offset,
             }
         }
     }
-    node->offset = offset;
-    node->overflowOffsets.reset();
+    if (!node->offset.has_value()) {
+        node->offset = offset;
+        return true;
+    }
+    if (node->offset.value() == offset) {
+        return true;
+    }
+    // Retain older (deleted) offsets alongside the new offset so concurrent snapshot readers
+    // continue to see the row version visible to their snapshot.
+    mayHaveDeadEntries = true;
+    if (!node->overflowOffsets) {
+        node->overflowOffsets = std::make_unique<std::vector<offset_t>>();
+    }
+    if (std::find(node->overflowOffsets->begin(), node->overflowOffsets->end(), offset) ==
+        node->overflowOffsets->end()) {
+        node->overflowOffsets->push_back(offset);
+    }
     return true;
 }
 
@@ -908,9 +919,10 @@ void ArtPrimaryKeyIndex::insertSecondaryInternal(const ArtKey& key, offset_t off
     if (!node->overflowOffsets) {
         node->overflowOffsets = std::make_unique<std::vector<offset_t>>();
     }
-    DASSERT(std::find(node->overflowOffsets->begin(), node->overflowOffsets->end(), offset) ==
-            node->overflowOffsets->end());
-    node->overflowOffsets->push_back(offset);
+    if (std::find(node->overflowOffsets->begin(), node->overflowOffsets->end(), offset) ==
+        node->overflowOffsets->end()) {
+        node->overflowOffsets->push_back(offset);
+    }
 }
 
 bool ArtPrimaryKeyIndex::lookup(const ArtKey& key, offset_t& result,
@@ -1089,27 +1101,6 @@ bool ArtPrimaryKeyIndex::eraseOffsetFromLeaf(Node& node, offset_t offset) {
         node.overflowOffsets.reset();
     }
     return found;
-}
-
-void ArtPrimaryKeyIndex::eraseOffsetRangesFromLeaf(Node& node, const OffsetRanges& ranges) {
-    auto inRange = [&](offset_t offset) {
-        const auto range = std::upper_bound(ranges.begin(), ranges.end(), offset,
-            [](offset_t value, const auto& r) { return value < r.second; });
-        return range != ranges.end() && range->first <= offset;
-    };
-    if (node.overflowOffsets) {
-        std::erase_if(*node.overflowOffsets, inRange);
-    }
-    if (node.offset.has_value() && inRange(node.offset.value())) {
-        node.offset.reset();
-    }
-    if (!node.offset.has_value() && node.overflowOffsets && !node.overflowOffsets->empty()) {
-        node.offset = node.overflowOffsets->back();
-        node.overflowOffsets->pop_back();
-    }
-    if (node.overflowOffsets && node.overflowOffsets->empty()) {
-        node.overflowOffsets.reset();
-    }
 }
 
 bool ArtPrimaryKeyIndex::eraseInternal(Node& node, const std::vector<uint8_t>& key, uint64_t depth,
@@ -1365,42 +1356,6 @@ void ArtPrimaryKeyIndex::pruneChildren(Node& node, F&& visit) {
     }
 }
 
-bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset) {
-    eraseOffsetFromLeaf(node, offset);
-    pruneChildren(node, [&](uint8_t, Node& child) { return eraseOffsetInternal(child, offset); });
-    return node.empty();
-}
-
-bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset,
-    std::vector<uint8_t>& reversedKey, bool& found) {
-    found = eraseOffsetFromLeaf(node, offset);
-    pruneChildren(node, [&](uint8_t byte, Node& child) {
-        if (found) {
-            return eraseOffsetInternal(child, offset);
-        }
-        const auto isEmpty = eraseOffsetInternal(child, offset, reversedKey, found);
-        if (found) {
-            reversedKey.push_back(byte);
-        }
-        return isEmpty;
-    });
-    if (found) {
-        reversedKey.insert(reversedKey.end(), node.prefix.rbegin(), node.prefix.rend());
-    }
-    return node.empty();
-}
-
-std::optional<std::vector<uint8_t>> ArtPrimaryKeyIndex::eraseOffsetInternal(offset_t offset) {
-    std::vector<uint8_t> reversedKey;
-    auto found = false;
-    eraseOffsetInternal(root, offset, reversedKey, found);
-    if (!found) {
-        return std::nullopt;
-    }
-    std::reverse(reversedKey.begin(), reversedKey.end());
-    return reversedKey;
-}
-
 bool ArtPrimaryKeyIndex::eraseOffsetUnderKey(Node& node, const std::vector<uint8_t>& key,
     uint64_t depth, offset_t offset) {
     if (matchPrefix(node.prefix, key, depth) != node.prefix.size()) {
@@ -1422,86 +1377,77 @@ bool ArtPrimaryKeyIndex::eraseOffsetUnderKey(Node& node, const std::vector<uint8
     return node.empty();
 }
 
-bool ArtPrimaryKeyIndex::eraseOffsetRangesInternal(Node& node, const OffsetRanges& ranges) {
-    eraseOffsetRangesFromLeaf(node, ranges);
-    pruneChildren(node,
-        [&](uint8_t, Node& child) { return eraseOffsetRangesInternal(child, ranges); });
+bool ArtPrimaryKeyIndex::pruneEntriesInternal(Node& node, std::vector<uint8_t>& key,
+    const std::function<bool(const std::vector<uint8_t>&, offset_t)>& keepEntry, bool& prunedAny) {
+    const auto prevSize = key.size();
+    key.insert(key.end(), node.prefix.begin(), node.prefix.end());
+    if (node.hasOffsets()) {
+        if (node.overflowOffsets) {
+            const auto beforeSize = node.overflowOffsets->size();
+            std::erase_if(*node.overflowOffsets,
+                [&](offset_t offset) { return !keepEntry(key, offset); });
+            if (node.overflowOffsets->size() != beforeSize) {
+                prunedAny = true;
+            }
+        }
+        if (node.offset.has_value() && !keepEntry(key, node.offset.value())) {
+            node.offset.reset();
+            prunedAny = true;
+        }
+        if (!node.offset.has_value() && node.overflowOffsets && !node.overflowOffsets->empty()) {
+            node.offset = node.overflowOffsets->back();
+            node.overflowOffsets->pop_back();
+        }
+        if (node.overflowOffsets && node.overflowOffsets->empty()) {
+            node.overflowOffsets.reset();
+        }
+    }
+    pruneChildren(node, [&](uint8_t byte, Node& child) {
+        key.push_back(byte);
+        const auto empty = pruneEntriesInternal(child, key, keepEntry, prunedAny);
+        key.pop_back();
+        return empty;
+    });
+    key.resize(prevSize);
     return node.empty();
 }
 
-void ArtPrimaryKeyIndex::logUndo(transaction::Transaction* transaction, UndoEntry entry) {
-    if (transaction == nullptr || !transaction->shouldAppendToUndoBuffer()) {
-        return;
-    }
-    const auto transactionID = transaction->getID();
-    auto [it, isNewTransaction] = undoLogs.try_emplace(transactionID);
-    if (isNewTransaction) {
-        auto end = [target = undoTarget, transactionID](bool rolledBack) {
-            std::lock_guard lck{target->mutex};
-            if (target->index != nullptr) {
-                target->index->endTransaction(transactionID, rolledBack);
-            }
-        };
-        transaction->pushCommitCallback([end](transaction::Transaction&) { end(false); });
-        transaction->pushRollbackCallback([end](transaction::Transaction&) { end(true); });
-    }
-    auto& undoLog = it->second;
-    // Adjacent inserted ranges are merged, so a large COPY needs few entries.
-    if (entry.kind == UndoEntry::Kind::INSERTED_RANGE && !undoLog.empty() &&
-        undoLog.back().kind == UndoEntry::Kind::INSERTED_RANGE &&
-        undoLog.back().endOffset == entry.startOffset) {
-        undoLog.back().endOffset = entry.endOffset;
-        return;
-    }
-    undoLog.push_back(std::move(entry));
-}
-
-void ArtPrimaryKeyIndex::endTransaction(transaction_t transactionID, bool rolledBack) {
+bool ArtPrimaryKeyIndex::pruneEntries(
+    const std::function<bool(const std::vector<uint8_t>&, offset_t)>& keepEntry,
+    bool clearDeadFlag) {
     std::lock_guard lck{mutex};
-    const auto it = undoLogs.find(transactionID);
-    if (it == undoLogs.end()) {
-        return;
+    if (!mayHaveDeadEntries) {
+        return false;
     }
-    if (rolledBack) {
-        rollbackChanges(it->second);
+    materializeDiskTree();
+    std::vector<uint8_t> key;
+    bool prunedAny = false;
+    if (pruneEntriesInternal(root, key, keepEntry, prunedAny)) {
+        resetNodePayload(root);
+        root.prefix.shrink_to_fit();
     }
-    undoLogs.erase(it);
+    if (prunedAny) {
+        dirty = true;
+    }
+    if (clearDeadFlag) {
+        mayHaveDeadEntries = false;
+    }
+    return prunedAny;
 }
 
-void ArtPrimaryKeyIndex::rollbackChanges(const std::vector<UndoEntry>& undoLog) {
-    // The changes being undone loaded the tree, and checkpoints wait for write transactions, so
-    // this reads nothing from disk.
-    materializeDiskTree();
-    dirty = true;
-    // Inserted ranges cover only the transaction's new rows, none of which may stay in the tree,
-    // so they are erased after the other entries, all in one walk.
-    OffsetRanges insertedRanges;
-    for (auto entry = undoLog.rbegin(); entry != undoLog.rend(); ++entry) {
-        switch (entry->kind) {
-        case UndoEntry::Kind::INSERTED_RANGE:
-            insertedRanges.emplace_back(entry->startOffset, entry->endOffset);
-            break;
-        case UndoEntry::Kind::INSERTED_KEY:
-            eraseOffsetUnderKey(root, entry->key, 0, entry->startOffset);
-            break;
-        case UndoEntry::Kind::ERASED_KEY:
-            insertSecondaryInternal(ArtKey{entry->key}, entry->startOffset);
-            break;
-        }
-    }
-    if (insertedRanges.empty()) {
-        return;
-    }
-    std::sort(insertedRanges.begin(), insertedRanges.end());
-    OffsetRanges merged{insertedRanges.front()};
-    for (const auto& range : insertedRanges) {
-        if (range.first <= merged.back().second) {
-            merged.back().second = std::max(merged.back().second, range.second);
-        } else {
-            merged.push_back(range);
-        }
-    }
-    eraseOffsetRangesInternal(root, merged);
+bool ArtPrimaryKeyIndex::hasPotentialDeadEntries() const {
+    std::lock_guard lck{mutex};
+    return mayHaveDeadEntries;
+}
+
+void ArtPrimaryKeyIndex::markMayHaveDeadEntries() {
+    std::lock_guard lck{mutex};
+    mayHaveDeadEntries = true;
+}
+
+void ArtPrimaryKeyIndex::clearMayHaveDeadEntries() {
+    std::lock_guard lck{mutex};
+    mayHaveDeadEntries = false;
 }
 
 void ArtPrimaryKeyIndex::commitInsert(transaction::Transaction* transaction,
@@ -1527,9 +1473,6 @@ void ArtPrimaryKeyIndex::commitInsert(transaction::Transaction* transaction,
         }
         if (!indexInfo.isPrimary) {
             insertSecondaryInternal(key, offset);
-            if (artInsertState.logUndo) {
-                logUndo(transaction, {UndoEntry::Kind::INSERTED_RANGE, {}, offset, offset + 1});
-            }
             continue;
         }
         // A FLOAT or DOUBLE zero also clashes with the other zero (see setOtherZeroKey), except in
@@ -1549,44 +1492,35 @@ std::unique_ptr<Index::UpdateState> ArtPrimaryKeyIndex::initUpdateState(main::Cl
     return std::make_unique<UpdateState>();
 }
 
-void ArtPrimaryKeyIndex::update(transaction::Transaction* transaction,
-    const ValueVector& nodeIDVector, ValueVector& propertyVector, UpdateState&) {
+void ArtPrimaryKeyIndex::update(transaction::Transaction*, const ValueVector& nodeIDVector,
+    ValueVector& propertyVector, UpdateState&) {
     if (indexInfo.isPrimary) {
         UNREACHABLE_CODE;
     }
     std::lock_guard lck{mutex};
     materializeDiskTree();
     dirty = true;
+    // Append-only MVCC: keep the previous (oldKey, offset) entry so concurrent snapshot readers
+    // still find the row under its old key; residual value checks filter superseded entries and
+    // checkpoint prunes entries past the retention horizon.
+    mayHaveDeadEntries = true;
     for (auto i = 0u; i < nodeIDVector.state->getSelSize(); i++) {
         const auto nodeIDPos = nodeIDVector.state->getSelVector()[i];
         const auto offset = nodeIDVector.readNodeOffset(nodeIDPos);
-        if (auto erasedKey = eraseOffsetInternal(offset)) {
-            logUndo(transaction, {UndoEntry::Kind::ERASED_KEY, std::move(*erasedKey), offset, 0});
-        }
         const auto keyPos = propertyVector.state->getSelVector()[i];
         const auto key = ArtKey::encode(&propertyVector, keyPos);
         if (!key.empty()) {
             insertSecondaryInternal(key, offset);
-            logUndo(transaction, {UndoEntry::Kind::INSERTED_KEY, key.getBytes(), offset, 0});
         }
     }
 }
 
-void ArtPrimaryKeyIndex::delete_(transaction::Transaction* transaction,
-    const ValueVector& nodeIDVector, DeleteState&) {
-    if (indexInfo.isPrimary) {
-        return;
-    }
+void ArtPrimaryKeyIndex::delete_(transaction::Transaction*, const ValueVector&, DeleteState&) {
+    // Append-only MVCC: do not erase entries in place. Visibility checks hide deleted rows from
+    // newer transactions while preserving snapshot isolation for older readers; checkpoint prunes
+    // dead entries past the retention horizon.
     std::lock_guard lck{mutex};
-    materializeDiskTree();
-    dirty = true;
-    for (auto i = 0u; i < nodeIDVector.state->getSelSize(); i++) {
-        const auto nodeIDPos = nodeIDVector.state->getSelVector()[i];
-        const auto offset = nodeIDVector.readNodeOffset(nodeIDPos);
-        if (auto erasedKey = eraseOffsetInternal(offset)) {
-            logUndo(transaction, {UndoEntry::Kind::ERASED_KEY, std::move(*erasedKey), offset, 0});
-        }
-    }
+    mayHaveDeadEntries = true;
 }
 
 bool ArtPrimaryKeyIndex::lookupAll(const transaction::Transaction*, ValueVector* keyVector,
@@ -1615,6 +1549,10 @@ bool ArtPrimaryKeyIndex::lookupAll(const transaction::Transaction*, ValueVector*
     };
     appendKeyOffsets(ArtKey::encode(keyVector, vectorPos));
     appendKeyOffsets(otherKey);
+    if (!otherKey.empty() && results.size() > 1) {
+        std::sort(results.begin(), results.end());
+        results.erase(std::unique(results.begin(), results.end()), results.end());
+    }
     return !results.empty();
 }
 
@@ -1720,7 +1658,8 @@ static bool encodeRangeBounds(ValueVector* lowerBoundVector, uint64_t lowerBound
 template<class READER>
 static void collectDiskRange(READER& reader, std::vector<uint8_t>& key, const ArtKey* lowerBound,
     bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive, idx_t maxResults,
-    std::vector<offset_t>& results, visible_func isVisible) {
+    std::vector<offset_t>& results, const visible_func& isVisible,
+    std::unordered_set<offset_t>* seenOffsets) {
     const auto header = readArtDiskNodeHeader(reader);
     const auto keySizeBeforePrefix = key.size();
     key.insert(key.end(), header.prefix.begin(), header.prefix.end());
@@ -1731,7 +1670,8 @@ static void collectDiskRange(READER& reader, std::vector<uint8_t>& key, const Ar
     if (!header.offsets.empty() && satisfiesLowerBound(key, lowerBound, lowerInclusive) &&
         satisfiesUpperBound(key, upperBound, upperInclusive)) {
         for (const auto offset : header.offsets) {
-            if (isVisible(offset)) {
+            if (isVisible(offset) &&
+                (seenOffsets == nullptr || seenOffsets->insert(offset).second)) {
                 results.push_back(offset);
                 if (results.size() >= maxResults) {
                     key.resize(keySizeBeforePrefix);
@@ -1748,7 +1688,7 @@ static void collectDiskRange(READER& reader, std::vector<uint8_t>& key, const Ar
         key.push_back(byte);
         if (mayReachLowerBound(key, lowerBound) && satisfiesUpperBound(key, upperBound, true)) {
             collectDiskRange(reader, key, lowerBound, lowerInclusive, upperBound, upperInclusive,
-                maxResults, results, isVisible);
+                maxResults, results, isVisible, seenOffsets);
         } else {
             reader.skip(childSize);
         }
@@ -1841,7 +1781,8 @@ void ArtPrimaryKeyIndex::forEachChildInKeyOrder(const Node& node, F&& visit) {
 
 void ArtPrimaryKeyIndex::collectRange(const Node& node, std::vector<uint8_t>& key,
     const ArtKey* lowerBound, bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive,
-    idx_t maxResults, std::vector<offset_t>& results, visible_func isVisible) const {
+    idx_t maxResults, std::vector<offset_t>& results, const visible_func& isVisible,
+    std::unordered_set<offset_t>* seenOffsets) const {
     const auto keySizeBeforePrefix = key.size();
     key.insert(key.end(), node.prefix.begin(), node.prefix.end());
     if (results.size() >= maxResults) {
@@ -1850,7 +1791,8 @@ void ArtPrimaryKeyIndex::collectRange(const Node& node, std::vector<uint8_t>& ke
     }
     if (node.hasOffsets() && satisfiesLowerBound(key, lowerBound, lowerInclusive) &&
         satisfiesUpperBound(key, upperBound, upperInclusive)) {
-        if (node.offset.has_value() && isVisible(node.offset.value())) {
+        if (node.offset.has_value() && isVisible(node.offset.value()) &&
+            (seenOffsets == nullptr || seenOffsets->insert(node.offset.value()).second)) {
             results.push_back(node.offset.value());
             if (results.size() >= maxResults) {
                 key.resize(keySizeBeforePrefix);
@@ -1859,7 +1801,8 @@ void ArtPrimaryKeyIndex::collectRange(const Node& node, std::vector<uint8_t>& ke
         }
         if (node.overflowOffsets) {
             for (const auto offset : *node.overflowOffsets) {
-                if (isVisible(offset)) {
+                if (isVisible(offset) &&
+                    (seenOffsets == nullptr || seenOffsets->insert(offset).second)) {
                     results.push_back(offset);
                     if (results.size() >= maxResults) {
                         key.resize(keySizeBeforePrefix);
@@ -1873,7 +1816,7 @@ void ArtPrimaryKeyIndex::collectRange(const Node& node, std::vector<uint8_t>& ke
         key.push_back(byte);
         if (mayReachLowerBound(key, lowerBound) && satisfiesUpperBound(key, upperBound, true)) {
             collectRange(child, key, lowerBound, lowerInclusive, upperBound, upperInclusive,
-                maxResults, results, isVisible);
+                maxResults, results, isVisible, seenOffsets);
         }
         key.pop_back();
         return results.size() < maxResults;
@@ -1917,17 +1860,19 @@ bool ArtPrimaryKeyIndex::scanPrimaryKeyRange(ValueVector* lowerBoundVector, uint
     const auto* lowerBoundPtr = lowerBound.has_value() ? &*lowerBound : nullptr;
     const auto* upperBoundPtr = upperBound.has_value() ? &*upperBound : nullptr;
     std::vector<uint8_t> key;
+    std::unordered_set<offset_t> seenOffsets;
+    auto* seenOffsetsPtr = indexInfo.isPrimary ? nullptr : &seenOffsets;
     if (diskBacked) {
         if (!hasDiskTree()) {
             return true;
         }
         ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
         collectDiskRange(reader, key, lowerBoundPtr, lowerInclusive, upperBoundPtr, upperInclusive,
-            maxResults, results, std::move(isVisible));
+            maxResults, results, isVisible, seenOffsetsPtr);
         return true;
     }
     collectRange(root, key, lowerBoundPtr, lowerInclusive, upperBoundPtr, upperInclusive,
-        maxResults, results, std::move(isVisible));
+        maxResults, results, isVisible, seenOffsetsPtr);
     return true;
 }
 
@@ -1973,6 +1918,20 @@ void ArtPrimaryKeyIndex::discardPrimaryKeyAt(ValueVector* keyVector, uint64_t po
     materializeDiskTree();
     dirty = true;
     erase(ArtKey::encode(keyVector, pos));
+}
+
+void ArtPrimaryKeyIndex::discardPrimaryKeyOffset(ValueVector* keyVector, uint64_t pos,
+    offset_t offset) {
+    std::lock_guard lck{mutex};
+    materializeDiskTree();
+    const auto key = ArtKey::encode(keyVector, pos);
+    if (!key.empty()) {
+        dirty = true;
+        if (eraseOffsetUnderKey(root, key.getBytes(), 0, offset)) {
+            resetNodePayload(root);
+            root.prefix.shrink_to_fit();
+        }
+    }
 }
 
 } // namespace storage

@@ -31,6 +31,8 @@ public:
     virtual void rollbackInsert(main::ClientContext* context, common::node_group_idx_t nodeGroupIdx,
         common::row_idx_t startRow, common::row_idx_t numRows) const;
 
+    virtual void onCommittedChange() const {}
+
 private:
     catalog::Catalog* ownerCatalog;
 };

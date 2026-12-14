@@ -117,6 +117,7 @@ public:
         common::row_idx_t numRows, common::transaction_t commitTS) const override;
     void rollbackInsert(main::ClientContext* context, common::node_group_idx_t nodeGroupIdx,
         common::row_idx_t startRow, common::row_idx_t numRows) const override;
+    void onCommittedChange() const override;
 
 private:
     NodeTable* table;
@@ -349,6 +350,13 @@ private:
     // target lends its node group to the check and keeps the group of a visible row.
     bool isRowVisible(const transaction::Transaction* transaction, common::offset_t offset,
         const PKLookupTarget* target, bool missingRowIsCorruptIndex) const;
+    // Visibility check strictly against shared committed nodeGroups (never consulting
+    // LocalNodeTable and never throwing on rolled-back/truncated offsets). Used when probing
+    // shared append-only ART indexes whose entries cover committed/COPY rows only.
+    bool isCommittedRowVisible(const transaction::Transaction* transaction,
+        common::offset_t offset) const;
+    void pruneArtIndexesForCheckpoint(const transaction::Transaction* checkpointTxn,
+        common::transaction_t retentionHorizon);
     // A null target is resolved lazily, only when the lookup reaches the index.
     bool lookupPKImpl(const transaction::Transaction* transaction, const PKLookupTarget* target,
         common::ValueVector* keyVector, uint64_t vectorPos, common::offset_t& result) const;
@@ -370,6 +378,9 @@ private:
         const Index& index) const;
     // Appends the visible local rows whose ART-encoded key satisfies matches(const ArtKey&) until
     // results holds maxResults offsets.
+    template<typename MATCHES>
+    void filterSecondaryArtCandidates(const transaction::Transaction* transaction,
+        const Index& index, std::vector<common::offset_t>& candidates, MATCHES&& matches) const;
     template<typename MATCHES>
     void lookupUncommittedRows(const transaction::Transaction* transaction,
         LocalNodeTable& localNodeTable, const Index& index, MATCHES&& matches,

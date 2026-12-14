@@ -433,7 +433,7 @@ bool TransactionManager::hasLocalWriterOtherThan(const std::string& ownerCatalog
 
 TransactionManager* TransactionManager::Get(const main::ClientContext& context) {
     if (context.getAttachedDatabase() != nullptr) {
-        context.getAttachedDatabase()->getTransactionManager();
+        return context.getAttachedDatabase()->getTransactionManager();
     }
     return context.getDatabase()->getTransactionManager();
 }

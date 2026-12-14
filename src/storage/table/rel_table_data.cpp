@@ -40,6 +40,10 @@ void PersistentVersionRecordHandler::rollbackInsert(main::ClientContext* context
     relTableData->rollbackGroupCollectionInsert(context, nodeGroupIdx, startRow, numRows, true);
 }
 
+void PersistentVersionRecordHandler::onCommittedChange() const {
+    relTableData->getTable().bumpCommittedChangeEpoch();
+}
+
 InMemoryVersionRecordHandler::InMemoryVersionRecordHandler(RelTableData* relTableData,
     catalog::Catalog* ownerCatalog)
     : VersionRecordHandler(ownerCatalog), relTableData(relTableData) {}
@@ -55,6 +59,10 @@ void InMemoryVersionRecordHandler::rollbackInsert(main::ClientContext* context,
     node_group_idx_t nodeGroupIdx, row_idx_t startRow, row_idx_t numRows) const {
     VersionRecordHandler::rollbackInsert(context, nodeGroupIdx, startRow, numRows);
     relTableData->rollbackGroupCollectionInsert(context, nodeGroupIdx, startRow, numRows, false);
+}
+
+void InMemoryVersionRecordHandler::onCommittedChange() const {
+    relTableData->getTable().bumpCommittedChangeEpoch();
 }
 
 RelTableData::RelTableData(FileHandle* dataFH, MemoryManager* mm, ShadowFile* shadowFile,

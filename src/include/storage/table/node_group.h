@@ -247,6 +247,9 @@ public:
         common::offset_t offsetInGroup) const;
     bool isInserted(const transaction::Transaction* transaction,
         common::offset_t offsetInGroup) const;
+    common::transaction_t getDeleteCommitTS(common::row_idx_t rowIdxInGroup) const;
+    bool hasRetainedUpdatesForColumn(common::column_id_t columnID,
+        common::transaction_t horizon) const;
 
     common::node_group_idx_t getNodeGroupIdx() const { return nodeGroupIdx; }
 

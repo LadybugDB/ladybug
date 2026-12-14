@@ -6,10 +6,13 @@
 #include "catalog/catalog_entry/table_catalog_entry.h"
 #include "common/constants.h"
 #include "common/enums/extend_direction_util.h"
+#include "storage/local_storage/local_node_table.h"
+#include "storage/local_storage/local_storage.h"
 #include "storage/partition_storage_registry.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
 #include "storage/table/rel_table.h"
+#include "transaction/transaction.h"
 
 using namespace lbug::catalog;
 using namespace lbug::common;
@@ -68,22 +71,28 @@ static void appendIndexStats(PlannerTableStats& plannerStats, const Catalog& cat
     }
 }
 
-PlannerTableStats buildPlannerTableStats(StorageManager& storageManager, const Catalog& catalog,
-    const Transaction* transaction, const TableCatalogEntry& tableEntry, table_id_t physicalTableID,
-    PlannerStatsMode mode) {
-    auto tableID = physicalTableID == INVALID_TABLE_ID ? tableEntry.getTableID() : physicalTableID;
+static Table* resolveStatsTable(StorageManager& storageManager, main::ClientContext* context,
+    table_id_t tableID) {
     // Partition children resolve through their own StorageManager (phase-B per-partition files).
-    auto* table = storageManager.containsTable(tableID) ?
-                      storageManager.getTable(tableID) :
-                      PartitionStorageRegistry::resolveNodeTableByID(
-                          transaction->getClientContext(), tableID);
+    return storageManager.containsTable(tableID) ?
+               storageManager.getTable(tableID) :
+               PartitionStorageRegistry::resolveNodeTableByID(context, tableID);
+}
+
+PlannerTableStats buildCommittedPlannerTableStats(StorageManager& storageManager,
+    const Catalog& catalog, main::ClientContext* context, const TableCatalogEntry& tableEntry,
+    table_id_t physicalTableID, PlannerStatsMode mode) {
+    auto tableID = physicalTableID == INVALID_TABLE_ID ? tableEntry.getTableID() : physicalTableID;
+    auto* table = resolveStatsTable(storageManager, context, tableID);
+    auto* committedTxn = &DUMMY_CHECKPOINT_TRANSACTION;
     auto plannerStats = PlannerTableStats{};
     plannerStats.tableID = tableID;
     plannerStats.tableType = tableEntry.getTableType();
-    plannerStats.tableChangeEpoch = table->getChangeEpoch();
+    plannerStats.tableChangeEpoch = table->getCommittedChangeEpoch();
+    plannerStats.catalogPlanVersion = catalog.getPlanVersion();
     switch (tableEntry.getTableType()) {
     case TableType::NODE: {
-        plannerStats.storageStats = table->cast<NodeTable>().getStats(transaction);
+        plannerStats.storageStats = table->cast<NodeTable>().getStats(committedTxn);
     } break;
     case TableType::REL: {
         auto& relGroupEntry = tableEntry.constCast<RelGroupCatalogEntry>();
@@ -93,17 +102,17 @@ PlannerTableStats buildPlannerTableStats(StorageManager& storageManager, const C
             const auto directionKey = RelDirectionUtils::relDirectionToKeyIdx(direction);
             if (mode != PlannerStatsMode::ANALYZE) {
                 plannerStats.relDirectionStats[directionKey] =
-                    computeRelDirectionSchemaStats(*relTable, transaction, relInfo, direction);
+                    computeRelDirectionSchemaStats(*relTable, committedTxn, relInfo, direction);
                 continue;
             }
             try {
                 plannerStats.relDirectionStats[directionKey] =
-                    computeRelDirectionStats(*relTable, transaction, direction);
+                    computeRelDirectionStats(*relTable, committedTxn, direction);
             } catch (const std::exception&) {
                 // Degree data unavailable for this direction (e.g. single-direction
                 // storage); fall back to schema stats rather than failing planning.
                 plannerStats.relDirectionStats[directionKey] =
-                    computeRelDirectionSchemaStats(*relTable, transaction, relInfo, direction);
+                    computeRelDirectionSchemaStats(*relTable, committedTxn, relInfo, direction);
             }
         }
     } break;
@@ -111,28 +120,82 @@ PlannerTableStats buildPlannerTableStats(StorageManager& storageManager, const C
         UNREACHABLE_CODE;
     }
     }
-    appendIndexStats(plannerStats, catalog, transaction, tableEntry, tableID);
+    appendIndexStats(plannerStats, catalog, committedTxn, tableEntry, tableID);
     return plannerStats;
+}
+
+void applyLocalPlannerTableStats(PlannerTableStats& plannerStats, StorageManager& storageManager,
+    const Catalog& catalog, const Transaction* transaction, const TableCatalogEntry& tableEntry,
+    table_id_t physicalTableID) {
+    if (transaction == nullptr) {
+        return;
+    }
+    auto tableID = physicalTableID == INVALID_TABLE_ID ? tableEntry.getTableID() : physicalTableID;
+    if (transaction->getLocalStorage() != nullptr) {
+        auto* table = resolveStatsTable(storageManager, transaction->getClientContext(), tableID);
+        if (auto* localTable = transaction->getLocalStorage()->getLocalTable(*table)) {
+            if (tableEntry.getTableType() == TableType::NODE) {
+                if (plannerStats.storageStats.has_value()) {
+                    const auto& localNodeTable = localTable->cast<LocalNodeTable>();
+                    plannerStats.storageStats->merge(localNodeTable.getColumnIDs(),
+                        localNodeTable.getStats());
+                }
+            } else if (tableEntry.getTableType() == TableType::REL) {
+                const auto numLocalRows = localTable->getNumTotalRows();
+                if (numLocalRows > 0) {
+                    for (auto& dirStats : plannerStats.relDirectionStats) {
+                        if (dirStats.has_value()) {
+                            dirStats->numRows += numLocalRows;
+                            if (dirStats->boundKeysUnique && dirStats->avgDegree == 0) {
+                                dirStats->avgDegree = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (transaction->hasCatalogChanges()) {
+        plannerStats.indexStats.clear();
+        appendIndexStats(plannerStats, catalog, transaction, tableEntry, tableID);
+    }
+}
+
+PlannerTableStats buildPlannerTableStats(StorageManager& storageManager, const Catalog& catalog,
+    const Transaction* transaction, const TableCatalogEntry& tableEntry, table_id_t physicalTableID,
+    PlannerStatsMode mode) {
+    auto stats = buildCommittedPlannerTableStats(storageManager, catalog,
+        transaction != nullptr ? transaction->getClientContext() : nullptr, tableEntry,
+        physicalTableID, mode);
+    applyLocalPlannerTableStats(stats, storageManager, catalog, transaction, tableEntry,
+        physicalTableID);
+    return stats;
 }
 
 std::vector<table_id_t> analyzePlannerStats(StorageManager& storageManager, const Catalog& catalog,
     const Transaction* transaction, const std::optional<std::string>& tableName) {
     std::vector<table_id_t> analyzedTables;
+    auto* context = transaction != nullptr ? transaction->getClientContext() : nullptr;
     auto analyzeTable = [&](const TableCatalogEntry& tableEntry) {
         if (tableEntry.getType() == CatalogEntryType::FOREIGN_TABLE_ENTRY) {
             return;
         }
+        const bool isCommittedTable = tableEntry.getTimestamp() < Transaction::START_TRANSACTION_ID;
         if (tableEntry.getTableType() == TableType::REL) {
             auto& relGroupEntry = tableEntry.constCast<RelGroupCatalogEntry>();
             for (const auto& relInfo : relGroupEntry.getRelEntryInfos()) {
-                storageManager.setCachedPlannerTableStats(buildPlannerTableStats(storageManager,
-                    catalog, transaction, tableEntry, relInfo.oid));
+                if (isCommittedTable) {
+                    storageManager.setCachedPlannerTableStats(buildCommittedPlannerTableStats(
+                        storageManager, catalog, context, tableEntry, relInfo.oid));
+                }
                 analyzedTables.push_back(relInfo.oid);
             }
             return;
         }
-        storageManager.setCachedPlannerTableStats(
-            buildPlannerTableStats(storageManager, catalog, transaction, tableEntry));
+        if (isCommittedTable) {
+            storageManager.setCachedPlannerTableStats(
+                buildCommittedPlannerTableStats(storageManager, catalog, context, tableEntry));
+        }
         analyzedTables.push_back(tableEntry.getTableID());
     };
     if (tableName.has_value()) {

@@ -131,7 +131,7 @@ public:
     DELETE_COPY_AND_MOVE(Index);
 
     bool isPrimary() const { return indexInfo.isPrimary; }
-    bool isExtension() const { return indexInfo.isBuiltin; }
+    bool isExtension() const { return !indexInfo.isBuiltin; }
     bool isLoaded() const { return loaded; }
     const std::string& getName() const { return indexInfo.name; }
     const IndexInfo& getIndexInfo() const { return indexInfo; }

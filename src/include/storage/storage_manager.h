@@ -176,7 +176,6 @@ private:
     std::vector<IndexType> registeredIndexTypes;
     mutable std::shared_mutex plannerStatsMtx;
     std::unordered_map<common::table_id_t, PlannerTableStats> plannerStatsCache;
-    std::unordered_map<common::table_id_t, std::string> tableNameCache;
     common::VirtualFileSystem* vfs_; // non-owning, owned by Database
     std::atomic<bool> enableInMemoryHashIndex{true};
     uint64_t bmEvictCallbackID = 0;
