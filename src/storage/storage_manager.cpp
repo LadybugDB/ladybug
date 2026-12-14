@@ -264,8 +264,6 @@ bool isRemotelyRoutedPartition(const catalog::TableCatalogEntry* entry) {
 } // namespace
 
 void StorageManager::createNodeTable(NodeTableCatalogEntry* entry, main::ClientContext* context) {
-    tableNameCache[entry->getTableID()] = entry->getName();
-
     // A partition subgraph claimed by the routing wrapper owns no local storage:
     // no table object, no WAL records, no checkpoint work.
     if (isRemotelyRoutedPartition(entry)) {
@@ -986,7 +984,6 @@ void StorageManager::deserialize(main::ClientContext* context, const Catalog* ca
             sm.getTable(tableID)->deserialize(context, &sm, deSer);
             continue;
         }
-        tableNameCache[tableID] = tableEntry->getName();
         if (tableEntry->getStorageFormat() == StorageFormat::ICEBUG_DISK) {
             // Create icebug-disk-backed node table
             tables[tableID] =

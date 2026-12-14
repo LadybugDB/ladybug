@@ -434,6 +434,9 @@ bool RelTable::tryUpdate(Transaction* transaction, TableUpdateState& updateState
     if (relUpdateState.relIDVector.isNull(relIDPos)) {
         return false;
     }
+    if (!transaction->isRecovery() && transaction->getLocalStorage() != nullptr) {
+        transaction->getLocalStorage()->registerTableWriter(*this);
+    }
     bool updated = false;
     if (const auto relOffset = relUpdateState.relIDVector.readNodeOffset(relIDPos);
         relOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
@@ -860,6 +863,7 @@ void RelTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntr
     }
 
     localRelTable.clear(*MemoryManager::Get(*context));
+    bumpCommittedChangeEpoch();
 }
 
 void RelTable::reclaimStorage(PageAllocator& pageAllocator) const {
@@ -957,8 +961,10 @@ void RelTable::finalizeCheckpoint(main::ClientContext&) {
 
 row_idx_t RelTable::getNumTotalRows(const Transaction* transaction) {
     auto numLocalRows = 0u;
-    if (auto localTable = transaction->getLocalStorage()->getLocalTable(*this)) {
-        numLocalRows = localTable->getNumTotalRows();
+    if (transaction != nullptr && transaction->getLocalStorage() != nullptr) {
+        if (auto localTable = transaction->getLocalStorage()->getLocalTable(*this)) {
+            numLocalRows = localTable->getNumTotalRows();
+        }
     }
     return numLocalRows + nextRelOffset;
 }

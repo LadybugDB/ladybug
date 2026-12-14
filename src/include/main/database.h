@@ -1,10 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -18,6 +20,10 @@
 #include "lbug_fwd.h"
 
 namespace lbug {
+namespace catalog {
+class TableCatalogEntry;
+} // namespace catalog
+
 namespace common {
 class FileSystem;
 } // namespace common
@@ -179,6 +185,15 @@ public:
 
     common::VirtualFileSystem* getVFS() { return vfs.get(); }
 
+    uint64_t getGlobalCatalogPlanVersion() const {
+        return globalCatalogPlanVersion.load(std::memory_order_acquire);
+    }
+    void bumpGlobalCatalogPlanVersion() {
+        globalCatalogPlanVersion.fetch_add(1, std::memory_order_release);
+    }
+    catalog::TableCatalogEntry* retainPartitionedScanEntry(
+        std::unique_ptr<catalog::TableCatalogEntry> entry, const void* scanFunctionIdentity);
+
 private:
     using construct_bm_func_t =
         std::function<std::unique_ptr<storage::BufferManager>(const Database&)>;
@@ -227,6 +242,17 @@ private:
     // per-process on POSIX and would otherwise allow it, letting close-time
     // checkpoint steal the new DB's WAL). Appended at END per ABI rule above.
     bool ownsOpenPathClaim = false;
+    // DB-wide monotonic plan version bumped on main, graph, and attached-DB catalog DDL commits,
+    // checkpoint column renumberings, graph create/drop, and attached-DB attach/detach/invalidate.
+    // Appended at END per ABI rule above.
+    std::atomic<uint64_t> globalCatalogPlanVersion{0};
+    // Per-Database cache of remotely routed partition scan-substitute entries, invalidated when
+    // globalCatalogPlanVersion advances (retiring prior entries for Database lifetime to avoid
+    // use-after-free in concurrent or cached plans). Appended at END per ABI rule above.
+    mutable std::mutex scanEntryCacheMtx;
+    uint64_t scanEntryCacheVersion = 0;
+    std::unordered_map<const void*, std::unique_ptr<catalog::TableCatalogEntry>> scanEntryCache;
+    std::vector<std::unique_ptr<catalog::TableCatalogEntry>> retiredScanEntries;
 };
 
 } // namespace main

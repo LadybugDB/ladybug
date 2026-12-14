@@ -60,7 +60,11 @@ void DatabaseManager::registerAttachedDatabase(std::unique_ptr<AttachedDatabase>
             "Duplicate attached database name: {}. Attached database name must be unique.",
             attachedDatabase->getDBName())};
     }
+    if (attachedDatabase->getCatalog() != nullptr) {
+        attachedDatabase->getCatalog()->setGlobalPlanVersionCounter(globalPlanVersionCounter);
+    }
     attachedDatabases.push_back(std::move(attachedDatabase));
+    bumpGlobalCatalogPlanVersion();
 }
 
 bool DatabaseManager::hasAttachedDatabase(const std::string& name) {
@@ -98,6 +102,7 @@ void DatabaseManager::detachDatabase(const std::string& databaseName) {
             if (StringUtils::getUpper(defaultDatabase) == upperCaseName) {
                 defaultDatabase.clear();
             }
+            bumpGlobalCatalogPlanVersion();
             return;
         }
     }
@@ -123,6 +128,7 @@ void DatabaseManager::invalidateCache() {
     for (auto& attachedDatabase : attachedDatabases) {
         attachedDatabase->invalidateCache();
     }
+    bumpGlobalCatalogPlanVersion();
 }
 
 DatabaseManager* DatabaseManager::Get(const ClientContext& context) {
@@ -211,6 +217,7 @@ void DatabaseManager::createGraph(const std::string& graphName,
 
     auto catalog = std::make_unique<catalog::Catalog>();
     catalog->setCatalogName(graphName);
+    catalog->setGlobalPlanVersionCounter(globalPlanVersionCounter);
     // Extension functions are registered in the main catalog only; let function
     // lookup fall back to it while the session is on this graph.
     catalog->setFunctionFallback(mainCatalog);
@@ -235,6 +242,7 @@ void DatabaseManager::createGraph(const std::string& graphName,
         graphIdentities.insert(catalog.get());
         graphs.push_back(std::move(catalog));
     }
+    bumpGlobalCatalogPlanVersion();
     // NOTE: Do NOT set defaultGraph here. Setting defaultGraph before the transaction
     // commits causes Catalog::Get() in Transaction::publishCommit() to return the graph's
     // catalog instead of the main catalog, so the main catalog's version is never
@@ -315,6 +323,7 @@ void DatabaseManager::dropGraph(const std::string& graphName, main::ClientContex
             newHeader->metadataPageRange.startPageIdx = common::INVALID_PAGE_IDX;
             newHeader->metadataPageRange.numPages = 0;
             dbStorageManager->setDatabaseHeader(std::move(newHeader));
+            bumpGlobalCatalogPlanVersion();
             return;
         }
     }
@@ -400,6 +409,7 @@ bool DatabaseManager::loadGraph(main::ClientContext* clientContext,
     auto graphName = graphEntry->getName();
     auto catalog = std::make_unique<catalog::Catalog>();
     catalog->setCatalogName(graphName);
+    catalog->setGlobalPlanVersionCounter(globalPlanVersionCounter);
     // Extension functions are registered in the main catalog only; let
     // function lookup fall back to it while the session is on this graph.
     auto* mainCatalog = clientContext->getDatabase()->getCatalog();
@@ -596,6 +606,7 @@ std::unique_ptr<catalog::Catalog> DatabaseManager::unloadGraphCatalog(
         [&unloadedStorageManager](const std::unique_ptr<GraphWALReplayRequest>& request) {
             return request->storageManager == unloadedStorageManager;
         });
+    bumpGlobalCatalogPlanVersion();
     return unloadedCatalog;
 }
 

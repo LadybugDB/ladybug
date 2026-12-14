@@ -1288,6 +1288,30 @@ bool NodeGroup::isInserted(const Transaction* transaction, offset_t offsetInGrou
     return chunkedGroup->isInserted(transaction, offsetInGroup - chunkedGroup->getStartRowIdx());
 }
 
+transaction_t NodeGroup::getDeleteCommitTS(row_idx_t rowIdxInGroup) const {
+    const auto lock = chunkedGroups.lock();
+    const auto* chunkedGroup = findChunkedGroupFromRowIdx(lock, rowIdxInGroup);
+    if (!chunkedGroup) {
+        return INVALID_TRANSACTION;
+    }
+    const auto rowIdxInChunkedGroup = rowIdxInGroup - chunkedGroup->getStartRowIdx();
+    if (rowIdxInChunkedGroup >= chunkedGroup->getNumRows()) {
+        return INVALID_TRANSACTION;
+    }
+    return chunkedGroup->getDeleteCommitTS(rowIdxInChunkedGroup);
+}
+
+bool NodeGroup::hasRetainedUpdatesForColumn(column_id_t columnID, transaction_t horizon) const {
+    const auto lock = chunkedGroups.lock();
+    for (const auto& chunkedGroup : chunkedGroups.getAllGroups(lock)) {
+        if (columnID < chunkedGroup->getNumColumns() &&
+            chunkedGroup->getColumnChunk(columnID).hasRetainedUpdates(horizon)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void NodeGroup::applyFuncToChunkedGroups(version_record_handler_op_t func, row_idx_t startRow,
     row_idx_t numRows, transaction_t commitTS) const {
     DASSERT(startRow <= getNumRows());

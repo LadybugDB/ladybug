@@ -414,10 +414,29 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
         cachedStatement->needsRebind = true;
         return QueryResult::getQueryResultWithError(e.what());
     }
+    auto getActiveGraphIdentity = [&]() -> std::string {
+        auto* dbManager = localDatabase->getDatabaseManager();
+        if (dbManager == nullptr || !dbManager->hasDefaultGraph()) {
+            return {};
+        }
+        return StringUtils::getUpper(dbManager->getDefaultGraphName());
+    };
+    auto getActiveAttachedDBIdentity = [&]() -> std::string {
+        if (remoteDatabase != nullptr) {
+            return StringUtils::getUpper(remoteDatabase->getDBName());
+        }
+        auto* dbManager = localDatabase->getDatabaseManager();
+        if (dbManager != nullptr && dbManager->hasDefaultDatabase()) {
+            return StringUtils::getUpper(dbManager->getDefaultDatabase());
+        }
+        return {};
+    };
     auto* activeTransaction = transactionContext->getActiveTransaction();
+    const auto currentPlanVersion = localDatabase->getGlobalCatalogPlanVersion();
     const bool planStale =
-        cachedStatement->needsRebind ||
-        cachedStatement->planVersion != localDatabase->getCatalog()->getPlanVersion() ||
+        cachedStatement->needsRebind || cachedStatement->planVersion != currentPlanVersion ||
+        cachedStatement->activeGraphName != getActiveGraphIdentity() ||
+        cachedStatement->activeAttachedDBName != getActiveAttachedDBIdentity() ||
         cachedStatement->hasUncommittedCatalogChanges ||
         (activeTransaction != nullptr &&
             (activeTransaction->hasCatalogChanges() ||
@@ -450,6 +469,8 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
         cachedStatement->boundParameters = std::move(newCachedStatement->boundParameters);
         cachedStatement->hasBakedParameters = newCachedStatement->hasBakedParameters;
         cachedStatement->planVersion = newCachedStatement->planVersion;
+        cachedStatement->activeGraphName = std::move(newCachedStatement->activeGraphName);
+        cachedStatement->activeAttachedDBName = std::move(newCachedStatement->activeAttachedDBName);
         cachedStatement->hasUncommittedCatalogChanges =
             newCachedStatement->hasUncommittedCatalogChanges;
         cachedStatement->needsRebind = false;
@@ -630,7 +651,18 @@ ClientContext::PrepareResult ClientContext::prepareNoLock(
                 // still binds to its old schema (including its old set of partitions).
                 cachedStatement->planVersion = activeTransaction ?
                                                    activeTransaction->getCatalogPlanVersion() :
-                                                   localDatabase->getCatalog()->getPlanVersion();
+                                                   localDatabase->getGlobalCatalogPlanVersion();
+                auto* dbManager = localDatabase->getDatabaseManager();
+                cachedStatement->activeGraphName =
+                    (dbManager != nullptr && dbManager->hasDefaultGraph()) ?
+                        StringUtils::getUpper(dbManager->getDefaultGraphName()) :
+                        std::string{};
+                cachedStatement->activeAttachedDBName =
+                    remoteDatabase != nullptr ?
+                        StringUtils::getUpper(remoteDatabase->getDBName()) :
+                    (dbManager != nullptr && dbManager->hasDefaultDatabase()) ?
+                        StringUtils::getUpper(dbManager->getDefaultDatabase()) :
+                        std::string{};
                 cachedStatement->hasUncommittedCatalogChanges =
                     activeTransaction != nullptr && activeTransaction->hasCatalogChanges();
             },

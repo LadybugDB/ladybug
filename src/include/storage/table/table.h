@@ -212,6 +212,12 @@ public:
 
     void setHasChanges() { changeEpoch.fetch_add(1, std::memory_order_relaxed); }
     uint64_t getChangeEpoch() const { return changeEpoch.load(std::memory_order_acquire); }
+    void bumpCommittedChangeEpoch() {
+        committedChangeEpoch.fetch_add(1, std::memory_order_release);
+    }
+    uint64_t getCommittedChangeEpoch() const {
+        return committedChangeEpoch.load(std::memory_order_acquire);
+    }
 
     template<class TARGET>
     TARGET& cast() {
@@ -270,6 +276,9 @@ protected:
     // Only written by the checkpoint thread.
     uint64_t lastCheckpointedEpoch = 0;
     std::optional<uint64_t> epochBeforeCheckpoint;
+    // Bumped only when mutations to this table commit, so global caches (e.g. plannerStatsCache)
+    // never invalidate on or cache uncommitted/rolled-back writes. Appended at END for ABI safety.
+    std::atomic<uint64_t> committedChangeEpoch{0};
 };
 
 } // namespace storage

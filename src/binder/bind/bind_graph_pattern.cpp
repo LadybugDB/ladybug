@@ -23,6 +23,7 @@
 #include "function/rewrite_function.h"
 #include "function/schema/vector_node_rel_functions.h"
 #include "main/client_context.h"
+#include "main/database.h"
 #include "main/database_manager.h"
 #include "transaction/transaction.h"
 #include <format>
@@ -818,45 +819,13 @@ static std::vector<TableCatalogEntry*> sortEntries(const table_catalog_entry_set
 namespace {
 
 // Scan-substitute entries (local child clones carrying a wrapper scan function) must outlive
-// the bound statement that references them. Cache them per PartitionRef so repeated binds of
-// the same remote partition reuse one stable entry. Note: a wrapper that swaps its scan
-// function for an already-bound partition within one process lifetime will keep serving the
-// function captured at first bind.
-std::mutex& scanEntryMutex() {
-    static std::mutex mtx;
-    return mtx;
-}
-
-struct ScanEntryKey {
-    const void* database;
-    const void* scanFunction;
-    bool operator==(const ScanEntryKey& other) const {
-        return database == other.database && scanFunction == other.scanFunction;
-    }
-};
-
-struct ScanEntryKeyHasher {
-    uint64_t operator()(const ScanEntryKey& key) const {
-        return std::hash<const void*>{}(key.database) * 31 +
-               std::hash<const void*>{}(key.scanFunction);
-    }
-};
-
-std::unordered_map<ScanEntryKey, std::unique_ptr<TableCatalogEntry>, ScanEntryKeyHasher>&
-scanEntryCache() {
-    static std::unordered_map<ScanEntryKey, std::unique_ptr<TableCatalogEntry>, ScanEntryKeyHasher>
-        cache;
-    return cache;
-}
-
-// Entries are cached per (database, wrapper scan function) so repeated binds reuse one stable
-// substitute without leaking state across databases.
+// the bound statement that references them. Retain them on Database (invalidated when
+// globalCatalogPlanVersion advances) so repeated binds reuse one stable entry without leaking
+// process-global state across Database lifetimes or ALTER TABLE.
 TableCatalogEntry* retainPartitionedScanEntry(std::unique_ptr<TableCatalogEntry> entry,
     main::ClientContext* clientContext, const void* scanFunctionIdentity) {
-    ScanEntryKey key{clientContext->getDatabase(), scanFunctionIdentity};
-    std::lock_guard lck{scanEntryMutex()};
-    auto [it, inserted] = scanEntryCache().emplace(key, std::move(entry));
-    return it->second.get();
+    return clientContext->getDatabase()->retainPartitionedScanEntry(std::move(entry),
+        scanFunctionIdentity);
 }
 
 } // namespace

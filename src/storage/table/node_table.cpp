@@ -86,6 +86,10 @@ void NodeTableVersionRecordHandler::rollbackInsert(main::ClientContext* context,
     }
 }
 
+void NodeTableVersionRecordHandler::onCommittedChange() const {
+    table->bumpCommittedChangeEpoch();
+}
+
 NodeGroupScanResult NodeTableScanState::scanNext(Transaction* transaction, offset_t startOffset,
     offset_t numNodes) {
     DASSERT(columns.size() == outputVectors.size());
@@ -227,9 +231,6 @@ bool CommittedIndexInserter::processScanOutput(main::ClientContext* context,
     }
     if (!insertState) {
         insertState = index->initInsertState(context, isVisible);
-        if (isSecondaryArtIndex(*index)) {
-            insertState->cast<ArtPrimaryKeyIndex::InsertState>().logUndo = false;
-        }
     }
     index->commitInsert(transaction::Transaction::Get(*context), nodeIDVector, {scannedVectors},
         *insertState);
@@ -264,14 +265,16 @@ bool RollbackPKDeleter::processScanOutput(main::ClientContext* context,
         }
         offset_t indexedOffset = INVALID_OFFSET;
         const auto found = index->lookupPrimaryKey(transaction, &scannedVector, pos, indexedOffset,
-            [](offset_t) { return true; });
+            [start = startNodeOffset, endOffset](
+                offset_t offset) { return offset >= start && offset < endOffset; });
         if (!found) {
             continue;
         }
-        if (indexedOffset < startNodeOffset || indexedOffset >= endOffset) {
-            continue;
+        if (auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(index)) {
+            artIndex->discardPrimaryKeyOffset(&scannedVector, pos, indexedOffset);
+        } else {
+            index->discardPrimaryKeyAt(&scannedVector, pos);
         }
-        index->discardPrimaryKeyAt(&scannedVector, pos);
     }
     return true;
 }
@@ -718,6 +721,9 @@ bool NodeTable::tryUpdate(Transaction* transaction, TableUpdateState& updateStat
             nodeUpdateState.propertyVector)) {
         return true;
     }
+    if (!transaction->isRecovery() && transaction->getLocalStorage() != nullptr) {
+        transaction->getLocalStorage()->registerTableWriter(*this);
+    }
     // A secondary ART index takes the transaction's own rows only at commit; lookups read them
     // from the local table until then.
     const auto skipArt = transaction->isUnCommitted(*this, nodeOffset);
@@ -996,6 +1002,7 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
 
     // 5. Clear local table.
     localTable->clear(*MemoryManager::Get(*context));
+    bumpCommittedChangeEpoch();
 }
 
 visible_func NodeTable::getVisibleFunc(const Transaction* transaction) const {
@@ -1017,8 +1024,16 @@ bool NodeTable::checkpoint(main::ClientContext* context, TableCatalogEntry* tabl
     // retained versions and update chains are then unobservable garbage and this is the
     // only reclamation pass. While readers are open the old retention still covers them
     // (the horizon never moves backward across overlapping checkpoints), so the skip stands.
+    const bool hasArtDeadEntries = std::any_of(indexes.begin(), indexes.end(), [](const auto& idx) {
+        if (!idx.isLoaded()) {
+            return false;
+        }
+        const auto* art = dynamic_cast<const ArtPrimaryKeyIndex*>(idx.getIndex());
+        return art != nullptr && art->hasPotentialDeadEntries();
+    });
     if (!needsColumnCompaction && effectiveEpoch <= lastCheckpointedEpoch &&
-        (retentionHorizon != INVALID_TRANSACTION || !nodeGroups->hasRetainedHorizon())) {
+        (retentionHorizon != INVALID_TRANSACTION ||
+            (!nodeGroups->hasRetainedHorizon() && !hasArtDeadEntries))) {
         return false;
     }
     // Build column IDs and raw pointers for checkpoint WITHOUT moving columns yet.
@@ -1051,6 +1066,10 @@ bool NodeTable::checkpoint(main::ClientContext* context, TableCatalogEntry* tabl
             }
         }
     }
+
+    const auto* checkpointTxn =
+        snapshotTxn != nullptr ? snapshotTxn : &DUMMY_CHECKPOINT_TRANSACTION;
+    pruneArtIndexesForCheckpoint(checkpointTxn, retentionHorizon);
 
     NodeGroupCheckpointState state{columnIDs, std::move(checkpointColumnPtrs), pageAllocator,
         memoryManager, snapshotTxn};
@@ -1099,8 +1118,91 @@ void NodeTable::rollbackPKIndexInsert(main::ClientContext* context, row_idx_t st
 bool NodeTable::rollbackGroupCollectionInsert(node_group_idx_t nodeGroupIdx, row_idx_t startRow,
     row_idx_t numRows) {
     auto res = nodeGroups->rollbackInsert(nodeGroupIdx, startRow, numRows);
+    for (auto& indexHolder : indexes) {
+        if (!indexHolder.isLoaded()) {
+            continue;
+        }
+        if (auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(indexHolder.getIndex())) {
+            artIndex->markMayHaveDeadEntries();
+        }
+    }
     invalidateInMemPKIndex();
     return res;
+}
+
+void NodeTable::pruneArtIndexesForCheckpoint(const Transaction* checkpointTxn,
+    transaction_t retentionHorizon) {
+    for (auto& indexHolder : indexes) {
+        if (!indexHolder.isLoaded()) {
+            continue;
+        }
+        auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(indexHolder.getIndex());
+        if (artIndex == nullptr || !artIndex->hasPotentialDeadEntries() ||
+            artIndex->getIndexInfo().columnIDs.empty()) {
+            continue;
+        }
+        const auto columnID = artIndex->getIndexInfo().columnIDs[0];
+        const auto isPrimary = artIndex->isPrimary();
+        auto dataChunk = constructDataChunkForColumns({columnID});
+        auto& valVec = dataChunk.getValueVectorMutable(0);
+        dataChunk.state->getSelVectorUnsafe().setToUnfiltered(1);
+        ValueVector nodeIDVec(LogicalType::INTERNAL_ID(), memoryManager);
+        nodeIDVec.setState(dataChunk.state);
+        std::vector<ValueVector*> outVectors = {&valVec};
+        NodeTableScanState scanState(&nodeIDVec, std::move(outVectors), dataChunk.state);
+        scanState.setToTable(checkpointTxn, this, {columnID}, {});
+        scanState.source = TableScanSource::COMMITTED;
+        std::unordered_map<node_group_idx_t, bool> groupRetainedUpdates;
+        bool retainedForHorizon = false;
+        artIndex->pruneEntries(
+            [&](const std::vector<uint8_t>& keyBytes, offset_t offset) -> bool {
+                if (offset == INVALID_OFFSET) {
+                    return false;
+                }
+                const auto [nodeGroupIdx, rowIdxInGroup] =
+                    StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
+                auto* nodeGroup = nodeGroups->getNodeGroup(nodeGroupIdx, true /*mayOutOfBound*/);
+                if (nodeGroup == nullptr || rowIdxInGroup >= nodeGroup->getNumRows()) {
+                    return false;
+                }
+                if (!nodeGroup->isVisible(checkpointTxn, rowIdxInGroup)) {
+                    if (retentionHorizon == INVALID_TRANSACTION) {
+                        return false;
+                    }
+                    const auto deleteTS = nodeGroup->getDeleteCommitTS(rowIdxInGroup);
+                    if (deleteTS != INVALID_TRANSACTION && deleteTS >= retentionHorizon) {
+                        retainedForHorizon = true;
+                        return true;
+                    }
+                    return false;
+                }
+                if (!isPrimary && retentionHorizon != INVALID_TRANSACTION) {
+                    auto [it, inserted] = groupRetainedUpdates.emplace(nodeGroupIdx, false);
+                    if (inserted) {
+                        it->second =
+                            nodeGroup->hasRetainedUpdatesForColumn(columnID, retentionHorizon);
+                    }
+                    if (it->second) {
+                        retainedForHorizon = true;
+                        return true;
+                    }
+                }
+                valVec.resetAuxiliaryBuffer();
+                nodeIDVec.setValue<nodeID_t>(0, {offset, tableID});
+                if (scanState.nodeGroupIdx != nodeGroupIdx || scanState.nodeGroup != nodeGroup) {
+                    scanState.nodeGroupIdx = nodeGroupIdx;
+                    scanState.initState(const_cast<Transaction*>(checkpointTxn), nodeGroup);
+                }
+                if (!lookup<true>(checkpointTxn, scanState) || valVec.isNull(0)) {
+                    return false;
+                }
+                return ArtKey::encode(&valVec, 0).getBytes() == keyBytes;
+            },
+            false /* clearDeadFlag */);
+        if (!retainedForHorizon) {
+            artIndex->clearMayHaveDeadEntries();
+        }
+    }
 }
 
 void NodeTable::rollbackCheckpoint() {
@@ -1146,9 +1248,11 @@ void NodeTable::reclaimStorage(PageAllocator& pageAllocator) const {
 
 TableStats NodeTable::getStats(const Transaction* transaction) const {
     auto stats = nodeGroups->getStats();
-    if (const auto localTable = transaction->getLocalStorage()->getLocalTable(*this)) {
-        const auto& localNodeTable = localTable->cast<LocalNodeTable>();
-        stats.merge(localNodeTable.getColumnIDs(), localNodeTable.getStats());
+    if (transaction != nullptr && transaction->getLocalStorage() != nullptr) {
+        if (const auto localTable = transaction->getLocalStorage()->getLocalTable(*this)) {
+            const auto& localNodeTable = localTable->cast<LocalNodeTable>();
+            stats.merge(localNodeTable.getColumnIDs(), localNodeTable.getStats());
+        }
     }
     return stats;
 }
@@ -1203,6 +1307,16 @@ bool NodeVisibilityCache::isVisible(offset_t offset) {
 bool NodeTable::isVisibleNoLock(const Transaction* transaction, offset_t offset) const {
     return isRowVisible(transaction, offset, nullptr /* target */,
         true /* missingRowIsCorruptIndex */);
+}
+
+bool NodeTable::isCommittedRowVisible(const Transaction* transaction, offset_t offset) const {
+    if (offset == INVALID_OFFSET) {
+        return false;
+    }
+    const auto [nodeGroupIdx, offsetInGroup] =
+        StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
+    const auto visibility = nodeGroups->getRowVisibility(transaction, nodeGroupIdx, offsetInGroup);
+    return visibility.rowExists && visibility.visibleNodeGroup != nullptr;
 }
 
 bool NodeTable::isRowVisible(const Transaction* transaction, offset_t offset,
@@ -1601,13 +1715,6 @@ bool NodeTable::lookupRange(const Transaction* transaction, Index& index,
     ValueVector* lowerBoundVector, uint64_t lowerBoundPos, bool lowerInclusive,
     ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive, idx_t maxResults,
     std::vector<offset_t>& results) const {
-    index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
-        upperBoundPos, upperInclusive, maxResults, results,
-        [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
-    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, index);
-    if (localNodeTable == nullptr) {
-        return !results.empty();
-    }
     // As in the index, a NULL bound, which encodes empty, matches nothing.
     std::optional<ArtKey> lowerBound, upperBound;
     if (lowerBoundVector != nullptr) {
@@ -1621,6 +1728,27 @@ bool NodeTable::lookupRange(const Transaction* transaction, Index& index,
         if (upperBound->empty()) {
             return !results.empty();
         }
+    }
+    if (results.size() < maxResults) {
+        std::vector<offset_t> candidates;
+        const auto scanLimit =
+            index.isPrimary() ? (maxResults - results.size()) : std::numeric_limits<idx_t>::max();
+        index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
+            upperBoundPos, upperInclusive, scanLimit, candidates,
+            [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); });
+        if (!index.isPrimary()) {
+            filterSecondaryArtCandidates(transaction, index, candidates, [&](const ArtKey& rowKey) {
+                return isWithinBounds(rowKey, lowerBound, lowerInclusive, upperBound,
+                    upperInclusive);
+            });
+        }
+        const auto remaining = maxResults - results.size();
+        const auto toAppend = std::min<idx_t>(candidates.size(), remaining);
+        results.insert(results.end(), candidates.begin(), candidates.begin() + toAppend);
+    }
+    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, index);
+    if (localNodeTable == nullptr) {
+        return !results.empty();
     }
     lookupUncommittedRows(
         transaction, *localNodeTable, index,
@@ -1637,25 +1765,96 @@ bool NodeTable::lookupIndex(const Transaction* transaction, const std::string& i
     if (!index.has_value()) {
         return false;
     }
-    index.value()->lookupAll(transaction, keyVector, keyPos, results,
-        [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
-    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, *index.value());
-    if (localNodeTable == nullptr) {
-        return !results.empty();
-    }
     const auto key = ArtKey::encode(keyVector, keyPos);
     // NULL encodes empty and matches nothing.
     if (key.empty()) {
         return !results.empty();
     }
     const auto otherZero = ArtKey::encodeOtherZero(keyVector, keyPos);
+    std::vector<offset_t> candidates;
+    index.value()->lookupAll(transaction, keyVector, keyPos, candidates,
+        [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); });
+    if (!index.value()->isPrimary()) {
+        filterSecondaryArtCandidates(transaction, *index.value(), candidates,
+            [&](const ArtKey& rowKey) {
+                return rowKey.getBytes() == key.getBytes() ||
+                       (!otherZero.empty() && rowKey.getBytes() == otherZero.getBytes());
+            });
+    }
+    results.insert(results.end(), candidates.begin(), candidates.end());
+    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, *index.value());
+    if (localNodeTable == nullptr) {
+        return !results.empty();
+    }
     lookupUncommittedRows(
         transaction, *localNodeTable, *index.value(),
         [&](const ArtKey& rowKey) {
-            return rowKey.getBytes() == key.getBytes() || rowKey.getBytes() == otherZero.getBytes();
+            return rowKey.getBytes() == key.getBytes() ||
+                   (!otherZero.empty() && rowKey.getBytes() == otherZero.getBytes());
         },
         std::numeric_limits<idx_t>::max(), results);
     return !results.empty();
+}
+
+template<typename MATCHES>
+void NodeTable::filterSecondaryArtCandidates(const Transaction* transaction, const Index& index,
+    std::vector<offset_t>& candidates, MATCHES&& matches) const {
+    if (candidates.empty()) {
+        return;
+    }
+    const auto columnID = index.getIndexInfo().columnIDs[0];
+    auto dataChunk = constructDataChunkForColumns({columnID});
+    auto& valVec = dataChunk.getValueVectorMutable(0);
+    ValueVector nodeIDVec(LogicalType::INTERNAL_ID(), memoryManager);
+    nodeIDVec.setState(dataChunk.state);
+    std::vector<ValueVector*> outVectors = {&valVec};
+    NodeTableScanState scanState(&nodeIDVec, std::move(outVectors), dataChunk.state);
+    scanState.setToTable(transaction, const_cast<NodeTable*>(this), {columnID}, {});
+    std::vector<offset_t> verified;
+    verified.reserve(candidates.size());
+    for (idx_t base = 0; base < candidates.size(); base += DEFAULT_VECTOR_CAPACITY) {
+        const auto batchSize = std::min<idx_t>(DEFAULT_VECTOR_CAPACITY, candidates.size() - base);
+        valVec.resetAuxiliaryBuffer();
+        auto& selVector = dataChunk.state->getSelVectorUnsafe();
+        selVector.setToUnfiltered(batchSize);
+        for (idx_t i = 0; i < batchSize; ++i) {
+            nodeIDVec.setValue<nodeID_t>(i, {candidates[base + i], tableID});
+        }
+        // Candidates came from the shared ART index, so read strictly from committed nodeGroups
+        // rather than LocalNodeTable.
+        sel_t runStart = 0;
+        bool hasRun = false;
+        auto flushRun = [&](sel_t runEnd) {
+            if (hasRun && runStart < runEnd) {
+                scanState.nodeGroup->lookupRange(transaction, scanState, runStart, runEnd);
+            }
+            hasRun = false;
+        };
+        for (sel_t i = 0; i < batchSize; ++i) {
+            const auto offset = candidates[base + i];
+            const auto [nodeGroupIdx, rowIdxInGroup] =
+                StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
+            if (scanState.source != TableScanSource::COMMITTED ||
+                scanState.nodeGroupIdx != nodeGroupIdx) {
+                flushRun(i);
+                scanState.source = TableScanSource::COMMITTED;
+                scanState.nodeGroupIdx = nodeGroupIdx;
+                initScanState(const_cast<Transaction*>(transaction), scanState);
+            }
+            if (!hasRun) {
+                runStart = i;
+                hasRun = true;
+            }
+            scanState.rowIdxVector->setValue<row_idx_t>(i, rowIdxInGroup);
+        }
+        flushRun(batchSize);
+        for (idx_t i = 0; i < batchSize; ++i) {
+            if (!valVec.isNull(i) && matches(ArtKey::encode(&valVec, i))) {
+                verified.push_back(candidates[base + i]);
+            }
+        }
+    }
+    candidates = std::move(verified);
 }
 
 LocalNodeTable* NodeTable::getUncommittedRowsForArtIndex(const Transaction* transaction,

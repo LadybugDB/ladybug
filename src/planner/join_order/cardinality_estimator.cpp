@@ -44,17 +44,26 @@ static PlannerTableStats getPlannerStats(main::ClientContext* context,
                       storageManager.getTable(tableID) :
                       // Partition children resolve through their own StorageManager.
                       storage::PartitionStorageRegistry::resolveNodeTableByID(context, tableID);
+    auto* transaction = transaction::Transaction::Get(*context);
+    const auto committedEpoch = table->getCommittedChangeEpoch();
+    const auto catalogPlanVersion = catalog.getPlanVersion();
     if (auto cachedStats = storageManager.getCachedPlannerTableStats(tableID);
-        cachedStats.has_value() && cachedStats->tableChangeEpoch == table->getChangeEpoch()) {
+        cachedStats.has_value() && cachedStats->tableChangeEpoch == committedEpoch &&
+        cachedStats->catalogPlanVersion == catalogPlanVersion) {
+        storage::applyLocalPlannerTableStats(cachedStats.value(), storageManager, catalog,
+            transaction, tableEntry, physicalTableID);
         return std::move(cachedStats.value());
     }
-    // No fresh cache entry: build full ANALYZE stats (real CSR degree distributions for
-    // rel tables) so one-hop extend fan-out estimation sees true degrees instead of
-    // schema-only row counts, and cache them for subsequent plannings on this epoch.
-    auto stats = storage::buildPlannerTableStats(storageManager, catalog,
-        transaction::Transaction::Get(*context), tableEntry, physicalTableID,
-        storage::PlannerStatsMode::ANALYZE);
-    storageManager.setCachedPlannerTableStats(stats.copy());
+    // No fresh cache entry: build full ANALYZE stats strictly from committed state so
+    // uncommitted/rolled-back rows or indexes never leak into the global cache, then overlay
+    // per-writer local adjustments on the returned copy.
+    auto stats = storage::buildCommittedPlannerTableStats(storageManager, catalog, context,
+        tableEntry, physicalTableID, storage::PlannerStatsMode::ANALYZE);
+    if (tableEntry.getTimestamp() < transaction::Transaction::START_TRANSACTION_ID) {
+        storageManager.setCachedPlannerTableStats(stats.copy());
+    }
+    storage::applyLocalPlannerTableStats(stats, storageManager, catalog, transaction, tableEntry,
+        physicalTableID);
     return stats;
 }
 
