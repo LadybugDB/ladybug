@@ -1682,9 +1682,13 @@ bool Planner::tryPreAggregateDistinctLeftChain(const expression_vector& keys,
     auto baseNames = collectOpScopeNames(baseOp.get());
     std::unordered_set<std::string> kNames;
     std::unordered_set<std::string> kDepNames;
+    // The dependency analysis skips what is not in the schema it is given, so it runs at the top
+    // of the chain, where the aggregate evaluates the keys. At the base it would drop what only a
+    // leg provides, and the check below could never fail.
+    auto topJoinOp = legs[n - 1].joinOp.get();
     for (auto& key : keys) {
         kNames.insert(key->getUniqueName());
-        for (auto& dep : collectOpDepNames(key, baseOp.get())) {
+        for (auto& dep : collectOpDepNames(key, topJoinOp)) {
             kDepNames.insert(dep);
         }
     }
