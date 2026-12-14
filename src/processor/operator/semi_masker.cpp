@@ -15,11 +15,13 @@ SemiMaskerLocalState* SemiMaskerSharedState::appendLocalState() {
     bool isSingle = masksPerTable.size() == 1;
     for (const auto& [tableID, vector] : masksPerTable) {
         auto& mask = vector.front();
-        auto newOne = SemiMaskUtil::createMask(mask->getMaxOffset());
+        auto it = localInfo->masksPerTable
+                      .try_emplace(tableID, SemiMaskUtil::createMask(mask->getMaxOffset()))
+                      .first;
         if (isSingle) {
-            localInfo->singleTableRef = newOne.get();
+            localInfo->singleTableRef = &it->second;
+            it->second.reserve();
         }
-        localInfo->localMasksPerTable.insert({tableID, std::move(newOne)});
     }
     std::unique_lock lock{mtx};
     localInfos.push_back(std::move(localInfo));
@@ -27,11 +29,15 @@ SemiMaskerLocalState* SemiMaskerSharedState::appendLocalState() {
 }
 
 void SemiMaskerSharedState::mergeToGlobal() {
+    // The masker's finalize calls this once every thread has stopped adding to its local state.
+    for (const auto& localInfo : localInfos) {
+        localInfo->flush();
+    }
     for (const auto& [tableID, globalVector] : masksPerTable) {
         if (globalVector.front()->getMaxOffset() > std::numeric_limits<uint32_t>::max()) {
             std::vector<roaring::Roaring64Map*> masks;
             for (const auto& localInfo : localInfos) {
-                const auto& mask = localInfo->localMasksPerTable.at(tableID);
+                const auto& mask = localInfo->masksPerTable.at(tableID).mask;
                 auto mask64 = static_cast<Roaring64BitmapSemiMask*>(mask.get());
                 if (!mask64->roaring->isEmpty()) {
                     masks.push_back(mask64->roaring.get());
@@ -47,7 +53,7 @@ void SemiMaskerSharedState::mergeToGlobal() {
         } else {
             std::vector<roaring::Roaring*> masks;
             for (const auto& localInfo : localInfos) {
-                const auto& mask = localInfo->localMasksPerTable.at(tableID);
+                const auto& mask = localInfo->masksPerTable.at(tableID).mask;
                 auto mask32 = static_cast<Roaring32BitmapSemiMask*>(mask.get());
                 if (!mask32->roaring->isEmpty()) {
                     masks.push_back(mask32->roaring.get());

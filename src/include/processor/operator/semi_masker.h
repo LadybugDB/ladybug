@@ -11,15 +11,66 @@ namespace processor {
 
 class BaseSemiMasker;
 
+// One thread's masks. Offsets are buffered per table and reach a mask in batches, so
+// SemiMaskerSharedState::mergeToGlobal() flushes the buffers before it reads the masks.
 struct SemiMaskerLocalState {
-    common::table_id_map_t<std::unique_ptr<common::SemiMask>> localMasksPerTable;
-    common::SemiMask* singleTableRef = nullptr;
+    struct BufferedMask {
+        // Offsets per batch. A batch only has to be long enough for runs of nearby offsets
+        // to share one SemiMask::maskMany() call, and longer ones gain nothing more; 512
+        // offsets are 4 KB.
+        static constexpr uint64_t BATCH_SIZE = 512;
 
-    void maskSingleTable(common::offset_t offset) const { singleTableRef->mask(offset); }
-    void maskMultiTable(common::nodeID_t nodeID) const {
-        DASSERT(localMasksPerTable.contains(nodeID.tableID));
-        localMasksPerTable.at(nodeID.tableID)->mask(nodeID.offset);
+        explicit BufferedMask(std::unique_ptr<common::SemiMask> mask) : mask{std::move(mask)} {}
+
+        // Allocates the buffer; add() needs it. A thread may see no node of most tables of a
+        // masker, so the buffer comes when its table does rather than with the mask.
+        void reserve() {
+            if (pending == nullptr) {
+                // Not std::make_unique, which would zero the buffer.
+                pending = std::unique_ptr<common::offset_t[]>(new common::offset_t[BATCH_SIZE]);
+            }
+        }
+        void add(common::offset_t offset) {
+            DASSERT(pending != nullptr);
+            pending[numPending++] = offset;
+            if (numPending == BATCH_SIZE) {
+                flush();
+            }
+        }
+        void flush() {
+            if (numPending == 0) {
+                return;
+            }
+            mask->maskMany(std::span{pending.get(), numPending});
+            numPending = 0;
+        }
+
+        std::unique_ptr<common::SemiMask> mask;
+        std::unique_ptr<common::offset_t[]> pending;
+        uint64_t numPending = 0;
+    };
+
+    void maskSingleTable(common::offset_t offset) const { singleTableRef->add(offset); }
+    void maskMultiTable(common::nodeID_t nodeID) {
+        // Consecutive nodes are mostly of one table: look a table's mask up when it changes.
+        if (lastMask == nullptr || nodeID.tableID != lastTableID) {
+            DASSERT(masksPerTable.contains(nodeID.tableID));
+            lastMask = &masksPerTable.at(nodeID.tableID);
+            lastMask->reserve();
+            lastTableID = nodeID.tableID;
+        }
+        lastMask->add(nodeID.offset);
     }
+    void flush() {
+        for (auto& [_, mask] : masksPerTable) {
+            mask.flush();
+        }
+    }
+
+    common::table_id_map_t<BufferedMask> masksPerTable;
+    BufferedMask* singleTableRef = nullptr;
+    common::table_id_t lastTableID = common::INVALID_TABLE_ID;
+    BufferedMask* lastMask = nullptr;
 };
 
 class SemiMaskerSharedState {
