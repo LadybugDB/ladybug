@@ -4,8 +4,10 @@
 
 #include "common/mask.h"
 #include "gtest/gtest.h"
+#include "processor/operator/semi_masker.h"
 
 using namespace lbug::common;
+using namespace lbug::processor;
 
 namespace {
 
@@ -90,6 +92,66 @@ TEST_P(SemiMaskBulkTest, SelectMaskedKeepsNodesOfOtherTables) {
     EXPECT_EQ(
         selectMasked(*otherMask, OTHER_TABLE, nodeIDs, selectMasked(*mask, TABLE, nodeIDs, all)),
         (std::vector<sel_t>{0, 3, 4}));
+}
+
+// The masker buffers a thread's offsets per table: full batches reach the thread's mask while
+// it runs, the rest when the thread masks are merged.
+TEST_P(SemiMaskBulkTest, MaskerMergesBufferedOffsetsOfEveryThread) {
+    constexpr offset_t BATCH = SemiMaskerLocalState::BufferedMask::BATCH_SIZE;
+    auto mask = createMask();
+    auto otherMask = createMask();
+    SemiMaskerSharedState sharedState{{{TABLE, {mask.get()}}, {OTHER_TABLE, {otherMask.get()}}}};
+    auto first = sharedState.appendLocalState();
+    auto second = sharedState.appendLocalState();
+    // Alternate the tables, so that every node changes the mask it goes to.
+    for (offset_t offset = 0; offset < BATCH + 10; ++offset) {
+        first->maskMultiTable({offset, TABLE});
+        first->maskMultiTable({2 * offset, OTHER_TABLE});
+    }
+    second->maskMultiTable({GetParam(), TABLE});
+    sharedState.mergeToGlobal();
+    EXPECT_EQ(mask->getNumMaskedNodes(), BATCH + 11);
+    EXPECT_EQ(otherMask->getNumMaskedNodes(), BATCH + 10);
+    EXPECT_TRUE(mask->isMasked(BATCH + 9));
+    EXPECT_FALSE(mask->isMasked(BATCH + 10));
+    EXPECT_TRUE(mask->isMasked(GetParam()));
+    EXPECT_TRUE(otherMask->isMasked(2 * BATCH + 18));
+    EXPECT_FALSE(otherMask->isMasked(2 * BATCH + 19));
+}
+
+// No table ID stands for "no node seen yet".
+TEST_P(SemiMaskBulkTest, MaskerLooksUpTheTableOfItsFirstNode) {
+    auto mask = createMask();
+    auto otherMask = createMask();
+    SemiMaskerSharedState sharedState{
+        {{INVALID_TABLE_ID, {mask.get()}}, {TABLE, {otherMask.get()}}}};
+    auto localState = sharedState.appendLocalState();
+    localState->maskMultiTable({7, INVALID_TABLE_ID});
+    sharedState.mergeToGlobal();
+    EXPECT_TRUE(mask->isMasked(7));
+    EXPECT_EQ(otherMask->getNumMaskedNodes(), 0u);
+}
+
+TEST_P(SemiMaskBulkTest, MaskerWithOneTableMergesBufferedOffsets) {
+    constexpr offset_t BATCH = SemiMaskerLocalState::BufferedMask::BATCH_SIZE;
+    auto mask = createMask();
+    SemiMaskerSharedState sharedState{{{TABLE, {mask.get()}}}};
+    auto localState = sharedState.appendLocalState();
+    const auto& localMask = *localState->masksPerTable.at(TABLE).mask;
+    for (offset_t offset = 0; offset < BATCH; ++offset) {
+        EXPECT_EQ(localMask.getNumMaskedNodes(), 0u);
+        localState->maskSingleTable(3 * offset);
+    }
+    // A full batch reaches the thread's mask at once.
+    EXPECT_EQ(localMask.getNumMaskedNodes(), BATCH);
+    for (offset_t offset = BATCH; offset < 2 * BATCH + 1; ++offset) {
+        localState->maskSingleTable(3 * offset);
+    }
+    EXPECT_EQ(localMask.getNumMaskedNodes(), 2 * BATCH);
+    sharedState.mergeToGlobal();
+    EXPECT_EQ(mask->getNumMaskedNodes(), 2 * BATCH + 1);
+    EXPECT_TRUE(mask->isMasked(6 * BATCH));
+    EXPECT_FALSE(mask->isMasked(6 * BATCH + 1));
 }
 
 INSTANTIATE_TEST_SUITE_P(MaskWidths, SemiMaskBulkTest,
