@@ -1,7 +1,6 @@
 #include "processor/operator/recursive_extend.h"
 
-#include <optional>
-#include <unordered_map>
+#include <algorithm>
 
 #include "binder/expression/node_expression.h"
 #include "binder/expression/property_expression.h"
@@ -123,31 +122,35 @@ static void appendFunctionalChainRows(FactorizedTable& localTable,
     numRows = 0;
 }
 
-// Sets `successor` to the one neighbour of `offset` in the node table, or to INVALID_OFFSET when
-// it has none. Returns false when it has more than one.
-static bool scanOnlySuccessor(graph::Graph& graph, graph::NbrScanState& scanState,
-    table_id_t nodeTableID, offset_t maxOffset, offset_t offset, offset_t& successor) {
-    successor = INVALID_OFFSET;
-    auto hasOneAtMost = true;
-    for (auto chunk : graph.scanFwd(nodeID_t{offset, nodeTableID}, scanState)) {
-        chunk.forEach([&](auto neighbors, auto, auto i) {
-            const auto nbr = neighbors[i];
-            if (nbr.tableID != nodeTableID || nbr.offset >= maxOffset) {
-                return;
-            }
-            if (successor != INVALID_OFFSET) {
-                hasOneAtMost = false;
-                return;
-            }
-            successor = nbr.offset;
-        });
-    }
-    return hasOneAtMost;
-}
+// The general search costs less per hop of a source's walk than the functional-chain path spends
+// scanning this many nodes of the table.
+static constexpr uint64_t NODES_SCANNED_PER_SEARCHED_HOP = 64;
+// The general search reserves a memory block per hop and its time per hop grows with the length of
+// the walk, so longer walks stay on the functional-chain path. Drop the cap once that is fixed:
+// https://github.com/LadybugDB/ladybug/issues/1890
+static constexpr uint64_t MAX_SEARCHED_HOPS = 128;
 
-// A walked node costs more than a scanned one, a hash-map node on top of its rel scan, so the walks
-// have to read this many times fewer nodes than the table has.
-static constexpr uint64_t WALKED_NODE_COST = 2;
+// The functional-chain path scans the rels of every node of the table whatever the number of
+// sources, so with few enough of them the general search is cheaper.
+static bool leavesWalkToGeneralSearch(NodeOffsetMaskMap* inputMask, table_id_t nodeTableID,
+    offset_t maxOffset, uint64_t upperBound) {
+    if (inputMask == nullptr || !inputMask->containsTableID(nodeTableID)) {
+        return false;
+    }
+    const auto* mask = inputMask->getOffsetMask(nodeTableID);
+    if (!mask->isEnabled()) {
+        return false;
+    }
+    const auto numSources = mask->getNumMaskedNodes();
+    if (numSources == 0) {
+        return true;
+    }
+    if (upperBound > MAX_SEARCHED_HOPS) {
+        return false;
+    }
+    const auto numHops = std::max<uint64_t>(upperBound, 1);
+    return numSources < maxOffset / (numHops * NODES_SCANNED_PER_SEARCHED_HOP);
+}
 
 static bool tryExecuteFunctionalChainFastPath(ExecutionContext* context,
     const RJAlgorithm& function, const RJBindData& bindData,
@@ -160,51 +163,35 @@ static bool tryExecuteFunctionalChainFastPath(ExecutionContext* context,
     auto graph = sharedState->graph.get();
     const auto nodeTableID = bindData.nodeInput->constCast<NodeExpression>().getTableIDs()[0];
     const auto maxOffset = graph->getMaxOffset(transaction, nodeTableID);
+    if (leavesWalkToGeneralSearch(sharedState->getInputNodeMaskMap(), nodeTableID, maxOffset,
+            bindData.upperBound)) {
+        return false;
+    }
     const auto relInfo = graph->getRelInfos(nodeTableID)[0];
+
+    std::vector<offset_t> nextOffsets(maxOffset, INVALID_OFFSET);
     auto relScanState = graph->prepareRelScan(*relInfo.relGroupEntry, relInfo.relTableID,
         nodeTableID, {} /* propertyColumnIDs */);
-
-    auto inputNodeMaskMap = sharedState->getInputNodeMaskMap();
-    const auto hasInputMask = inputNodeMaskMap != nullptr &&
-                              inputNodeMaskMap->containsTableID(nodeTableID) &&
-                              inputNodeMaskMap->getOffsetMask(nodeTableID)->isEnabled();
-    offset_vec_t maskedSources;
-    if (hasInputMask) {
-        maskedSources = inputNodeMaskMap->getOffsetMask(nodeTableID)->range(0, maxOffset);
-    }
-    // A walk reads the successor of at most upperBound nodes. With few enough masked sources only
-    // the nodes their walks read are scanned, each walk before its rows are written, and only
-    // those have to have one neighbour at most.
-    const auto scansWalkedNodesOnly =
-        hasInputMask && maskedSources.size() * bindData.upperBound * WALKED_NODE_COST < maxOffset;
-    std::unordered_map<offset_t, offset_t> walkedSuccessors;
-    std::vector<offset_t> allSuccessors;
-    // Scans the nodes the walk from `source` reads, unless an earlier walk has read them. Returns
-    // false when one of them has more than one neighbour.
-    const auto scanWalk = [&](offset_t source) {
-        auto offset = source;
-        for (auto hop = 0u; hop < bindData.upperBound && offset != INVALID_OFFSET; ++hop) {
-            const auto [it, isNew] = walkedSuccessors.try_emplace(offset, INVALID_OFFSET);
-            if (isNew && !scanOnlySuccessor(*graph, *relScanState, nodeTableID, maxOffset, offset,
-                             it->second)) {
-                return false;
-            }
-            offset = it->second;
+    auto isFunctionalChain = true;
+    for (offset_t offset = 0; offset < maxOffset; ++offset) {
+        const auto srcNodeID = nodeID_t{offset, nodeTableID};
+        for (auto chunk : graph->scanFwd(srcNodeID, *relScanState)) {
+            chunk.forEach([&](auto neighbors, auto, auto i) {
+                const auto nbr = neighbors[i];
+                if (nbr.tableID != nodeTableID || nbr.offset >= maxOffset) {
+                    return;
+                }
+                if (nextOffsets[offset] != INVALID_OFFSET) {
+                    isFunctionalChain = false;
+                    return;
+                }
+                nextOffsets[offset] = nbr.offset;
+            });
         }
-        return true;
-    };
-    if (!scansWalkedNodesOnly) {
-        allSuccessors.resize(maxOffset);
-        for (offset_t offset = 0; offset < maxOffset; ++offset) {
-            if (!scanOnlySuccessor(*graph, *relScanState, nodeTableID, maxOffset, offset,
-                    allSuccessors[offset])) {
-                return false;
-            }
+        if (!isFunctionalChain) {
+            return false;
         }
     }
-    const auto successorOf = [&](offset_t offset) {
-        return scansWalkedNodesOnly ? walkedSuccessors.at(offset) : allSuccessors[offset];
-    };
 
     auto mm = storage::MemoryManager::Get(*clientContext);
     auto localTable = sharedState->factorizedTablePool.claimLocalTable(mm);
@@ -245,58 +232,46 @@ static bool tryExecuteFunctionalChainFastPath(ExecutionContext* context,
         return false;
     };
 
-    // Reads the successor of the source and of the nodes up to upperBound - 1 hops from it.
+    auto inputNodeMaskMap = sharedState->getInputNodeMaskMap();
+    auto nodeTable = storage::StorageManager::Get(*clientContext)
+                         ->getTable(nodeTableID)
+                         ->ptrCast<storage::NodeTable>();
     const auto visitSource = [&](offset_t offset) {
         const auto srcNodeID = nodeID_t{offset, nodeTableID};
         if (bindData.lowerBound == 0 && appendRow(srcNodeID, srcNodeID, 0)) {
             return true;
         }
-        auto dstOffset = offset;
-        for (auto length = 1u; length <= bindData.upperBound; ++length) {
-            dstOffset = successorOf(dstOffset);
-            if (dstOffset == INVALID_OFFSET) {
-                break;
-            }
-            if (length >= bindData.lowerBound &&
-                appendRow(srcNodeID, nodeID_t{dstOffset, nodeTableID}, length)) {
+        auto nextOffset = nextOffsets[offset];
+        auto length = 1u;
+        for (; length < bindData.lowerBound && nextOffset != INVALID_OFFSET; ++length) {
+            nextOffset = nextOffsets[nextOffset];
+        }
+        for (; length <= bindData.upperBound && nextOffset != INVALID_OFFSET; ++length) {
+            if (appendRow(srcNodeID, nodeID_t{nextOffset, nodeTableID}, length)) {
                 return true;
             }
+            nextOffset = nextOffsets[nextOffset];
         }
         return false;
     };
-    std::optional<storage::NodeVisibilityCache> visibility;
-    if (!hasInputMask) {
-        auto nodeTable = storage::StorageManager::Get(*clientContext)
-                             ->getTable(nodeTableID)
-                             ->ptrCast<storage::NodeTable>();
-        visibility.emplace(*nodeTable, transaction);
-    }
-    // The sources are the masked nodes or, without a mask, every visible node of the table.
-    const auto numCandidates = hasInputMask ? maskedSources.size() : maxOffset;
-    auto walkReadBranchingNode = false;
-    for (offset_t i = 0; i < numCandidates; ++i) {
-        const auto source = hasInputMask ? maskedSources[i] : i;
-        if (!hasInputMask && !visibility->isVisible(source)) {
-            continue;
+    if (inputNodeMaskMap != nullptr && inputNodeMaskMap->containsTableID(nodeTableID) &&
+        inputNodeMaskMap->getOffsetMask(nodeTableID)->isEnabled()) {
+        auto mask = inputNodeMaskMap->getOffsetMask(nodeTableID);
+        for (const auto offset : mask->range(0, maxOffset)) {
+            if (visitSource(offset)) {
+                break;
+            }
         }
-        if (scansWalkedNodesOnly && !scanWalk(source)) {
-            walkReadBranchingNode = true;
-            break;
+    } else {
+        storage::NodeVisibilityCache visibility{*nodeTable, transaction};
+        for (offset_t offset = 0; offset < maxOffset; ++offset) {
+            if (!visibility.isVisible(offset)) {
+                continue;
+            }
+            if (visitSource(offset)) {
+                break;
+            }
         }
-        if (visitSource(source)) {
-            break;
-        }
-    }
-    if (walkReadBranchingNode) {
-        // The general search starts over, so the rows of the walks before this one are dropped.
-        // Only this operator counts toward the limit and nothing had counted before this
-        // function, so resetting the counter takes exactly those rows back.
-        localTable->clear();
-        sharedState->factorizedTablePool.returnLocalTable(localTable);
-        if (sharedState->counter != nullptr) {
-            sharedState->counter->reset();
-        }
-        return false;
     }
     appendFunctionalChainRows(*localTable, vectors, selVector, numRows);
     sharedState->factorizedTablePool.returnLocalTable(localTable);
