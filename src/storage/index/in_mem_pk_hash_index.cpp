@@ -894,7 +894,6 @@ std::shared_ptr<InMemPKHashIndex> InMemPKHashIndex::withAppendedLocalTable(
     }
 
     const auto pkColID = nodeTable.getPKColumnID();
-    const auto localPKColID = localNodeTable.getLocalColumnID(pkColID);
     const auto& pkType = nodeTable.getColumn(pkColID).getDataType();
     const auto pkPhysType = pkType.getPhysicalType();
 
@@ -908,7 +907,6 @@ std::shared_ptr<InMemPKHashIndex> InMemPKHashIndex::withAppendedLocalTable(
         scanState->source = TableScanSource::UNCOMMITTED;
         scanState->setToTable(&DUMMY_TRANSACTION, const_cast<NodeTable*>(&nodeTable), {pkColID},
             {});
-        scanState->columnIDs = {localPKColID};
 
         std::shared_ptr<Impl> newDelta;
         TypeUtils::visit(

@@ -301,6 +301,8 @@ TEST_F(ArtMVCCAndCacheTest, LocalNodeTableUpdateAfterDropColumn) {
     ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
     ASSERT_TRUE(conn->query("CREATE (:D {id: 1, b: 10, c: 20});")->isSuccess());
     ASSERT_TRUE(conn->query("MATCH (d:D {id: 1}) SET d.c = 99;")->isSuccess());
+    EXPECT_EQ(queryStrings(*conn, "MATCH (d:D {id: 1}) RETURN d.b, d.c;"),
+        std::vector<std::string>{"10|99"});
     ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
     EXPECT_EQ(queryStrings(*conn, "MATCH (d:D {id: 1}) RETURN d.b, d.c;"),
         std::vector<std::string>{"10|99"});

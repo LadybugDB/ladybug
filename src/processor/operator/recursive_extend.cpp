@@ -160,6 +160,10 @@ static bool tryExecuteFunctionalChainFastPath(ExecutionContext* context,
     }
     auto clientContext = context->clientContext;
     auto transaction = transaction::Transaction::Get(*clientContext);
+    if (transaction->isWriteTransaction() && transaction->getLocalStorage() != nullptr) {
+        // Dense offset array [0, maxOffset) cannot index disjoint uncommitted local offsets.
+        return false;
+    }
     auto graph = sharedState->graph.get();
     const auto nodeTableID = bindData.nodeInput->constCast<NodeExpression>().getTableIDs()[0];
     const auto maxOffset = graph->getMaxOffset(transaction, nodeTableID);

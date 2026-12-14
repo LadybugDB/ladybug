@@ -1,6 +1,8 @@
 #pragma once
 
+#include <functional>
 #include <map>
+#include <vector>
 
 #include "common/enums/rel_direction.h"
 #include "storage/local_storage/local_table.h"
@@ -73,6 +75,8 @@ public:
             index.clear();
         }
         deletedRows.clear();
+        liveColumnIDs.clear();
+        nullVectors.clear();
     }
     bool isEmpty() const {
         DASSERT(directedIndices.size() >= 1);
@@ -94,6 +98,11 @@ public:
     NodeGroup& getLocalNodeGroup() const { return *localNodeGroup; }
     // Drops deleted rows from every list, so each list holds exactly its live rows.
     void removeDeletedRows();
+    // Remaps any uncommitted node offsets (>= StorageConstants::MAX_NUM_ROWS_IN_TABLE) stored
+    // in localNodeGroup's endpoint columns and in directedIndices' bound-node keys to their
+    // newly assigned committed node offsets.
+    void remapNodeOffsets(const std::function<common::offset_t(common::offset_t)>& remapSrc,
+        const std::function<common::offset_t(common::offset_t)>& remapDst);
 
     static std::vector<common::column_id_t> rewriteLocalColumnIDs(
         common::RelDataDirection direction, const std::vector<common::column_id_t>& columnIDs);
@@ -116,6 +125,13 @@ private:
     // Marks, by local row, deleted rows that a list still holds. insert only appends rows and
     // delete_ never frees one, so a mark stays valid.
     std::vector<bool> deletedRows;
+    // Storage column IDs of live rel properties in insertState.propertyVectors order (starting
+    // with REL_ID_COLUMN_ID = 1). localNodeGroup's columns match RelTable's full storage layout
+    // shifted by +1 (col 0 = src, col 1 = dst, col c+1 = storage col c for c >= 1).
+    std::vector<common::column_id_t> liveColumnIDs;
+    // Single-element NULL ValueVectors used to pad dropped/inactive storage column slots on insert.
+    std::vector<std::unique_ptr<common::ValueVector>> nullVectors;
+    MemoryManager& memoryManager;
 };
 
 } // namespace storage

@@ -89,11 +89,12 @@ void throwIfConstraintsChanged(const catalog::Catalog& ownerCatalog,
     }
 }
 
-// Also registers `writer` as a writer of the table; see TransactionManager::addLocalWriter.
+// Creates the LocalTable for `table` and registers `writer` with `transactionManager` if
+// `alreadyRegistered` is false (see TransactionManager::addLocalWriter).
 std::unique_ptr<LocalTable> makeLocalTable(catalog::Catalog* ownerCatalog,
     transaction::Transaction* transaction, const LocalTableKey& key, Table& table,
     MemoryManager& mm, transaction::TransactionManager& transactionManager,
-    const LocalStorage* writer) {
+    const LocalStorage* writer, bool alreadyRegistered) {
     std::unique_ptr<LocalTable> localTable;
     catalog::TableCatalogEntry* tableEntry = nullptr;
     std::string tableName;
@@ -123,10 +124,17 @@ std::unique_ptr<LocalTable> makeLocalTable(catalog::Catalog* ownerCatalog,
     default:
         UNREACHABLE_CODE;
     }
-    transactionManager.addLocalWriter(key.ownerCatalogName, key.tableID, writer, [&] {
+    if (alreadyRegistered) {
+        // Previously registered as an update/delete writer; still verify column layout before
+        // staging new rows.
         throwIfColumnsChanged(*ownerCatalog, *tableEntry, tableName);
-        throwIfConstraintsChanged(*ownerCatalog, transaction, constraintTargetTableID, tableName);
-    });
+    } else {
+        transactionManager.addLocalWriter(key.ownerCatalogName, key.tableID, writer, [&] {
+            throwIfColumnsChanged(*ownerCatalog, *tableEntry, tableName);
+            throwIfConstraintsChanged(*ownerCatalog, transaction, constraintTargetTableID,
+                tableName);
+        });
+    }
     return localTable;
 }
 } // namespace
@@ -134,10 +142,7 @@ std::unique_ptr<LocalTable> makeLocalTable(catalog::Catalog* ownerCatalog,
 LocalStorage::LocalStorage(main::ClientContext& clientContext) : clientContext{clientContext} {}
 
 LocalStorage::~LocalStorage() {
-    for (const auto& [key, _] : tables) {
-        transactionManager->removeLocalWriter(key.ownerCatalogName, key.tableID, this);
-    }
-    for (const auto& key : extraWriterTables) {
+    for (const auto& key : modifiedTables) {
         transactionManager->removeLocalWriter(key.ownerCatalogName, key.tableID, this);
     }
 }
@@ -149,28 +154,29 @@ LocalTable* LocalStorage::getOrCreateLocalTable(Table& table) {
     auto& mm = *MemoryManager::Get(clientContext);
     if (!tables.contains(key)) {
         transactionManager = transaction::TransactionManager::Get(clientContext);
+        const bool alreadyRegistered = modifiedTables.contains(key);
         // The owner catalog must stay alive while the local table reads its entry, so a
         // graph owner is resolved under the registry's shared lock (withGraphCatalog) —
         // a concurrent DROP GRAPH can destroy the catalog the moment a plain
         // getGraphCatalog lookup releases it.
         if (key.ownerCatalogName.empty()) {
             tables[key] = makeLocalTable(getMainCatalog(clientContext), transaction, key, table, mm,
-                *transactionManager, this);
+                *transactionManager, this, alreadyRegistered);
         } else {
             main::DatabaseManager::Get(clientContext)
                 ->withGraphCatalog(key.ownerCatalogName, [&](catalog::Catalog* ownerCatalog) {
                     tables[key] = makeLocalTable(ownerCatalog, transaction, key, table, mm,
-                        *transactionManager, this);
+                        *transactionManager, this, alreadyRegistered);
                 });
         }
-        extraWriterTables.erase(key);
+        modifiedTables.insert(key);
     }
     return tables.at(key).get();
 }
 
 void LocalStorage::registerTableWriter(Table& table) {
     const auto key = LocalTableKey{table.getOwnerCatalogName(), table.getTableID()};
-    if (tables.contains(key) || extraWriterTables.contains(key)) {
+    if (modifiedTables.contains(key)) {
         return;
     }
     auto* transaction = transaction::Transaction::Get(clientContext);
@@ -198,7 +204,7 @@ void LocalStorage::registerTableWriter(Table& table) {
         main::DatabaseManager::Get(clientContext)
             ->withGraphCatalog(key.ownerCatalogName, registerWithCatalog);
     }
-    extraWriterTables.insert(key);
+    modifiedTables.insert(key);
 }
 
 LocalTable* LocalStorage::getLocalTable(const Table& table) const {
@@ -353,8 +359,27 @@ bool LocalStorage::checkAndRecordConstraintKey(StorageManager* sm, common::oid_t
     return true;
 }
 
+void LocalStorage::recordCommittedNodeStartOffset(const std::string& ownerCatalogName,
+    common::table_id_t tableID, common::offset_t startOffset) {
+    committedNodeStartOffsets[LocalTableKey{ownerCatalogName, tableID}] = startOffset;
+}
+
+common::offset_t LocalStorage::remapCommittedNodeOffset(const std::string& ownerCatalogName,
+    common::table_id_t tableID, common::offset_t nodeOffset) const {
+    if (nodeOffset == INVALID_OFFSET || nodeOffset < StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
+        return nodeOffset;
+    }
+    const auto it = committedNodeStartOffsets.find(LocalTableKey{ownerCatalogName, tableID});
+    DASSERT(it != committedNodeStartOffsets.end());
+    if (it == committedNodeStartOffsets.end()) {
+        return nodeOffset;
+    }
+    return it->second + (nodeOffset - StorageConstants::MAX_NUM_ROWS_IN_TABLE);
+}
+
 void LocalStorage::recordConstraintInsert(StorageManager* sm, common::oid_t constraintOID,
-    const std::string& constraintName, const ArtPrimaryKeyIndex*, const std::vector<uint8_t>& key) {
+    const std::string& constraintName, const ArtPrimaryKeyIndex*, const std::vector<uint8_t>& key,
+    std::vector<LocalConstraintDelta::EndpointRemapPatch> endpointPatches) {
     std::lock_guard lck{constraintMtx};
     const LocalConstraintKey mapKey{sm, constraintOID};
     auto& delta = constraintDeltas[mapKey];
@@ -363,7 +388,11 @@ void LocalStorage::recordConstraintInsert(StorageManager* sm, common::oid_t cons
     }
     // Separate check+record paths always re-verify insertedKeys at commit under the commit lock.
     delta.hasBaseCommittedVersion = false;
-    delta.insertedKeys.insert(keyBytesToString(key));
+    auto keyStr = keyBytesToString(key);
+    if (!endpointPatches.empty()) {
+        delta.uncommittedEndpointPatches[keyStr] = std::move(endpointPatches);
+    }
+    delta.insertedKeys.insert(std::move(keyStr));
 }
 
 void LocalStorage::recordConstraintDelete(StorageManager* sm, common::oid_t constraintOID,
@@ -377,6 +406,7 @@ void LocalStorage::recordConstraintDelete(StorageManager* sm, common::oid_t cons
     }
     auto keyStr = keyBytesToString(key);
     if (delta.insertedKeys.erase(keyStr) > 0) {
+        delta.uncommittedEndpointPatches.erase(keyStr);
         return;
     }
     if (delta.bulkInsertedKeys && delta.bulkInsertedKeys->eraseUniqueKey(key)) {
@@ -495,7 +525,24 @@ void LocalStorage::applyConstraintDeltasOnCommit() {
             mutated = true;
         }
         for (const auto& kStr : delta.insertedKeys) {
-            committedIndex->insertUniqueKey(stringToKeyBytes(kStr));
+            auto keyBytes = stringToKeyBytes(kStr);
+            if (const auto patchIt = delta.uncommittedEndpointPatches.find(kStr);
+                patchIt != delta.uncommittedEndpointPatches.end()) {
+                for (const auto& patch : patchIt->second) {
+                    DASSERT(patch.offsetBytePos + sizeof(offset_t) <= keyBytes.size());
+                    offset_t localOffset = 0;
+                    for (size_t b = 0; b < sizeof(offset_t); ++b) {
+                        localOffset = (localOffset << 8) | keyBytes[patch.offsetBytePos + b];
+                    }
+                    const auto committedOffset = remapCommittedNodeOffset(patch.ownerCatalogName,
+                        patch.nodeTableID, localOffset);
+                    for (size_t b = 0; b < sizeof(offset_t); ++b) {
+                        keyBytes[patch.offsetBytePos + b] = static_cast<uint8_t>(
+                            committedOffset >> ((sizeof(offset_t) - 1 - b) * 8));
+                    }
+                }
+            }
+            committedIndex->insertUniqueKey(keyBytes);
             mutated = true;
         }
         if (delta.bulkInsertedKeys) {
@@ -525,6 +572,7 @@ void LocalStorage::rollbackConstraintChanges() {
 }
 
 void LocalStorage::commit() {
+    committedNodeStartOffsets.clear();
     // Re-check all staged UNIQUE constraint insertions against the latest committed ART indexes
     // under the commit publication lock before mutating committed table storage. A concurrent
     // writer conflict aborts cleanly with zero partial state applied.
@@ -575,6 +623,7 @@ void LocalStorage::commit() {
 }
 
 void LocalStorage::rollback() {
+    committedNodeStartOffsets.clear();
     rollbackConstraintChanges();
     auto mm = MemoryManager::Get(clientContext);
     for (auto& [_, localTable] : tables) {

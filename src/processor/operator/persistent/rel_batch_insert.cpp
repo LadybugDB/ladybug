@@ -278,8 +278,15 @@ void RelBatchInsert::finalizeInternal(ExecutionContext* context) {
     if (relInfo->direction == RelDataDirection::FWD) {
         DASSERT(relInfo->partitioningIdx == 0);
 
-        auto outputMsg = std::format("{} tuples have been copied to the {} table.",
-            sharedState->getNumRows(), relInfo->tableName);
+        auto* copyPartitionerState =
+            dynamic_cast<CopyPartitionerSharedState*>(partitionerSharedState.get());
+        const auto totalRowsCopied =
+            sharedState->getNumRows() +
+            (copyPartitionerState != nullptr ?
+                    copyPartitionerState->numLocalRowsInserted.load(std::memory_order_relaxed) :
+                    0);
+        auto outputMsg = std::format("{} tuples have been copied to the {} table.", totalRowsCopied,
+            relInfo->tableName);
         auto clientContext = context->clientContext;
         FactorizedTableUtils::appendStringToTable(sharedState->fTable.get(), outputMsg,
             MemoryManager::Get(*clientContext));

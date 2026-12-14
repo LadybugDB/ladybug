@@ -173,6 +173,8 @@ protected:
     std::vector<common::ValueVector*> sourceNodeOutVectors;
     bool sourceMode = false;
     bool sourceNodeScanMode = false;
+    bool sourceTableInitialized = false;
+    bool scanningLocalSourceNodes = false;
     common::idx_t currentSourceTableIdx = 0;
     common::offset_t nextSourceOffset = 0;
     common::row_idx_t currentSourceTableNumRows = 0;

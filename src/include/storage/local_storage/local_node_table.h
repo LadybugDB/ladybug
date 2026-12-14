@@ -40,36 +40,46 @@ public:
         common::sel_t pos, common::offset_t& result) const;
 
     TableStats getStats() const { return nodeGroups.getStats(); }
-    const std::vector<common::column_id_t>& getColumnIDs() const { return columnIDs; }
-    // The local column holding an index's storage column; throws if this table has none. Local
-    // columns are packed, while storage column ids keep a gap after a DROP. Property columns
-    // only: ROW_IDX_COLUMN_ID throws too.
-    common::column_id_t getLocalColumnID(common::column_id_t storageColumnID) const;
-    // Throws as getLocalColumnID does if this table lacks any of the columns.
+    // Live storage column IDs (matching TableCatalogEntry::getProperties() at construction +
+    // subsequent ADD COLUMN calls), in property-vector order.
+    const std::vector<common::column_id_t>& getColumnIDs() const { return liveColumnIDs; }
+    // Identity storage column IDs [0, numStorageColumns), matching nodeGroups' layout 1-to-1.
+    const std::vector<common::column_id_t>& getStorageColumnIDs() const { return storageColumnIDs; }
+    common::column_id_t getNumColumns() const {
+        return static_cast<common::column_id_t>(storageColumnIDs.size());
+    }
+    // Position of `storageColumnID` inside `insertState.propertyVectors` (packed live properties);
+    // throws if this table lacks the column.
+    common::column_id_t getPropertyVectorIdx(common::column_id_t storageColumnID) const;
+    // Throws as getPropertyVectorIdx does if this table lacks any of the columns.
     void checkColumns(const std::vector<common::column_id_t>& storageColumnIDs) const;
-    // Throws unless there is one vector per column of this table.
+    // Throws unless there is one vector per live property of this table.
     void checkPropertyVectors(const std::vector<common::ValueVector*>& propertyVectors) const;
     common::offset_t getStartOffset() const { return startOffset; }
     bool isVisible(const transaction::Transaction* transaction, common::offset_t offset) const;
 
-    static std::vector<common::LogicalType> getNodeTableColumnTypes(
-        const catalog::TableCatalogEntry& table);
+    static std::vector<common::LogicalType> getNodeTableColumnTypes(const Table& table);
 
 private:
     void initLocalHashIndex(MemoryManager& mm);
+    void initNullVectors(const Table& table, MemoryManager& mm);
 
 private:
-    // This is equivalent to the num of committed nodes in the table.
+    // Disjoint local offset base (StorageConstants::MAX_NUM_ROWS_IN_TABLE), independent of
+    // concurrent committed node counts.
     common::offset_t startOffset;
     PageCursor overflowCursor;
     std::unique_ptr<OverflowFile> overflowFile;
     OverflowFileHandle* overflowFileHandle;
     std::unique_ptr<LocalHashIndex> hashIndex;
     NodeGroupCollection nodeGroups;
-    // Storage column of each local column, taken from the entry the table was built from. A
-    // column dropped later in the transaction keeps its local column, so the entry seen at read
-    // time can't map the local columns.
-    std::vector<common::column_id_t> columnIDs;
+    // Live storage column IDs in insert-property-vector order.
+    std::vector<common::column_id_t> liveColumnIDs;
+    // Identity storage column IDs [0, numStorageCols) matching nodeGroups' column layout 1-to-1.
+    std::vector<common::column_id_t> storageColumnIDs;
+    // Single-element NULL ValueVectors used to pad dropped/inactive storage column slots on insert.
+    std::vector<std::unique_ptr<common::ValueVector>> nullVectors;
+    MemoryManager& memoryManager;
 };
 
 } // namespace storage

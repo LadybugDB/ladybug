@@ -13,8 +13,9 @@ namespace common {
 // The mask of a cached plan outlives the size its table had, so the bitmap holds any offset
 // that fits 32 bits. Each chunk of 16,384 offsets that it touches takes 2 KB. Every mask holds
 // 4 KB of table pointers, and the first masked node of a range of 2^23 offsets adds 4 KB of
-// chunk pointers. mask(), maskMany(), isMasked() and selectMasked() take an offset by its low
-// 32 bits, as Roaring32BitmapSemiMask does; maskRange() masks the part of its range below 2^32.
+// chunk pointers. Offsets >= 2^32 (e.g., disjoint uncommitted node offsets >=
+// MAX_NUM_ROWS_IN_TABLE) are stored in a lazy 64-bit overflow bitmap that stays null on
+// committed-only queries.
 //
 // Several threads may mask nodes at once. Reading the mask while a thread masks is not safe.
 class BitmapSemiMask final : public SemiMask {
