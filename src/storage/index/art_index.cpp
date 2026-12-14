@@ -1656,26 +1656,21 @@ static bool encodeRangeBounds(ValueVector* lowerBoundVector, uint64_t lowerBound
 }
 
 template<class READER>
-static void collectDiskRange(READER& reader, std::vector<uint8_t>& key, const ArtKey* lowerBound,
-    bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive, idx_t maxResults,
-    std::vector<offset_t>& results, const visible_func& isVisible,
-    std::unordered_set<offset_t>* seenOffsets) {
+static bool collectDiskRange(READER& reader, std::vector<uint8_t>& key, const ArtKey* lowerBound,
+    bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive,
+    const visible_func& isVisible, std::unordered_set<offset_t>* seenOffsets,
+    const std::function<bool(offset_t)>& emit) {
     const auto header = readArtDiskNodeHeader(reader);
     const auto keySizeBeforePrefix = key.size();
     key.insert(key.end(), header.prefix.begin(), header.prefix.end());
-    if (results.size() >= maxResults) {
-        key.resize(keySizeBeforePrefix);
-        return;
-    }
     if (!header.offsets.empty() && satisfiesLowerBound(key, lowerBound, lowerInclusive) &&
         satisfiesUpperBound(key, upperBound, upperInclusive)) {
         for (const auto offset : header.offsets) {
             if (isVisible(offset) &&
                 (seenOffsets == nullptr || seenOffsets->insert(offset).second)) {
-                results.push_back(offset);
-                if (results.size() >= maxResults) {
+                if (!emit(offset)) {
                     key.resize(keySizeBeforePrefix);
-                    return;
+                    return false;
                 }
             }
         }
@@ -1686,19 +1681,21 @@ static void collectDiskRange(READER& reader, std::vector<uint8_t>& key, const Ar
         uint64_t childSize = 0;
         reader.read(reinterpret_cast<uint8_t*>(&childSize), sizeof(childSize));
         key.push_back(byte);
+        bool keepGoing = true;
         if (mayReachLowerBound(key, lowerBound) && satisfiesUpperBound(key, upperBound, true)) {
-            collectDiskRange(reader, key, lowerBound, lowerInclusive, upperBound, upperInclusive,
-                maxResults, results, isVisible, seenOffsets);
+            keepGoing = collectDiskRange(reader, key, lowerBound, lowerInclusive, upperBound,
+                upperInclusive, isVisible, seenOffsets, emit);
         } else {
             reader.skip(childSize);
         }
         key.pop_back();
-        if (results.size() >= maxResults) {
+        if (!keepGoing) {
             key.resize(keySizeBeforePrefix);
-            return;
+            return false;
         }
     }
     key.resize(keySizeBeforePrefix);
+    return true;
 }
 
 // Counts as collectDiskRange collects, from each node's stored number of offsets.
@@ -1779,49 +1776,45 @@ void ArtPrimaryKeyIndex::forEachChildInKeyOrder(const Node& node, F&& visit) {
     }
 }
 
-void ArtPrimaryKeyIndex::collectRange(const Node& node, std::vector<uint8_t>& key,
+bool ArtPrimaryKeyIndex::collectRange(const Node& node, std::vector<uint8_t>& key,
     const ArtKey* lowerBound, bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive,
-    idx_t maxResults, std::vector<offset_t>& results, const visible_func& isVisible,
-    std::unordered_set<offset_t>* seenOffsets) const {
+    const visible_func& isVisible, std::unordered_set<offset_t>* seenOffsets,
+    const std::function<bool(offset_t)>& emit) const {
     const auto keySizeBeforePrefix = key.size();
     key.insert(key.end(), node.prefix.begin(), node.prefix.end());
-    if (results.size() >= maxResults) {
-        key.resize(keySizeBeforePrefix);
-        return;
-    }
     if (node.hasOffsets() && satisfiesLowerBound(key, lowerBound, lowerInclusive) &&
         satisfiesUpperBound(key, upperBound, upperInclusive)) {
         if (node.offset.has_value() && isVisible(node.offset.value()) &&
             (seenOffsets == nullptr || seenOffsets->insert(node.offset.value()).second)) {
-            results.push_back(node.offset.value());
-            if (results.size() >= maxResults) {
+            if (!emit(node.offset.value())) {
                 key.resize(keySizeBeforePrefix);
-                return;
+                return false;
             }
         }
         if (node.overflowOffsets) {
             for (const auto offset : *node.overflowOffsets) {
                 if (isVisible(offset) &&
                     (seenOffsets == nullptr || seenOffsets->insert(offset).second)) {
-                    results.push_back(offset);
-                    if (results.size() >= maxResults) {
+                    if (!emit(offset)) {
                         key.resize(keySizeBeforePrefix);
-                        return;
+                        return false;
                     }
                 }
             }
         }
     }
+    bool keepGoing = true;
     forEachChildInKeyOrder(node, [&](uint8_t byte, const Node& child) {
         key.push_back(byte);
         if (mayReachLowerBound(key, lowerBound) && satisfiesUpperBound(key, upperBound, true)) {
-            collectRange(child, key, lowerBound, lowerInclusive, upperBound, upperInclusive,
-                maxResults, results, isVisible, seenOffsets);
+            keepGoing = collectRange(child, key, lowerBound, lowerInclusive, upperBound,
+                upperInclusive, isVisible, seenOffsets, emit);
         }
         key.pop_back();
-        return results.size() < maxResults;
+        return keepGoing;
     });
     key.resize(keySizeBeforePrefix);
+    return keepGoing;
 }
 
 void ArtPrimaryKeyIndex::countRange(const Node& node, std::vector<uint8_t>& key,
@@ -1851,6 +1844,9 @@ void ArtPrimaryKeyIndex::countRange(const Node& node, std::vector<uint8_t>& key,
 bool ArtPrimaryKeyIndex::scanPrimaryKeyRange(ValueVector* lowerBoundVector, uint64_t lowerBoundPos,
     bool lowerInclusive, ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive,
     idx_t maxResults, std::vector<offset_t>& results, visible_func isVisible) {
+    if (results.size() >= maxResults) {
+        return true;
+    }
     std::lock_guard lck{mutex};
     std::optional<ArtKey> lowerBound, upperBound;
     if (!encodeRangeBounds(lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
@@ -1862,17 +1858,69 @@ bool ArtPrimaryKeyIndex::scanPrimaryKeyRange(ValueVector* lowerBoundVector, uint
     std::vector<uint8_t> key;
     std::unordered_set<offset_t> seenOffsets;
     auto* seenOffsetsPtr = indexInfo.isPrimary ? nullptr : &seenOffsets;
+    auto emit = [&](offset_t offset) {
+        results.push_back(offset);
+        return results.size() < maxResults;
+    };
     if (diskBacked) {
         if (!hasDiskTree()) {
             return true;
         }
         ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
         collectDiskRange(reader, key, lowerBoundPtr, lowerInclusive, upperBoundPtr, upperInclusive,
-            maxResults, results, isVisible, seenOffsetsPtr);
+            isVisible, seenOffsetsPtr, emit);
         return true;
     }
-    collectRange(root, key, lowerBoundPtr, lowerInclusive, upperBoundPtr, upperInclusive,
-        maxResults, results, isVisible, seenOffsetsPtr);
+    collectRange(root, key, lowerBoundPtr, lowerInclusive, upperBoundPtr, upperInclusive, isVisible,
+        seenOffsetsPtr, emit);
+    return true;
+}
+
+bool ArtPrimaryKeyIndex::scanPrimaryKeyRangePaged(ValueVector* lowerBoundVector,
+    uint64_t lowerBoundPos, bool lowerInclusive, ValueVector* upperBoundVector,
+    uint64_t upperBoundPos, bool upperInclusive, idx_t pageSize, visible_func isVisible,
+    const std::function<bool(std::vector<offset_t>&)>& consumePage) {
+    const auto effectivePageSize = std::max<idx_t>(pageSize, 1);
+    std::lock_guard lck{mutex};
+    std::optional<ArtKey> lowerBound, upperBound;
+    if (!encodeRangeBounds(lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
+            upperBoundPos, upperInclusive, lowerBound, upperBound)) {
+        return true;
+    }
+    const auto* lowerBoundPtr = lowerBound.has_value() ? &*lowerBound : nullptr;
+    const auto* upperBoundPtr = upperBound.has_value() ? &*upperBound : nullptr;
+    std::vector<uint8_t> key;
+    std::unordered_set<offset_t> seenOffsets;
+    auto* seenOffsetsPtr = indexInfo.isPrimary ? nullptr : &seenOffsets;
+    std::vector<offset_t> page;
+    page.reserve(std::min<idx_t>(effectivePageSize, DEFAULT_VECTOR_CAPACITY));
+    bool stopped = false;
+    auto emit = [&](offset_t offset) {
+        page.push_back(offset);
+        if (page.size() >= effectivePageSize) {
+            const bool keepGoing = consumePage(page);
+            page.clear();
+            if (!keepGoing) {
+                stopped = true;
+                return false;
+            }
+        }
+        return true;
+    };
+    if (diskBacked) {
+        if (!hasDiskTree()) {
+            return true;
+        }
+        ArtPageRangeReader reader{*diskFileHandle, diskTreePageRange, diskTreeSize};
+        collectDiskRange(reader, key, lowerBoundPtr, lowerInclusive, upperBoundPtr, upperInclusive,
+            isVisible, seenOffsetsPtr, emit);
+    } else {
+        collectRange(root, key, lowerBoundPtr, lowerInclusive, upperBoundPtr, upperInclusive,
+            isVisible, seenOffsetsPtr, emit);
+    }
+    if (!stopped && !page.empty()) {
+        consumePage(page);
+    }
     return true;
 }
 

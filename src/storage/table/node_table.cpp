@@ -1730,21 +1730,43 @@ bool NodeTable::lookupRange(const Transaction* transaction, Index& index,
         }
     }
     if (results.size() < maxResults) {
-        std::vector<offset_t> candidates;
-        const auto scanLimit =
-            index.isPrimary() ? (maxResults - results.size()) : std::numeric_limits<idx_t>::max();
-        index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
-            upperBoundPos, upperInclusive, scanLimit, candidates,
-            [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); });
         if (!index.isPrimary()) {
-            filterSecondaryArtCandidates(transaction, index, candidates, [&](const ArtKey& rowKey) {
+            auto matchesBounds = [&](const ArtKey& rowKey) {
                 return isWithinBounds(rowKey, lowerBound, lowerInclusive, upperBound,
                     upperInclusive);
-            });
+            };
+            if (auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(&index)) {
+                const auto remaining = maxResults - results.size();
+                const auto pageSize =
+                    std::min<idx_t>(DEFAULT_VECTOR_CAPACITY, std::max<idx_t>(remaining, 64));
+                artIndex->scanPrimaryKeyRangePaged(
+                    lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
+                    upperBoundPos, upperInclusive, pageSize,
+                    [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); },
+                    [&](std::vector<offset_t>& page) {
+                        filterSecondaryArtCandidates(transaction, index, page, matchesBounds);
+                        const auto need = maxResults - results.size();
+                        const auto toAppend = std::min<idx_t>(page.size(), need);
+                        results.insert(results.end(), page.begin(), page.begin() + toAppend);
+                        return results.size() < maxResults;
+                    });
+            } else {
+                std::vector<offset_t> candidates;
+                index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive,
+                    upperBoundVector, upperBoundPos, upperInclusive,
+                    std::numeric_limits<idx_t>::max(), candidates,
+                    [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); });
+                filterSecondaryArtCandidates(transaction, index, candidates, matchesBounds);
+                const auto remaining = maxResults - results.size();
+                const auto toAppend = std::min<idx_t>(candidates.size(), remaining);
+                results.insert(results.end(), candidates.begin(), candidates.begin() + toAppend);
+            }
+        } else {
+            index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive,
+                upperBoundVector, upperBoundPos, upperInclusive, maxResults - results.size(),
+                results,
+                [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); });
         }
-        const auto remaining = maxResults - results.size();
-        const auto toAppend = std::min<idx_t>(candidates.size(), remaining);
-        results.insert(results.end(), candidates.begin(), candidates.begin() + toAppend);
     }
     auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, index);
     if (localNodeTable == nullptr) {

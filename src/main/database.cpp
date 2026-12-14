@@ -451,17 +451,32 @@ uint64_t Database::getNextQueryID() {
 
 catalog::TableCatalogEntry* Database::retainPartitionedScanEntry(
     std::unique_ptr<catalog::TableCatalogEntry> entry, const void* scanFunctionIdentity) {
+    const auto horizon = transactionManager != nullptr ? transactionManager->snapshotHorizon() :
+                                                         common::INVALID_TRANSACTION;
+    const auto nowTS = transactionManager != nullptr ? transactionManager->getLastTimestamp() : 0;
     std::lock_guard lck{scanEntryCacheMtx};
     const auto currentVersion = getGlobalCatalogPlanVersion();
     if (scanEntryCacheVersion != currentVersion) {
         for (auto& [_, oldEntry] : scanEntryCache) {
-            retiredScanEntries.push_back(std::move(oldEntry));
+            retiredScanEntries.push_back(RetiredScanEntry{nowTS, std::move(oldEntry)});
         }
         scanEntryCache.clear();
         scanEntryCacheVersion = currentVersion;
     }
+    while (!retiredScanEntries.empty() && (horizon == common::INVALID_TRANSACTION ||
+                                              retiredScanEntries.front().retiredAtTS < horizon)) {
+        retiredScanEntries.pop_front();
+    }
+    while (retiredScanEntries.size() > MAX_RETIRED_SCAN_ENTRIES) {
+        retiredScanEntries.pop_front();
+    }
     auto [it, inserted] = scanEntryCache.emplace(scanFunctionIdentity, std::move(entry));
     return it->second.get();
+}
+
+size_t Database::getRetiredScanEntryCount() const {
+    std::lock_guard lck{scanEntryCacheMtx};
+    return retiredScanEntries.size();
 }
 
 } // namespace main

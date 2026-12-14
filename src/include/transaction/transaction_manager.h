@@ -62,6 +62,9 @@ public:
     // that checkpoint retention must preserve). Returns INVALID_TRANSACTION when no
     // transaction is open. Brief lock acquisition.
     common::transaction_t snapshotHorizon();
+    common::transaction_t getLastTimestamp() const {
+        return lastTimestamp.load(std::memory_order_acquire);
+    }
     // Start timestamps of all currently open transactions. Brief lock acquisition.
     std::vector<common::transaction_t> snapshotOpenStartTSs();
     // Pin behind the snapshot horizon: the minimum open start timestamp, the transaction

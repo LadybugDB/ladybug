@@ -146,6 +146,12 @@ public:
         bool lowerInclusive, common::ValueVector* upperBoundVector, uint64_t upperBoundPos,
         bool upperInclusive, common::idx_t maxResults, std::vector<common::offset_t>& results,
         visible_func isVisible) override;
+    // Streams deduplicated visible offsets in key order in bounded pages of up to `pageSize`,
+    // invoking `consumePage(page)` for each page and stopping immediately when it returns false.
+    bool scanPrimaryKeyRangePaged(common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos,
+        bool lowerInclusive, common::ValueVector* upperBoundVector, uint64_t upperBoundPos,
+        bool upperInclusive, common::idx_t pageSize, visible_func isVisible,
+        const std::function<bool(std::vector<common::offset_t>&)>& consumePage);
     // Number of entries scanPrimaryKeyRange would visit, ignoring visibility, counted up to limit.
     uint64_t countPrimaryKeyRange(common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos,
         bool lowerInclusive, common::ValueVector* upperBoundVector, uint64_t upperBoundPos,
@@ -276,10 +282,10 @@ private:
     // Calls visit(byte, child) on the node's children in key order until it returns false.
     template<typename F>
     static void forEachChildInKeyOrder(const Node& node, F&& visit);
-    void collectRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
+    bool collectRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
         bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive,
-        common::idx_t maxResults, std::vector<common::offset_t>& results,
-        const visible_func& isVisible, std::unordered_set<common::offset_t>* seenOffsets) const;
+        const visible_func& isVisible, std::unordered_set<common::offset_t>* seenOffsets,
+        const std::function<bool(common::offset_t)>& emit) const;
     void countRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
         bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive, uint64_t limit,
         uint64_t& count) const;
