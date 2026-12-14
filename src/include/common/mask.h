@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "common/types/types.h"
 
 namespace lbug {
@@ -23,6 +25,10 @@ public:
     virtual uint64_t getNumMaskedNodes() const = 0;
 
     virtual offset_vec_t collectMaskedNodes(uint64_t size) const = 0;
+    // The first masked node at or after `from` that `matches` accepts, or INVALID_OFFSET when
+    // there is none.
+    virtual offset_t findMaskedNode(offset_t from,
+        const std::function<bool(offset_t)>& matches) const = 0;
 
     offset_t getMaxOffset() const { return maxOffset; }
 
@@ -53,6 +59,16 @@ public:
         table_id_map_t<SemiMask*> result;
         for (auto& [tableID, mask] : maskMap) {
             result.emplace(tableID, mask.get());
+        }
+        return result;
+    }
+
+    // Every mask with its table, in an order that stays the same while no mask is added.
+    std::vector<std::pair<table_id_t, const SemiMask*>> getMaskList() const {
+        std::vector<std::pair<table_id_t, const SemiMask*>> result;
+        result.reserve(maskMap.size());
+        for (auto& [tableID, mask] : maskMap) {
+            result.emplace_back(tableID, mask.get());
         }
         return result;
     }

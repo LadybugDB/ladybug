@@ -21,6 +21,8 @@ public:
     uint64_t getNumMaskedNodes() const override { return roaring->cardinality(); }
 
     offset_vec_t collectMaskedNodes(uint64_t size) const override;
+    offset_t findMaskedNode(offset_t from,
+        const std::function<bool(offset_t)>& matches) const override;
 
     // include&exclude
     offset_vec_t range(uint32_t start, uint32_t end) override;
@@ -43,6 +45,8 @@ public:
     uint64_t getNumMaskedNodes() const override { return roaring->cardinality(); }
 
     offset_vec_t collectMaskedNodes(uint64_t size) const override;
+    offset_t findMaskedNode(offset_t from,
+        const std::function<bool(offset_t)>& matches) const override;
 
     // include&exclude
     offset_vec_t range(uint32_t start, uint32_t end) override;

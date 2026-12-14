@@ -1,0 +1,95 @@
+-DATASET CSV empty
+
+--
+
+# A shortest-path search stops once it has visited every node the destination filter keeps. Each
+# filter here keeps 150 to 300 nodes, and the results must be those of a search run to its end:
+# these cases guard the stop and cannot tell whether it happened.
+# Node 0 points at 1..300, node i at i + 300 for i in 1..600, and node 1 also at 302. So 1..300 lie
+# one hop from node 0, 301..600 two and 601..900 three; 901..999 are out of reach. Q holds a copy of
+# 1..300, each one hop from its P node.
+-CASE ShortestPathManyTargets
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY, grp INT64);
+---- ok
+-STATEMENT CREATE NODE TABLE Q(id INT64 PRIMARY KEY, grp INT64);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, FROM P TO Q);
+---- ok
+-STATEMENT UNWIND range(0, 999) AS i CREATE (:P {id: i, grp: CASE WHEN i >= 1 AND i <= 150 THEN 1 WHEN i >= 200 AND i <= 450 THEN 2 WHEN i >= 800 THEN 3 ELSE 0 END});
+---- ok
+-STATEMENT UNWIND range(1, 300) AS i CREATE (:Q {id: i, grp: CASE WHEN i <= 150 THEN 1 ELSE 0 END});
+---- ok
+-STATEMENT MATCH (a:P {id: 0}), (b:P) WHERE b.id >= 1 AND b.id <= 300 CREATE (a)-[:K]->(b);
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id >= 1 AND a.id <= 600 AND b.id = a.id + 300 CREATE (a)-[:K]->(b);
+---- ok
+-STATEMENT MATCH (a:P {id: 1}), (b:P {id: 302}) CREATE (a)-[:K]->(b);
+---- ok
+-STATEMENT MATCH (a:P), (b:Q) WHERE a.id >= 1 AND a.id <= 300 AND b.id = a.id CREATE (a)-[:K]->(b);
+---- ok
+
+-LOG AllTargetsOneHopAway
+-STATEMENT MATCH (s:P {id: 0})-[r:K* SHORTEST 1..30]->(t:P) WHERE t.grp = 1 RETURN count(*) AS c, max(length(r)) AS max_hops;
+---- 1
+150|1
+-LOG TargetsOverTwoIterations
+-STATEMENT MATCH (s:P {id: 0})-[r:K* SHORTEST 1..30]->(t:P) WHERE t.grp = 2 RETURN count(*), sum(length(r));
+---- 1
+251|401
+-STATEMENT MATCH (s:P {id: 0})-[r:K* ALL SHORTEST 1..30]->(t:P) WHERE t.grp = 2 RETURN count(*), sum(length(r));
+---- 1
+252|403
+-STATEMENT MATCH p = (s:P {id: 0})-[:K* SHORTEST 1..30]->(t:P) WHERE t.grp = 2 RETURN count(*), sum(size(nodes(p)));
+---- 1
+251|652
+-STATEMENT MATCH p = (s:P {id: 0})-[:K* ALL SHORTEST 1..30]->(t:P) WHERE t.grp = 2 RETURN count(*), sum(size(nodes(p)));
+---- 1
+252|655
+-LOG SourceAmongTheTargets
+-STATEMENT MATCH (s:P {id: 0})-[r:K* SHORTEST 1..30]->(t:P) WHERE t.grp = 1 OR t.id = 0 RETURN count(*), sum(length(r));
+---- 1
+150|150
+# Node 600 is reached from 300 and that from 0.
+-LOG Backward
+-STATEMENT MATCH (s:P {id: 600})<-[r:K* SHORTEST 1..30]-(t:P) WHERE t.grp = 2 RETURN count(*), sum(length(r));
+---- 1
+1|1
+-LOG SomeTargetsOutOfReach
+-STATEMENT MATCH (s:P {id: 0})-[r:K* SHORTEST 1..30]->(t:P) WHERE t.grp = 3 RETURN count(*), sum(length(r));
+---- 1
+101|303
+-LOG SeveralSources
+-STATEMENT MATCH (s:P)-[r:K* SHORTEST 1..30]->(t:P) WHERE s.id IN [0, 250, 550] AND t.grp = 3 RETURN count(*), sum(length(r));
+---- 1
+103|306
+-LOG TargetsInTwoTables
+-STATEMENT MATCH (s:P {id: 0})-[r:K* SHORTEST 1..30]->(t:P:Q) WHERE t.grp = 1 RETURN count(*), sum(length(r));
+---- 1
+300|450
+-STATEMENT MATCH (s:P {id: 0})-[r:K* ALL SHORTEST 1..30]->(t:P:Q) WHERE t.grp = 1 RETURN count(*), sum(length(r));
+---- 1
+300|450
+
+# After its first iteration the frontier holds 301 nodes, the source and its 300 neighbours, which
+# is above the threshold and switches it to a dense one.
+-STATEMENT CALL sparse_frontier_threshold=100;
+---- ok
+-LOG DenseFrontier
+-STATEMENT MATCH (s:P {id: 0})-[r:K* SHORTEST 1..30]->(t:P) WHERE t.grp = 1 RETURN count(*) AS c, max(length(r)) AS max_hops;
+---- 1
+150|1
+-STATEMENT MATCH (s:P {id: 0})-[r:K* SHORTEST 1..30]->(t:P) WHERE t.grp = 2 RETURN count(*), sum(length(r));
+---- 1
+251|401
+-STATEMENT MATCH (s:P {id: 0})-[r:K* ALL SHORTEST 1..30]->(t:P) WHERE t.grp = 2 RETURN count(*), sum(length(r));
+---- 1
+252|403
+-STATEMENT MATCH p = (s:P {id: 0})-[:K* ALL SHORTEST 1..30]->(t:P) WHERE t.grp = 2 RETURN count(*), sum(size(nodes(p)));
+---- 1
+252|655
+-STATEMENT MATCH (s:P {id: 0})-[r:K* SHORTEST 1..30]->(t:P) WHERE t.grp = 3 RETURN count(*), sum(length(r));
+---- 1
+101|303
+-STATEMENT MATCH (s:P {id: 0})-[r:K* SHORTEST 1..30]->(t:P:Q) WHERE t.grp = 1 RETURN count(*), sum(length(r));
+---- 1
+300|450
