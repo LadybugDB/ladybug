@@ -160,6 +160,7 @@ public:
     void insert(transaction::Transaction* transaction, TableInsertState& insertState) override;
     void initUpdateState(main::ClientContext* context, TableUpdateState& updateState) const;
     void update(transaction::Transaction* transaction, TableUpdateState& updateState) override;
+    virtual bool tryUpdate(transaction::Transaction* transaction, TableUpdateState& updateState);
     bool delete_(transaction::Transaction* transaction, TableDeleteState& deleteState) override;
 
     void addColumn(transaction::Transaction* transaction, TableAddColumnState& addColumnState,

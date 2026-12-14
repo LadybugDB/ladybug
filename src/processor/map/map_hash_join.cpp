@@ -80,8 +80,13 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapHashJoin(const LogicalOperator*
         buildKeys.push_back(buildKey);
     }
     auto buildKeyTypes = ExpressionUtil::getDataTypes(buildKeys);
+    // COUNT joins materialize only the single count aggregate from the build side; build keys
+    // (which may differ from probe keys in unnested correlated predicates like `x.id = a.id`)
+    // are join keys only and must not be read into vectorsToReadInto.
     auto payloads =
-        ExpressionUtil::excludeExpressions(hashJoin->getExpressionsToMaterialize(), probeKeys);
+        hashJoin->getJoinType() == JoinType::COUNT ?
+            ExpressionUtil::excludeExpressions(hashJoin->getExpressionsToMaterialize(), buildKeys) :
+            ExpressionUtil::excludeExpressions(hashJoin->getExpressionsToMaterialize(), probeKeys);
     // The logical output schema keeps the probe side's DataPos for expressions present on
     // both sides (LogicalHashJoin::computeFactorizedSchema dedups via
     // insertToGroupAndScopeMayRepeat), so re-reading a probe-side expression from the

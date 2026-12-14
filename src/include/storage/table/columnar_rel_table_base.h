@@ -116,6 +116,11 @@ public:
             "Cannot update " + getColumnarFormatName() + "-backed rel table");
     }
 
+    bool tryUpdate(transaction::Transaction* transaction, TableUpdateState& updateState) final {
+        update(transaction, updateState);
+        return false;
+    }
+
     bool delete_([[maybe_unused]] transaction::Transaction* transaction,
         [[maybe_unused]] TableDeleteState& deleteState) final {
         throw common::RuntimeException(

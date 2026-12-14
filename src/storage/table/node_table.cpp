@@ -689,6 +689,10 @@ bool NodeTable::isNoOpUpdate(Transaction* transaction, offset_t nodeOffset, colu
 }
 
 void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) {
+    tryUpdate(transaction, updateState);
+}
+
+bool NodeTable::tryUpdate(Transaction* transaction, TableUpdateState& updateState) {
     // NOTE: We assume all inputs are flattened now. This is to simplify the implementation.
     // We should optimize this to take unflattened input later.
     auto& nodeUpdateState = updateState.constCast<NodeTableUpdateState>();
@@ -696,14 +700,14 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
             nodeUpdateState.propertyVector.state->getSelVector().getSelSize() == 1);
     const auto pos = nodeUpdateState.nodeIDVector.state->getSelVector()[0];
     if (nodeUpdateState.nodeIDVector.isNull(pos)) {
-        return;
+        return false;
     }
     if (nodeUpdateState.columnID == pkColumnID) {
         throw RuntimeException("Cannot update pk.");
     }
     const auto nodeOffset = nodeUpdateState.nodeIDVector.readNodeOffset(pos);
     if (!isVisible(transaction, nodeOffset)) {
-        return;
+        return false;
     }
     // Skip no-op updates on committed rows (direct self-assignment, computed equal values,
     // literal/parameter equal values, MERGE ON MATCH SET, etc.) so unchanged properties do not
@@ -712,7 +716,7 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
         transaction->getType() != TransactionType::DUMMY &&
         isNoOpUpdate(transaction, nodeOffset, nodeUpdateState.columnID,
             nodeUpdateState.propertyVector)) {
-        return;
+        return true;
     }
     // A secondary ART index takes the transaction's own rows only at commit; lookups read them
     // from the local table until then.
@@ -765,6 +769,7 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
             &nodeUpdateState.propertyVector);
     }
     setHasChanges();
+    return true;
 }
 
 bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState) {

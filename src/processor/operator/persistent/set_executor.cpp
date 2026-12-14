@@ -370,14 +370,16 @@ void SingleLabelNodeSetExecutor::set(ExecutionContext* context, DirtyColumnTrack
             nodeID.tableID);
     }
     auto* transaction = transaction::Transaction::Get(*context->clientContext);
-    if (!table->isVisible(transaction, nodeID.offset)) {
-        return;
-    }
     info.evaluator->evaluate();
     auto updateState = std::make_unique<storage::NodeTableUpdateState>(tableInfo.columnID,
         *info.nodeIDVector, *info.columnDataVector);
     table->initUpdateState(context->clientContext, *updateState);
-    table->update(transaction, *updateState);
+    if (!table->tryUpdate(transaction, *updateState)) {
+        if (info.columnVectorPos.isValid()) {
+            info.columnVector->setNull(info.columnVector->state->getSelVector()[0], true);
+        }
+        return;
+    }
     if (dirtyColumns != nullptr) {
         dirtyColumns->markDirty(nodeID.tableID, tableInfo.columnID);
     }
@@ -405,14 +407,16 @@ void MultiLabelNodeSetExecutor::set(ExecutionContext* context, DirtyColumnTracke
     }
     auto& tableInfo = tableInfos.at(nodeID.tableID);
     auto* transaction = transaction::Transaction::Get(*context->clientContext);
-    if (!tableInfo.table->isVisible(transaction, nodeID.offset)) {
-        return;
-    }
     info.evaluator->evaluate();
     auto updateState = std::make_unique<storage::NodeTableUpdateState>(tableInfo.columnID,
         *info.nodeIDVector, *info.columnDataVector);
     tableInfo.table->initUpdateState(context->clientContext, *updateState);
-    tableInfo.table->update(transaction, *updateState);
+    if (!tableInfo.table->tryUpdate(transaction, *updateState)) {
+        if (info.columnVectorPos.isValid()) {
+            info.columnVector->setNull(info.columnVector->state->getSelVector()[0], true);
+        }
+        return;
+    }
     if (dirtyColumns != nullptr) {
         dirtyColumns->markDirty(nodeID.tableID, tableInfo.columnID);
     }
@@ -457,6 +461,9 @@ void SingleLabelRelSetExecutor::set(ExecutionContext* context, DirtyColumnTracke
         *info.srcNodeIDVector, *info.dstNodeIDVector, *info.relIDVector, *info.columnDataVector);
     if (!tableInfo.table->tryUpdate(transaction::Transaction::Get(*context->clientContext),
             *updateState)) {
+        if (info.columnVectorPos.isValid()) {
+            info.columnVector->setNull(info.columnVector->state->getSelVector()[0], true);
+        }
         return;
     }
     auto relID = info.relIDVector->getValue<internalID_t>(relIDPos);
@@ -491,6 +498,9 @@ void MultiLabelRelSetExecutor::set(ExecutionContext* context, DirtyColumnTracker
         *info.srcNodeIDVector, *info.dstNodeIDVector, *info.relIDVector, *info.columnDataVector);
     if (!tableInfo.table->tryUpdate(transaction::Transaction::Get(*context->clientContext),
             *updateState)) {
+        if (info.columnVectorPos.isValid()) {
+            info.columnVector->setNull(info.columnVector->state->getSelVector()[0], true);
+        }
         return;
     }
     if (dirtyColumns != nullptr) {
