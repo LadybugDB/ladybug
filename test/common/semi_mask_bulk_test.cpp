@@ -1,0 +1,99 @@
+#include <limits>
+#include <numeric>
+#include <vector>
+
+#include "common/mask.h"
+#include "gtest/gtest.h"
+
+using namespace lbug::common;
+
+namespace {
+
+constexpr table_id_t TABLE = 3;
+constexpr table_id_t OTHER_TABLE = 4;
+
+// A table whose offsets fit 32 bits gets a 32-bit bitmap, a larger one a 64-bit bitmap. The
+// parameter is the table's largest offset.
+class SemiMaskBulkTest : public testing::TestWithParam<offset_t> {
+protected:
+    std::unique_ptr<SemiMask> createMask() const { return SemiMaskUtil::createMask(GetParam()); }
+
+    // Offsets in several 65,536-offset containers, out of order and with a repeat; the last
+    // one is the table's largest.
+    std::vector<offset_t> offsets() const {
+        return {70000, 3, 65536, 65535, 3, 200000, 131072, 4, GetParam()};
+    }
+
+    static std::vector<sel_t> selectMasked(const SemiMask& mask, table_id_t tableID,
+        const std::vector<nodeID_t>& nodeIDs, std::vector<sel_t> positions) {
+        // Filter in place, as a scan filters its selection vector.
+        positions.resize(mask.selectMasked(tableID, nodeIDs.data(), positions, positions.data()));
+        return positions;
+    }
+};
+
+TEST_P(SemiMaskBulkTest, MaskManyMasksWhatMaskDoes) {
+    auto bulk = createMask();
+    auto single = createMask();
+    const auto toMask = offsets();
+    bulk->maskMany(toMask);
+    bulk->maskMany({});
+    for (auto offset : toMask) {
+        single->mask(offset);
+    }
+    EXPECT_EQ(bulk->getNumMaskedNodes(), 8u);
+    EXPECT_EQ(bulk->collectMaskedNodes(toMask.size()), single->collectMaskedNodes(toMask.size()));
+    for (auto offset : toMask) {
+        EXPECT_TRUE(bulk->isMasked(offset)) << offset;
+    }
+    EXPECT_FALSE(bulk->isMasked(5));
+    EXPECT_FALSE(bulk->isMasked(65537));
+}
+
+TEST_P(SemiMaskBulkTest, SelectMaskedKeepsMaskedPositionsInOrder) {
+    auto mask = createMask();
+    mask->maskMany(offsets());
+    std::vector<nodeID_t> nodeIDs;
+    for (offset_t offset : {3, 5, 65535, 65536, 65537, 4, 200001, 200000}) {
+        nodeIDs.emplace_back(offset, TABLE);
+    }
+    nodeIDs.emplace_back(GetParam(), TABLE);
+    nodeIDs.emplace_back(GetParam() - 1, TABLE);
+    std::vector<sel_t> all(nodeIDs.size());
+    std::iota(all.begin(), all.end(), 0);
+    EXPECT_EQ(selectMasked(*mask, TABLE, nodeIDs, all), (std::vector<sel_t>{0, 2, 3, 5, 7, 8}));
+    // Positions a filter before this one left.
+    EXPECT_EQ(selectMasked(*mask, TABLE, nodeIDs, {1, 2, 4, 7, 9}), (std::vector<sel_t>{2, 7}));
+    // One position takes the single-lookup path.
+    EXPECT_EQ(selectMasked(*mask, TABLE, nodeIDs, {3}), (std::vector<sel_t>{3}));
+    EXPECT_EQ(selectMasked(*mask, TABLE, nodeIDs, {4}), (std::vector<sel_t>{}));
+    EXPECT_EQ(selectMasked(*mask, TABLE, nodeIDs, {}), (std::vector<sel_t>{}));
+    // The positions are untouched when the result goes to another buffer.
+    std::vector<sel_t> selected(all.size());
+    selected.resize(mask->selectMasked(TABLE, nodeIDs.data(), all, selected.data()));
+    EXPECT_EQ(selected, (std::vector<sel_t>{0, 2, 3, 5, 7, 8}));
+    EXPECT_EQ(all[1], 1u);
+}
+
+TEST_P(SemiMaskBulkTest, SelectMaskedKeepsNodesOfOtherTables) {
+    auto mask = createMask();
+    mask->maskMany(std::vector<offset_t>{3, 65536});
+    auto otherMask = createMask();
+    otherMask->maskMany(std::vector<offset_t>{5});
+    // Offsets 3 and 5 appear in both tables; each mask judges only its own table's nodes.
+    const std::vector<nodeID_t> nodeIDs{{3, TABLE}, {3, OTHER_TABLE}, {5, TABLE}, {5, OTHER_TABLE},
+        {65536, TABLE}, {65536, OTHER_TABLE}};
+    const std::vector<sel_t> all{0, 1, 2, 3, 4, 5};
+    EXPECT_EQ(selectMasked(*mask, TABLE, nodeIDs, all), (std::vector<sel_t>{0, 1, 3, 4, 5}));
+    EXPECT_EQ(selectMasked(*mask, TABLE, nodeIDs, {1}), (std::vector<sel_t>{1}));
+    // One mask after the other, as a rel scan applies the masks of a multi-label neighbour.
+    EXPECT_EQ(
+        selectMasked(*otherMask, OTHER_TABLE, nodeIDs, selectMasked(*mask, TABLE, nodeIDs, all)),
+        (std::vector<sel_t>{0, 3, 4}));
+}
+
+INSTANTIATE_TEST_SUITE_P(MaskWidths, SemiMaskBulkTest,
+    testing::Values(offset_t{1} << 20, offset_t{std::numeric_limits<uint32_t>::max()},
+        offset_t{std::numeric_limits<uint32_t>::max()} + (offset_t{1} << 20)));
+
+} // namespace

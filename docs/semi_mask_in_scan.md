@@ -79,6 +79,10 @@ class SemiMask {
     virtual void maskRange(offset_t start, offset_t end) = 0;  // Mark a range
     virtual bool isMasked(offset_t offset) = 0;        // Check if masked
     virtual offset_vec_t range(uint32_t start, uint32_t end) = 0;  // Get masked offsets in range
+    // Declared last in the header, after the remaining virtual functions:
+    virtual void maskMany(std::span<const offset_t> offsets) = 0;  // Mark a batch of nodes
+    virtual sel_t selectMasked(table_id_t tableID, const nodeID_t* nodeIDs,
+        std::span<const sel_t> positions, sel_t* selected) const = 0;  // Keep a vector's masked positions
 };
 ```
 
