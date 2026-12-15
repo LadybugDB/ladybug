@@ -377,6 +377,11 @@ std::string Interval::toString(interval_t interval) {
     return std::string(buffer, length);
 }
 
+int128_t Interval::totalMicros(interval_t interval) {
+    return int128_t(interval.months) * int128_t(MICROS_PER_MONTH) +
+           int128_t(interval.days) * int128_t(MICROS_PER_DAY) + int128_t(interval.micros);
+}
+
 // helper function of interval comparison: canonicalize to a unique
 // (months, days, micros) triple with all non-zero components sharing the sign
 // of the total, so that equality/ordering/hashing agree (a month counts as 30
@@ -386,9 +391,7 @@ std::string Interval::toString(interval_t interval) {
 // Canonicalizing via the total micros value fixes both gaps.
 void Interval::normalizeIntervalEntries(interval_t input, int64_t& months, int64_t& days,
     int64_t& micros) {
-    int128_t total = int128_t(input.months) * int128_t(Interval::MICROS_PER_MONTH) +
-                     int128_t(input.days) * int128_t(Interval::MICROS_PER_DAY) +
-                     int128_t(input.micros);
+    int128_t total = totalMicros(input);
     int128_t months128 = total / int128_t(Interval::MICROS_PER_MONTH);
     int128_t rem = total % int128_t(Interval::MICROS_PER_MONTH);
     int128_t days128 = rem / int128_t(Interval::MICROS_PER_DAY);
