@@ -451,24 +451,29 @@ uint64_t Database::getNextQueryID() {
 
 catalog::TableCatalogEntry* Database::retainPartitionedScanEntry(
     std::unique_ptr<catalog::TableCatalogEntry> entry, const void* scanFunctionIdentity) {
-    const auto horizon = transactionManager != nullptr ? transactionManager->snapshotHorizon() :
-                                                         common::INVALID_TRANSACTION;
-    const auto nowTS = transactionManager != nullptr ? transactionManager->getLastTimestamp() : 0;
     std::lock_guard lck{scanEntryCacheMtx};
     const auto currentVersion = getGlobalCatalogPlanVersion();
     if (scanEntryCacheVersion != currentVersion) {
+        const auto nowTS =
+            transactionManager != nullptr ? transactionManager->getLastTimestamp() : 0;
         for (auto& [_, oldEntry] : scanEntryCache) {
             retiredScanEntries.push_back(RetiredScanEntry{nowTS, std::move(oldEntry)});
         }
         scanEntryCache.clear();
         scanEntryCacheVersion = currentVersion;
     }
-    while (!retiredScanEntries.empty() && (horizon == common::INVALID_TRANSACTION ||
-                                              retiredScanEntries.front().retiredAtTS < horizon)) {
-        retiredScanEntries.pop_front();
-    }
-    while (retiredScanEntries.size() > MAX_RETIRED_SCAN_ENTRIES) {
-        retiredScanEntries.pop_front();
+    // Capture snapshotHorizon AFTER moving obsolete entries out of scanEntryCache under
+    // scanEntryCacheMtx so any transaction that already obtained a raw pointer from the cache
+    // is guaranteed to have startTS <= retiredAtTS (keeping retiredAtTS < horizon false until
+    // that transaction finishes). Never evict horizon-pinned entries.
+    if (!retiredScanEntries.empty()) {
+        const auto horizon = transactionManager != nullptr ? transactionManager->snapshotHorizon() :
+                                                             common::INVALID_TRANSACTION;
+        while (
+            !retiredScanEntries.empty() && (horizon == common::INVALID_TRANSACTION ||
+                                               retiredScanEntries.front().retiredAtTS < horizon)) {
+            retiredScanEntries.pop_front();
+        }
     }
     auto [it, inserted] = scanEntryCache.emplace(scanFunctionIdentity, std::move(entry));
     return it->second.get();

@@ -539,7 +539,7 @@ TEST_F(ArtMVCCAndCacheTest, SecondaryArtPagedRangeScanHonorsLimitWithoutFullMate
     ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
 }
 
-TEST_F(ArtMVCCAndCacheTest, RetiredScanEntriesAreReclaimedAndBounded) {
+TEST_F(ArtMVCCAndCacheTest, RetiredScanEntriesAreReclaimedBySnapshotHorizon) {
     ASSERT_TRUE(conn->query("CREATE NODE TABLE RS(id INT64 PRIMARY KEY);")->isSuccess());
     auto* ctx = getClientContext(*conn);
     std::unique_ptr<catalog::TableCatalogEntry> protoEntry;
@@ -559,16 +559,21 @@ TEST_F(ArtMVCCAndCacheTest, RetiredScanEntriesAreReclaimedAndBounded) {
     }
     EXPECT_EQ(database->getRetiredScanEntryCount(), 0u);
 
-    // With an open reader pinning the snapshot horizon, retired entries stay bounded.
+    // With an open reader pinning the snapshot horizon, retired entries must stay alive across
+    // arbitrarily many plan-version bumps (never evicted while pinned) so the reader's raw
+    // TableCatalogEntry* never dangles.
     auto reader = std::make_unique<Connection>(database.get());
     ASSERT_TRUE(reader->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
-    for (int i = 0; i < 400; ++i) {
+    auto* pinnedEntry = database->retainPartitionedScanEntry(protoEntry->copy(), &token);
+    ASSERT_NE(pinnedEntry, nullptr);
+    constexpr int numChurnIterations = 300;
+    for (int i = 0; i < numChurnIterations; ++i) {
         database->bumpGlobalCatalogPlanVersion();
         auto* retained = database->retainPartitionedScanEntry(protoEntry->copy(), &token);
         ASSERT_NE(retained, nullptr);
     }
-    EXPECT_GT(database->getRetiredScanEntryCount(), 0u);
-    EXPECT_LE(database->getRetiredScanEntryCount(), 256u);
+    EXPECT_EQ(database->getRetiredScanEntryCount(), static_cast<size_t>(numChurnIterations));
+    EXPECT_EQ(pinnedEntry->getName(), "RS");
 
     // Once the pinning reader finishes, the next retain reclaims all retired entries.
     ASSERT_TRUE(reader->query("COMMIT;")->isSuccess());

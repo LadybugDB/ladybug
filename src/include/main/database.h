@@ -249,14 +249,13 @@ private:
     // Appended at END per ABI rule above.
     std::atomic<uint64_t> globalCatalogPlanVersion{0};
     // Per-Database cache of remotely routed partition scan-substitute entries, invalidated when
-    // globalCatalogPlanVersion advances. Retired entries are reclaimed once the transaction
-    // snapshot horizon passes their retirement timestamp (with a hard cap to bound memory under
-    // long-lived readers). Appended at END per ABI rule above.
+    // globalCatalogPlanVersion advances. Retired entries stay alive while any active transaction
+    // has startTS <= retiredAtTS and are reclaimed once the snapshot horizon advances past
+    // retiredAtTS (or no active transaction remains). Appended at END per ABI rule above.
     struct RetiredScanEntry {
         common::transaction_t retiredAtTS = 0;
         std::unique_ptr<catalog::TableCatalogEntry> entry;
     };
-    static constexpr size_t MAX_RETIRED_SCAN_ENTRIES = 256;
     mutable std::mutex scanEntryCacheMtx;
     uint64_t scanEntryCacheVersion = 0;
     std::unordered_map<const void*, std::unique_ptr<catalog::TableCatalogEntry>> scanEntryCache;
