@@ -7,6 +7,7 @@
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
+#include "common/constants.h"
 #include "common/data_chunk/data_chunk_state.h"
 #include "common/types/date_t.h"
 #include "common/types/string_t.h"
@@ -482,23 +483,55 @@ TEST_F(EmptyVertexScanTest, ScanVertexPropertiesDuringTransaction) {
         catalog->getTableCatalogEntry(transaction::Transaction::Get(*context), "account");
     std::vector<std::string> properties = {"id"};
     auto scanState = graph->prepareVertexScan(tableEntry, properties);
-    const auto compare = [&](offset_t startNode, offset_t endNode) {
+    const auto compareRange = [&](offset_t startNode, offset_t endNode, int64_t expectedFirstID,
+                                  common::idx_t expectedCount) {
         common::idx_t idx = 0;
         for (auto chunk : graph->scanVertices(startNode, endNode, *scanState)) {
             for (auto i = 0u; i < chunk.size(); i++) {
                 auto nodeID = chunk.getNodeIDs()[i];
                 auto id = chunk.getProperties<int64_t>(0)[i];
                 ASSERT_EQ(nodeID.offset, idx + startNode);
-                ASSERT_EQ(id, idx + startNode);
+                ASSERT_EQ(id, expectedFirstID + static_cast<int64_t>(idx));
                 idx++;
             }
         }
-        ASSERT_EQ(idx, endNode - startNode);
+        ASSERT_EQ(idx, expectedCount);
     };
 
-    compare(0, 1000);
-    compare(1, 20000);
-    conn->query("COMMIT");
+    // Committed range [0, 10001).
+    compareRange(0, 1000, 0, 1000);
+    compareRange(1, 10001, 1, 10000);
+    // Scanning past the committed end must terminate cleanly without hanging.
+    compareRange(1, 20000, 1, 10000);
+
+    // Uncommitted local rows live in the disjoint [MAX_NUM_ROWS_IN_TABLE, ...) offset space.
+    const auto uncommittedStart = common::StorageConstants::MAX_NUM_ROWS_IN_TABLE;
+    compareRange(uncommittedStart, uncommittedStart + 10000, 10001, 10000);
+    compareRange(uncommittedStart + 100, uncommittedStart + 5000, 10101, 4900);
+    // Scanning past the uncommitted end must also terminate cleanly.
+    compareRange(uncommittedStart + 9000, uncommittedStart + 20000, 19001, 1000);
+
+    scanState.reset();
+    graph.reset();
+    res = conn->query("COMMIT");
+    ASSERT_TRUE(res->isSuccess());
+
+    // After COMMIT, all rows occupy contiguous committed offsets [0, 20001).
+    res = conn->query("BEGIN TRANSACTION READ ONLY");
+    ASSERT_TRUE(res->isSuccess());
+    transaction = transaction::Transaction::Get(*context);
+    nodeEntries.clear();
+    for (auto& entryAfterCommit : catalog->getNodeTableEntries(transaction)) {
+        nodeEntries.push_back(entryAfterCommit);
+    }
+    graph = std::make_unique<graph::OnDiskGraph>(context, graph::NativeGraphEntry(nodeEntries, {}));
+    tableEntry = catalog->getTableCatalogEntry(transaction, "account");
+    scanState = graph->prepareVertexScan(tableEntry, properties);
+    compareRange(1, 20000, 1, 19999);
+    scanState.reset();
+    graph.reset();
+    res = conn->query("COMMIT");
+    ASSERT_TRUE(res->isSuccess());
 }
 
 // Drives a rel scan over chosen bound-node batches and checks how much of the persistent CSR
