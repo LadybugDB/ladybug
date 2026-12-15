@@ -8,6 +8,8 @@
 #include "graph/graph.h"
 #include "graph/graph_entry.h"
 #include "main/client_context.h"
+#include "storage/local_storage/local_storage.h"
+#include "storage/storage_manager.h"
 #include "transaction/transaction.h"
 
 using namespace lbug::common;
@@ -97,19 +99,37 @@ void GDSUtils::runFTSEdgeCompute(ExecutionContext* context, GDSComputeState& com
     runOneIteration(context, graph, extendDirection, compState, propertiesToScan);
 }
 
+static bool hasUncommittedGraphNodes(const main::ClientContext* clientContext, const Graph* graph) {
+    const auto* transaction = transaction::Transaction::Get(*clientContext);
+    if (transaction == nullptr || transaction->getLocalStorage() == nullptr) {
+        return false;
+    }
+    const auto* localStorage = transaction->getLocalStorage();
+    auto* storageManager = storage::StorageManager::Get(*clientContext);
+    for (const auto tableID : graph->getNodeTableIDs()) {
+        if (storageManager->containsTable(tableID)) {
+            if (localStorage->getLocalTable(*storageManager->getTable(tableID)) != nullptr) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void GDSUtils::runRecursiveJoinEdgeCompute(ExecutionContext* context, GDSComputeState& compState,
     Graph* graph, ExtendDirection extendDirection, uint64_t maxIteration,
     NodeOffsetMaskMap* outputNodeMask, const std::vector<std::string>& propertiesToScan) {
     auto frontierPair = compState.frontierPair.get();
     compState.edgeCompute->resetSingleThreadState();
+    const bool allowDense = !hasUncommittedGraphNodes(context->clientContext, graph);
     while (frontierPair->continueNextIter(maxIteration)) {
         frontierPair->beginNewIteration();
         if (outputNodeMask != nullptr && compState.edgeCompute->terminate(*outputNodeMask)) {
             break;
         }
         runOneIteration(context, graph, extendDirection, compState, propertiesToScan);
-        if (frontierPair->needSwitchToDense(
-                context->clientContext->getClientConfig()->sparseFrontierThreshold)) {
+        if (allowDense && frontierPair->needSwitchToDense(
+                              context->clientContext->getClientConfig()->sparseFrontierThreshold)) {
             compState.switchToDense(context, graph);
         }
     }

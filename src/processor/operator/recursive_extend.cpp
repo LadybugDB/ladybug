@@ -11,6 +11,8 @@
 #include "function/gds/gds_utils.h"
 #include "processor/execution_context.h"
 #include "processor/result/factorized_table.h"
+#include "storage/local_storage/local_node_table.h"
+#include "storage/local_storage/local_storage.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
 #include "transaction/transaction.h"
@@ -283,6 +285,36 @@ static bool tryExecuteFunctionalChainFastPath(ExecutionContext* context,
     return true;
 }
 
+template<typename Func>
+static void forEachVisibleNodeOffset(storage::NodeTable& nodeTable,
+    const transaction::Transaction* transaction, Func&& fn) {
+    storage::NodeVisibilityCache visibility{nodeTable, transaction};
+    const auto numCommittedRows = nodeTable.getNumTotalRows(nullptr /* transaction */);
+    for (offset_t offset = 0; offset < numCommittedRows; ++offset) {
+        if (!visibility.isVisible(offset)) {
+            continue;
+        }
+        if (!fn(offset)) {
+            return;
+        }
+    }
+    if (transaction != nullptr && transaction->getLocalStorage() != nullptr) {
+        if (auto* localTable = transaction->getLocalStorage()->getLocalTable(nodeTable)) {
+            auto& localNodeTable = localTable->cast<storage::LocalNodeTable>();
+            const auto localStart = localNodeTable.getStartOffset();
+            const auto localEnd = localStart + localNodeTable.getNumTotalRows();
+            for (offset_t offset = localStart; offset < localEnd; ++offset) {
+                if (!visibility.isVisible(offset)) {
+                    continue;
+                }
+                if (!fn(offset)) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 void RecursiveExtend::executeInternal(ExecutionContext* context) {
     if (tryExecuteFunctionalChainFastPath(context, *function, bindData, sharedState.get())) {
         return;
@@ -300,11 +332,10 @@ void RecursiveExtend::executeInternal(ExecutionContext* context) {
             auto nodeTable = storage::StorageManager::Get(*clientContext)
                                  ->getTable(tableID)
                                  ->ptrCast<storage::NodeTable>();
-            auto maxOffset = graph->getMaxOffset(transaction, tableID);
-            storage::NodeVisibilityCache visibility{*nodeTable, transaction};
-            for (auto offset = 0u; offset < maxOffset; ++offset) {
-                totalNumNodes += visibility.isVisible(offset);
-            }
+            forEachVisibleNodeOffset(*nodeTable, transaction, [&](offset_t) {
+                ++totalNumNodes;
+                return true;
+            });
         }
     }
     std::vector<std::string> propertyNames;
@@ -346,10 +377,9 @@ void RecursiveExtend::executeInternal(ExecutionContext* context) {
             GDSUtils::runVertexCompute(context, computeState->frontierPair->getState(), graph,
                 *vertexCompute);
         };
-        auto maxOffset = graph->getMaxOffset(transaction, tableID);
         if (inputNodeMaskMap && inputNodeMaskMap->getOffsetMask(tableID)->isEnabled()) {
-            for (const auto& offset :
-                inputNodeMaskMap->getOffsetMask(tableID)->range(0, maxOffset)) {
+            auto* mask = inputNodeMaskMap->getOffsetMask(tableID);
+            for (const auto& offset : mask->collectMaskedNodes(mask->getNumMaskedNodes())) {
                 calcFunc(offset);
                 progressBar->updateProgress(context->queryID,
                     getRJProgress(totalNumNodes, completedNumNodes++));
@@ -361,18 +391,12 @@ void RecursiveExtend::executeInternal(ExecutionContext* context) {
             auto nodeTable = storage::StorageManager::Get(*clientContext)
                                  ->getTable(tableID)
                                  ->ptrCast<storage::NodeTable>();
-            storage::NodeVisibilityCache visibility{*nodeTable, transaction};
-            for (auto offset = 0u; offset < maxOffset; ++offset) {
-                if (!visibility.isVisible(offset)) {
-                    continue;
-                }
+            forEachVisibleNodeOffset(*nodeTable, transaction, [&](offset_t offset) {
                 calcFunc(offset);
                 progressBar->updateProgress(context->queryID,
                     getRJProgress(totalNumNodes, completedNumNodes++));
-                if (sharedState->exceedLimit()) {
-                    break;
-                }
-            }
+                return !sharedState->exceedLimit();
+            });
         }
     }
     sharedState->factorizedTablePool.mergeLocalTables();

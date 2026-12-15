@@ -196,6 +196,13 @@ bool LocalNodeTable::addColumn(TableAddColumnState& addColumnState) {
     vec->setNull(0, true);
     nullVectors.push_back(std::move(vec));
     nodeGroups.addColumn(addColumnState);
+    if (addColumnState.columnID < newColID) {
+        // A prior rolled-back ADD left an inactive storage column behind at
+        // addColumnState.columnID; move the freshly populated default column into that slot so
+        // reads, updates, stats, and commits for this property all see the new column.
+        nodeGroups.swapColumns(addColumnState.columnID, newColID);
+        std::swap(nullVectors[addColumnState.columnID], nullVectors[newColID]);
+    }
     return true;
 }
 
