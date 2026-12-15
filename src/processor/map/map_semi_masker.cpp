@@ -62,8 +62,9 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapSemiMasker(
         switch (physicalOp->getOperatorType()) {
         case PhysicalOperatorType::SCAN_NODE_TABLE: {
             DASSERT(semiMasker.getTargetType() == SemiMaskTargetType::SCAN_NODE);
-            auto scan = physicalOp->ptrCast<ScanNodeTable>();
-            anyMaskAttached |= initMask(masksPerTable, scan->getSemiMasks());
+            if (auto* scan = dynamic_cast<ScanNodeTable*>(physicalOp)) {
+                anyMaskAttached |= initMask(masksPerTable, scan->getSemiMasks());
+            }
         } break;
         case PhysicalOperatorType::SCAN_REL_TABLE:
         case PhysicalOperatorType::PACKED_EXTEND: {
@@ -75,8 +76,7 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapSemiMasker(
             // than the physical type.
             if (auto multiRel = dynamic_cast<ScanMultiRelTable*>(physicalOp)) {
                 anyMaskAttached |= initMask(masksPerTable, multiRel->getNbrNodeMasks());
-            } else {
-                auto scanRel = physicalOp->ptrCast<ScanRelTable>();
+            } else if (auto scanRel = dynamic_cast<ScanRelTable*>(physicalOp)) {
                 anyMaskAttached |= initMask(masksPerTable, scanRel->getNbrNodeMasks());
             }
         } break;
@@ -117,7 +117,8 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapSemiMasker(
             anyMaskAttached |= initMask(masksPerTable, maskMap->getMasks());
         } break;
         default:
-            UNREACHABLE_CODE;
+            // Custom extension-provided physical operators may not support semi-masks.
+            break;
         }
     }
     auto keyPos = DataPos(inSchema->getExpressionPos(*semiMasker.getKey()));

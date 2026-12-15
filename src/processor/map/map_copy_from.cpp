@@ -1,5 +1,8 @@
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
+#include "common/constants.h"
+#include "main/attached_database.h"
+#include "main/database_manager.h"
 #include "planner/operator/logical_partitioner.h"
 #include "planner/operator/persistent/logical_copy_from.h"
 #include "processor/expression_mapper.h"
@@ -29,6 +32,15 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapCopyFrom(const LogicalOperator*
     const auto& copyFrom = logicalOperator->constCast<LogicalCopyFrom>();
     WarningContext::Get(*clientContext)
         ->setIgnoreErrorsForCurrentQuery(copyFrom.getInfo()->getIgnoreErrorsOption());
+    if (!copyFrom.getInfo()->dbName.empty()) {
+        auto* attachedDB = main::DatabaseManager::Get(*clientContext)
+                               ->getAttachedDatabase(copyFrom.getInfo()->dbName);
+        if (attachedDB != nullptr && attachedDB->ownsCatalog() &&
+            attachedDB->getDBType() != common::ATTACHED_LBUG_DB_TYPE) {
+            auto prevOperator = mapOperator(copyFrom.getChild(0).get());
+            return attachedDB->getCatalog()->planCopyFrom(*this, copyFrom, std::move(prevOperator));
+        }
+    }
     switch (copyFrom.getInfo()->tableType) {
     case TableType::NODE: {
         return mapCopyNodeFrom(logicalOperator);

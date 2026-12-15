@@ -6,6 +6,8 @@
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "common/constants.h"
 #include "common/enums/join_type.h"
+#include "main/attached_database.h"
+#include "main/database_manager.h"
 #include "planner/join_order/cost_model.h"
 #include "planner/operator/extend/logical_extend.h"
 #include "planner/operator/extend/logical_packed_extend.h"
@@ -85,6 +87,20 @@ void Planner::appendNonRecursiveExtend(const std::shared_ptr<NodeExpression>& bo
     // Append extend
     auto extend = make_shared<LogicalExtend>(boundNode, nbrNode, rel, direction, extendFromSource,
         properties_, plan.getLastOperator());
+    {
+        auto* dbManager = main::DatabaseManager::Get(*clientContext);
+        for (auto* entry : rel->getEntries()) {
+            auto dbName = rel->getDbName(entry);
+            if (!dbName.empty()) {
+                auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+                if (attachedDB != nullptr && attachedDB->ownsCatalog() &&
+                    attachedDB->getDBType() != common::ATTACHED_LBUG_DB_TYPE) {
+                    extend->setRequireBoundFlatten(true);
+                    break;
+                }
+            }
+        }
+    }
     extend->computeFactorizedSchema();
     // Update cost & cardinality. The factorized groups stay nested (hence the multiplier
     // below), but the flat output estimate must model fan-out or the DP enumerator ties

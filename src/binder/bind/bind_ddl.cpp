@@ -305,8 +305,41 @@ static std::vector<TableCatalogEntry*> resolveRelEndpoints(Catalog* catalog,
     return {entry};
 }
 
+struct DDLTargetCatalog {
+    std::string dbName;
+    std::string tableName;
+    Catalog* catalog = nullptr;
+    main::AttachedDatabase* attachedDB = nullptr;
+};
+
+static DDLTargetCatalog resolveDDLTargetCatalog(main::ClientContext* clientContext,
+    const std::string& rawTableName) {
+    auto* dbManager = main::DatabaseManager::Get(*clientContext);
+    auto dotPos = rawTableName.find('.');
+    if (dotPos != std::string::npos) {
+        auto dbName = rawTableName.substr(0, dotPos);
+        auto tableName = rawTableName.substr(dotPos + 1);
+        auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+        return {std::move(dbName), std::move(tableName), attachedDB->getCatalog(), attachedDB};
+    }
+    if (auto* defaultGraphCatalog = dbManager->getDefaultGraphCatalog();
+        defaultGraphCatalog != nullptr) {
+        return {"", rawTableName, defaultGraphCatalog, nullptr};
+    }
+    if (dbManager->hasDefaultDatabase()) {
+        auto defaultDBName = dbManager->getDefaultDatabase();
+        auto* attachedDB = dbManager->getAttachedDatabase(defaultDBName);
+        if (attachedDB != nullptr &&
+            (attachedDB->getDBType() == ATTACHED_LBUG_DB_TYPE || attachedDB->ownsCatalog())) {
+            return {defaultDBName, rawTableName, attachedDB->getCatalog(), attachedDB};
+        }
+    }
+    return {"", rawTableName, Catalog::Get(*clientContext), nullptr};
+}
+
 BoundCreateTableInfo Binder::bindCreateNodeTableInfo(const CreateTableInfo* info) {
-    auto propertyDefinitions = bindPropertyDefinitions(info->propertyDefinitions, info->tableName);
+    auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
+    auto propertyDefinitions = bindPropertyDefinitions(info->propertyDefinitions, target.tableName);
     auto& extraInfo = info->extraInfo->constCast<ExtraCreateNodeTableInfo>();
     validatePrimaryKey(extraInfo.pKName, propertyDefinitions);
     auto boundOptions = bindParsingOptions(extraInfo.options);
@@ -348,8 +381,9 @@ BoundCreateTableInfo Binder::bindCreateNodeTableInfo(const CreateTableInfo* info
     auto boundExtraInfo = std::make_unique<BoundExtraCreateNodeTableInfo>(extraInfo.pKName,
         std::move(propertyDefinitions), std::move(storage), std::move(storageFormat),
         std::move(partitionInfo), std::move(storageFormatName));
-    return BoundCreateTableInfo(CatalogEntryType::NODE_TABLE_ENTRY, info->tableName,
-        info->onConflict, std::move(boundExtraInfo), clientContext->useInternalCatalogEntry());
+    return BoundCreateTableInfo(CatalogEntryType::NODE_TABLE_ENTRY, target.tableName,
+        info->onConflict, std::move(boundExtraInfo), clientContext->useInternalCatalogEntry(),
+        false /* hasParent */, target.dbName);
 }
 
 std::vector<PropertyDefinition> Binder::bindRelPropertyDefinitions(const CreateTableInfo& info) {
@@ -363,6 +397,7 @@ std::vector<PropertyDefinition> Binder::bindRelPropertyDefinitions(const CreateT
 }
 
 BoundCreateTableInfo Binder::bindCreateRelTableGroupInfo(const CreateTableInfo* info) {
+    auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
     auto propertyDefinitions = bindRelPropertyDefinitions(*info);
     auto& extraInfo = info->extraInfo->constCast<ExtraCreateRelTableGroupInfo>();
     auto srcMultiplicity = RelMultiplicityUtils::getFwd(extraInfo.relMultiplicity);
@@ -441,17 +476,31 @@ BoundCreateTableInfo Binder::bindCreateRelTableGroupInfo(const CreateTableInfo* 
         }
     }
     // Bind from to pairs
-    auto* catalog = Catalog::Get(*clientContext);
+    auto* catalog = target.catalog;
     auto* transaction = transaction::Transaction::Get(*clientContext);
     node_table_id_pair_set_t nodePairsSet;
     std::vector<BoundRelTableInfo> relTableInfos;
+    auto qualifyEndpoint = [&](const std::string& rawEndpoint) -> std::string {
+        if (!target.dbName.empty() && rawEndpoint.find('.') == std::string::npos) {
+            return target.dbName + "." + rawEndpoint;
+        }
+        return rawEndpoint;
+    };
     for (auto& connection : extraInfo.connections) {
         const auto& srcTableName = connection.srcTableName;
         const auto& dstTableName = connection.dstTableName;
-        auto [srcEntry, srcDbName] = bindNodeTableEntry(srcTableName);
+        auto [srcEntry, srcDbName] = bindNodeTableEntry(qualifyEndpoint(srcTableName));
         validateNodeTableType(srcEntry);
-        auto [dstEntry, dstDbName] = bindNodeTableEntry(dstTableName);
+        auto [dstEntry, dstDbName] = bindNodeTableEntry(qualifyEndpoint(dstTableName));
         validateNodeTableType(dstEntry);
+        if (!target.dbName.empty() &&
+            (!StringUtils::caseInsensitiveEquals(srcDbName, target.dbName) ||
+                !StringUtils::caseInsensitiveEquals(dstDbName, target.dbName))) {
+            throw BinderException(std::format(
+                "Cannot create relationship table '{}' in database '{}' with endpoints in "
+                "different databases ('{}', '{}').",
+                target.tableName, target.dbName, srcDbName, dstDbName));
+        }
         validateDailyRangeRelEndpoint(srcEntry);
         validateDailyRangeRelEndpoint(dstEntry);
 
@@ -539,8 +588,9 @@ BoundCreateTableInfo Binder::bindCreateRelTableGroupInfo(const CreateTableInfo* 
             srcMultiplicity, dstMultiplicity, storageDirection, std::move(relTableInfos),
             std::move(storage), std::move(storageFormat), std::move(scanFunction),
             std::move(scanBindData), std::move(foreignDatabaseName), std::move(storageFormatName));
-    return BoundCreateTableInfo(CatalogEntryType::REL_GROUP_ENTRY, info->tableName,
-        info->onConflict, std::move(boundExtraInfo), clientContext->useInternalCatalogEntry());
+    return BoundCreateTableInfo(CatalogEntryType::REL_GROUP_ENTRY, target.tableName,
+        info->onConflict, std::move(boundExtraInfo), clientContext->useInternalCatalogEntry(),
+        false /* hasParent */, target.dbName);
 }
 
 std::unique_ptr<BoundStatement> Binder::bindCreateTable(const Statement& statement) {
@@ -901,21 +951,27 @@ std::unique_ptr<BoundStatement> Binder::bindCreateSequence(const Statement& stat
     return std::make_unique<BoundCreateSequence>(std::move(boundInfo));
 }
 
-std::unique_ptr<BoundStatement> Binder::bindDrop(const Statement& statement) {
+std::unique_ptr<BoundStatement> Binder::bindDrop(const Statement& statement) const {
     auto& drop = statement.constCast<Drop>();
-    return std::make_unique<BoundDrop>(drop.getDropInfo());
+    auto dropInfo = drop.getDropInfo();
+    if (dropInfo.dropType == DropType::TABLE) {
+        auto target = resolveDDLTargetCatalog(clientContext, dropInfo.name);
+        dropInfo.name = std::move(target.tableName);
+        dropInfo.dbName = std::move(target.dbName);
+    }
+    return std::make_unique<BoundDrop>(std::move(dropInfo));
 }
 
 static void validateImmutableColumnarTable(main::ClientContext* clientContext,
-    const std::string& tableName) {
-    auto catalog = Catalog::Get(*clientContext);
+    const DDLTargetCatalog& target) {
+    auto catalog = target.catalog;
     auto transaction = transaction::Transaction::Get(*clientContext);
 
-    if (!catalog->containsTable(transaction, tableName)) {
+    if (!catalog->containsTable(transaction, target.tableName)) {
         return;
     }
 
-    auto tableEntry = catalog->getTableCatalogEntry(transaction, tableName);
+    auto tableEntry = catalog->getTableCatalogEntry(transaction, target.tableName);
     StorageFormat storageFormat = StorageFormat::NONE;
     std::string storageFormatName;
 
@@ -931,24 +987,25 @@ static void validateImmutableColumnarTable(main::ClientContext* clientContext,
 
     if (storageFormat != StorageFormat::NONE) {
         throw BinderException(std::format("Cannot alter table {}: {} tables are immutable.",
-            tableName, StorageFormatUtils::displayName(storageFormat, storageFormatName)));
+            target.tableName, StorageFormatUtils::displayName(storageFormat, storageFormatName)));
     }
 }
 
 std::unique_ptr<BoundStatement> Binder::bindAlter(const Statement& statement) {
     auto& alter = statement.constCast<Alter>();
+    auto target = resolveDDLTargetCatalog(clientContext, alter.getInfo()->tableName);
 
     // we don't support alter operations on immutable columnar tables
-    validateImmutableColumnarTable(clientContext, alter.getInfo()->tableName);
+    validateImmutableColumnarTable(clientContext, target);
 
     // Partitioned tables have restricted ALTER support until ALTER propagation to partition
     // subgraphs lands: only RENAME (which renames the <parent>_p<i> partitions along with the
     // parent) and COMMENT are accepted on the parent, and partitions cannot be altered
     // directly at all - they are managed by their partitioned parent.
-    {
-        auto* catalog = Catalog::Get(*clientContext);
+    if (target.dbName.empty()) {
+        auto* catalog = target.catalog;
         auto* transaction = transaction::Transaction::Get(*clientContext);
-        const auto& tableName = alter.getInfo()->tableName;
+        const auto& tableName = target.tableName;
         if (catalog->containsTable(transaction, tableName)) {
             auto* entry = catalog->getTableCatalogEntry(transaction, tableName);
             if (entry->getType() == CatalogEntryType::NODE_TABLE_ENTRY) {
@@ -1003,12 +1060,12 @@ std::unique_ptr<BoundStatement> Binder::bindAlter(const Statement& statement) {
 std::unique_ptr<BoundStatement> Binder::bindRenameTable(const Statement& statement) const {
     auto& alter = statement.constCast<Alter>();
     auto info = alter.getInfo();
+    auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
     auto extraInfo = dynamic_cast_checked<ExtraRenameTableInfo*>(info->extraInfo.get());
-    auto tableName = info->tableName;
     auto newName = extraInfo->newName;
     auto boundExtraInfo = std::make_unique<BoundExtraRenameTableInfo>(newName);
-    auto boundInfo =
-        BoundAlterInfo(AlterType::RENAME, tableName, std::move(boundExtraInfo), info->onConflict);
+    auto boundInfo = BoundAlterInfo(AlterType::RENAME, target.tableName, std::move(boundExtraInfo),
+        info->onConflict, target.dbName);
     return std::make_unique<BoundAlter>(std::move(boundInfo));
 }
 
@@ -1019,17 +1076,17 @@ std::unique_ptr<BoundStatement> Binder::bindRenameTable(const Statement& stateme
 // property. Keep the names unambiguous by rejecting those schema changes while an
 // endpoint constraint exists on the table.
 static void validateNoEndpointNameConflict(const main::ClientContext* clientContext,
-    const std::string& tableName, const std::string& propertyName) {
+    const DDLTargetCatalog& target, const std::string& propertyName) {
     if (!common::StringUtils::caseInsensitiveEquals(propertyName, "src") &&
         !common::StringUtils::caseInsensitiveEquals(propertyName, "dst")) {
         return;
     }
-    auto* catalog = Catalog::Get(*clientContext);
+    auto* catalog = target.catalog;
     auto* transaction = transaction::Transaction::Get(*clientContext);
-    if (!catalog->containsTable(transaction, tableName)) {
+    if (!catalog->containsTable(transaction, target.tableName)) {
         return;
     }
-    auto* tableEntry = catalog->getTableCatalogEntry(transaction, tableName);
+    auto* tableEntry = catalog->getTableCatalogEntry(transaction, target.tableName);
     if (tableEntry->getType() != CatalogEntryType::REL_GROUP_ENTRY) {
         return;
     }
@@ -1040,7 +1097,7 @@ static void validateNoEndpointNameConflict(const main::ClientContext* clientCont
                     "Cannot add or rename a property to {} in table {} because it conflicts "
                     "with the {} endpoint of unique constraint {}. Drop the constraint first "
                     "or choose a different name.",
-                    propertyName, tableName, propertyName, constraint->getConstraintName()));
+                    propertyName, target.tableName, propertyName, constraint->getConstraintName()));
             }
         }
     }
@@ -1049,14 +1106,14 @@ static void validateNoEndpointNameConflict(const main::ClientContext* clientCont
 std::unique_ptr<BoundStatement> Binder::bindAddProperty(const Statement& statement) {
     auto& alter = statement.constCast<Alter>();
     auto info = alter.getInfo();
+    auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
     auto extraInfo = info->extraInfo->ptrCast<ExtraAddPropertyInfo>();
-    auto tableName = info->tableName;
     auto propertyName = extraInfo->propertyName;
-    validateNoEndpointNameConflict(clientContext, tableName, propertyName);
+    validateNoEndpointNameConflict(clientContext, target, propertyName);
     auto type = LogicalType::convertFromString(extraInfo->dataType, clientContext);
     auto columnDefinition = ColumnDefinition(propertyName, type.copy());
     auto defaultExpr =
-        resolvePropertyDefault(extraInfo->defaultValue.get(), type, tableName, propertyName);
+        resolvePropertyDefault(extraInfo->defaultValue.get(), type, target.tableName, propertyName);
     auto boundDefault = expressionBinder.bindExpression(*defaultExpr);
     boundDefault = expressionBinder.implicitCastIfNecessary(boundDefault, type);
     if (ConstantExpressionVisitor::needFold(*boundDefault)) {
@@ -1066,21 +1123,21 @@ std::unique_ptr<BoundStatement> Binder::bindAddProperty(const Statement& stateme
         PropertyDefinition(std::move(columnDefinition), std::move(defaultExpr));
     auto boundExtraInfo = std::make_unique<BoundExtraAddPropertyInfo>(std::move(propertyDefinition),
         std::move(boundDefault));
-    auto boundInfo = BoundAlterInfo(AlterType::ADD_PROPERTY, tableName, std::move(boundExtraInfo),
-        info->onConflict);
+    auto boundInfo = BoundAlterInfo(AlterType::ADD_PROPERTY, target.tableName,
+        std::move(boundExtraInfo), info->onConflict, target.dbName);
     return std::make_unique<BoundAlter>(std::move(boundInfo));
 }
 
 std::unique_ptr<BoundStatement> Binder::bindDropProperty(const Statement& statement) const {
     auto& alter = statement.constCast<Alter>();
     auto info = alter.getInfo();
+    auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
     auto extraInfo = info->extraInfo->constPtrCast<ExtraDropPropertyInfo>();
-    auto tableName = info->tableName;
     auto propertyName = extraInfo->propertyName;
-    auto catalog = Catalog::Get(*clientContext);
+    auto catalog = target.catalog;
     auto transaction = transaction::Transaction::Get(*clientContext);
-    if (catalog->containsTable(transaction, tableName)) {
-        auto* tableEntry = catalog->getTableCatalogEntry(transaction, tableName);
+    if (catalog->containsTable(transaction, target.tableName)) {
+        auto* tableEntry = catalog->getTableCatalogEntry(transaction, target.tableName);
         if (tableEntry->containsProperty(propertyName)) {
             const auto propertyID = tableEntry->getPropertyID(propertyName);
             for (auto* constraint :
@@ -1089,49 +1146,50 @@ std::unique_ptr<BoundStatement> Binder::bindDropProperty(const Statement& statem
                     throw BinderException(std::format(
                         "Cannot drop property {} in table {} because it is used in unique "
                         "constraint {}. Drop the constraint first.",
-                        propertyName, tableName, constraint->getConstraintName()));
+                        propertyName, target.tableName, constraint->getConstraintName()));
                 }
             }
         }
     }
     auto boundExtraInfo = std::make_unique<BoundExtraDropPropertyInfo>(propertyName);
-    auto boundInfo = BoundAlterInfo(AlterType::DROP_PROPERTY, tableName, std::move(boundExtraInfo),
-        info->onConflict);
+    auto boundInfo = BoundAlterInfo(AlterType::DROP_PROPERTY, target.tableName,
+        std::move(boundExtraInfo), info->onConflict, target.dbName);
     return std::make_unique<BoundAlter>(std::move(boundInfo));
 }
 
 std::unique_ptr<BoundStatement> Binder::bindRenameProperty(const Statement& statement) const {
     auto& alter = statement.constCast<Alter>();
     auto info = alter.getInfo();
+    auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
     auto extraInfo = info->extraInfo->constPtrCast<ExtraRenamePropertyInfo>();
-    auto tableName = info->tableName;
     auto propertyName = extraInfo->propertyName;
     auto newName = extraInfo->newName;
-    validateNoEndpointNameConflict(clientContext, tableName, newName);
+    validateNoEndpointNameConflict(clientContext, target, newName);
     auto boundExtraInfo = std::make_unique<BoundExtraRenamePropertyInfo>(newName, propertyName);
-    auto boundInfo = BoundAlterInfo(AlterType::RENAME_PROPERTY, tableName,
-        std::move(boundExtraInfo), info->onConflict);
+    auto boundInfo = BoundAlterInfo(AlterType::RENAME_PROPERTY, target.tableName,
+        std::move(boundExtraInfo), info->onConflict, target.dbName);
     return std::make_unique<BoundAlter>(std::move(boundInfo));
 }
 
 std::unique_ptr<BoundStatement> Binder::bindCommentOn(const Statement& statement) const {
     auto& alter = statement.constCast<Alter>();
     auto info = alter.getInfo();
+    auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
     auto extraInfo = info->extraInfo->constPtrCast<ExtraCommentInfo>();
-    auto tableName = info->tableName;
     auto comment = extraInfo->comment;
     auto boundExtraInfo = std::make_unique<BoundExtraCommentInfo>(comment);
-    auto boundInfo =
-        BoundAlterInfo(AlterType::COMMENT, tableName, std::move(boundExtraInfo), info->onConflict);
+    auto boundInfo = BoundAlterInfo(AlterType::COMMENT, target.tableName, std::move(boundExtraInfo),
+        info->onConflict, target.dbName);
     return std::make_unique<BoundAlter>(std::move(boundInfo));
 }
 
 std::unique_ptr<BoundStatement> Binder::bindSetSortedBy(const Statement& statement) const {
     auto& alter = statement.constCast<Alter>();
     auto info = alter.getInfo();
+    auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
     auto extraInfo = info->extraInfo->constPtrCast<ExtraSetSortedByInfo>();
-    auto tableName = info->tableName;
-    auto catalog = Catalog::Get(*clientContext);
+    auto tableName = target.tableName;
+    auto catalog = target.catalog;
     auto transaction = transaction::Transaction::Get(*clientContext);
     auto tableEntry = catalog->getTableCatalogEntry(transaction, tableName);
     std::vector<BoundSortedByProperty> properties;
@@ -1170,7 +1228,7 @@ std::unique_ptr<BoundStatement> Binder::bindSetSortedBy(const Statement& stateme
     auto boundExtraInfo =
         std::make_unique<BoundExtraSetSortedByInfo>(std::move(properties), extraInfo->csr);
     auto boundInfo = BoundAlterInfo(AlterType::SET_SORTED_BY, tableName, std::move(boundExtraInfo),
-        info->onConflict);
+        info->onConflict, target.dbName);
     return std::make_unique<BoundAlter>(std::move(boundInfo));
 }
 
@@ -1178,25 +1236,32 @@ std::unique_ptr<BoundStatement> Binder::bindAlterFromToConnection(
     const Statement& statement) const {
     auto& alter = statement.constCast<Alter>();
     auto info = alter.getInfo();
+    auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
     auto extraInfo = info->extraInfo->constPtrCast<ExtraAddFromToConnection>();
-    auto tableName = info->tableName;
+    auto tableName = target.tableName;
     // Only a rel table has FROM/TO connections; Alter would cast any other entry to one.
-    auto catalog = Catalog::Get(*clientContext);
+    auto catalog = target.catalog;
     auto transaction = transaction::Transaction::Get(*clientContext);
     if (catalog->containsTable(transaction, tableName) &&
         catalog->getTableCatalogEntry(transaction, tableName)->getType() !=
             CatalogEntryType::REL_GROUP_ENTRY) {
         throw BinderException(std::format("{} is not of type REL.", tableName));
     }
-    auto [srcTableEntry, srcDbName] = bindNodeTableEntry(extraInfo->srcTableName);
-    auto [dstTableEntry, dstDbName] = bindNodeTableEntry(extraInfo->dstTableName);
+    auto qualifyEndpoint = [&](const std::string& rawEndpoint) -> std::string {
+        if (!target.dbName.empty() && rawEndpoint.find('.') == std::string::npos) {
+            return target.dbName + "." + rawEndpoint;
+        }
+        return rawEndpoint;
+    };
+    auto [srcTableEntry, srcDbName] = bindNodeTableEntry(qualifyEndpoint(extraInfo->srcTableName));
+    auto [dstTableEntry, dstDbName] = bindNodeTableEntry(qualifyEndpoint(extraInfo->dstTableName));
     validateDailyRangeRelEndpoint(srcTableEntry);
     validateDailyRangeRelEndpoint(dstTableEntry);
     auto srcTableID = srcTableEntry->getTableID();
     auto dstTableID = dstTableEntry->getTableID();
     auto boundExtraInfo = std::make_unique<BoundExtraAlterFromToConnection>(srcTableID, dstTableID);
-    auto boundInfo =
-        BoundAlterInfo(info->type, tableName, std::move(boundExtraInfo), info->onConflict);
+    auto boundInfo = BoundAlterInfo(info->type, tableName, std::move(boundExtraInfo),
+        info->onConflict, target.dbName);
     return std::make_unique<BoundAlter>(std::move(boundInfo));
 }
 

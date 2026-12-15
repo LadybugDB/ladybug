@@ -1,3 +1,6 @@
+#include "binder/expression/node_rel_expression.h"
+#include "catalog/catalog.h"
+#include "main/attached_database.h"
 #include "planner/operator/persistent/logical_merge.h"
 #include "processor/operator/persistent/merge.h"
 #include "processor/plan_mapper.h"
@@ -27,6 +30,49 @@ static FactorizedTableSchema getFactorizedTableSchema(const binder::expression_v
 
 std::unique_ptr<PhysicalOperator> PlanMapper::mapMerge(const LogicalOperator* logicalOperator) {
     auto& logicalMerge = logicalOperator->constCast<LogicalMerge>();
+    auto findMergeExtDB = [&]() -> main::AttachedDatabase* {
+        for (const auto& info : logicalMerge.getInsertNodeInfos()) {
+            if (auto* db = tryGetExtensionAttachedDB(
+                    info.pattern->constCast<binder::NodeOrRelExpression>())) {
+                return db;
+            }
+        }
+        for (const auto& info : logicalMerge.getInsertRelInfos()) {
+            if (auto* db = tryGetExtensionAttachedDB(
+                    info.pattern->constCast<binder::NodeOrRelExpression>())) {
+                return db;
+            }
+        }
+        for (const auto& info : logicalMerge.getOnCreateSetNodeInfos()) {
+            if (auto* db = tryGetExtensionAttachedDB(
+                    info.pattern->constCast<binder::NodeOrRelExpression>())) {
+                return db;
+            }
+        }
+        for (const auto& info : logicalMerge.getOnCreateSetRelInfos()) {
+            if (auto* db = tryGetExtensionAttachedDB(
+                    info.pattern->constCast<binder::NodeOrRelExpression>())) {
+                return db;
+            }
+        }
+        for (const auto& info : logicalMerge.getOnMatchSetNodeInfos()) {
+            if (auto* db = tryGetExtensionAttachedDB(
+                    info.pattern->constCast<binder::NodeOrRelExpression>())) {
+                return db;
+            }
+        }
+        for (const auto& info : logicalMerge.getOnMatchSetRelInfos()) {
+            if (auto* db = tryGetExtensionAttachedDB(
+                    info.pattern->constCast<binder::NodeOrRelExpression>())) {
+                return db;
+            }
+        }
+        return nullptr;
+    };
+    if (auto* extAttachedDB = findMergeExtDB(); extAttachedDB != nullptr) {
+        auto prevOperator = mapOperator(logicalMerge.getChild(0).get());
+        return extAttachedDB->getCatalog()->planMerge(*this, logicalMerge, std::move(prevOperator));
+    }
     auto outSchema = logicalMerge.getSchema();
     auto childOp = logicalMerge.getChild(0).get();
     auto inSchema = childOp->getSchema();

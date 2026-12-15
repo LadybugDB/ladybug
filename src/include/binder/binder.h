@@ -118,7 +118,7 @@ public:
     std::unique_ptr<BoundStatement> bindCreateType(const parser::Statement& statement) const;
     std::unique_ptr<BoundStatement> bindCreateSequence(const parser::Statement& statement) const;
 
-    static std::unique_ptr<BoundStatement> bindDrop(const parser::Statement& statement);
+    std::unique_ptr<BoundStatement> bindDrop(const parser::Statement& statement) const;
     std::unique_ptr<BoundStatement> bindAlter(const parser::Statement& statement);
     std::unique_ptr<BoundStatement> bindRenameTable(const parser::Statement& statement) const;
     std::unique_ptr<BoundStatement> bindAddProperty(const parser::Statement& statement);

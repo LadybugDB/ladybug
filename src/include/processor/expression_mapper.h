@@ -7,7 +7,7 @@
 namespace lbug {
 namespace processor {
 
-class ExpressionMapper {
+class LBUG_API ExpressionMapper {
 public:
     ExpressionMapper() = default;
     explicit ExpressionMapper(const planner::Schema* schema) : schema{schema} {}

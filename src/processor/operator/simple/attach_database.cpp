@@ -42,8 +42,9 @@ void AttachDatabase::executeInternal(ExecutionContext* context) {
     }
     for (auto& storageExtension : client->getDatabase()->getStorageExtensions()) {
         if (storageExtension->canHandleDB(attachInfo.dbType)) {
-            auto db = storageExtension->attach(attachInfo.dbAlias, attachInfo.dbPath, client,
-                attachInfo.options);
+            auto db = storageExtension->attach(attachInfo.dbAlias, attachInfo.dbPath,
+                attachInfo.dbType, client, attachInfo.options);
+            db->initialize(*client);
             databaseManager->registerAttachedDatabase(std::move(db));
             client->addDBDirToFileSearchPath(attachInfo.dbPath);
             appendMessage(attachMessage(), memoryManager);

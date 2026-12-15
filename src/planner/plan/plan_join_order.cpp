@@ -13,7 +13,9 @@
 #include "common/enums/table_type.h"
 #include "common/exception/runtime.h"
 #include "common/utils.h"
+#include "main/attached_database.h"
 #include "main/client_context.h"
+#include "main/database_manager.h"
 #include "planner/join_order/cost_model.h"
 #include "planner/join_order/join_plan_solver.h"
 #include "planner/join_order/join_tree_constructor.h"
@@ -426,6 +428,21 @@ static ExtendDirection getExtendDirection(const binder::RelExpression& relExpres
     }
 }
 
+static bool isExtensionAttachedRel(const main::ClientContext* context, const RelExpression& rel) {
+    auto* dbManager = main::DatabaseManager::Get(*context);
+    for (auto* entry : rel.getEntries()) {
+        auto dbName = rel.getDbName(entry);
+        if (!dbName.empty()) {
+            auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+            if (attachedDB != nullptr && attachedDB->getDBType() != ATTACHED_LBUG_DB_TYPE &&
+                attachedDB->ownsCatalog()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void Planner::planRelScan(uint32_t relPos, const QueryGraphPlanningInfo& info) {
     const auto rel = context.queryGraph->getQueryRel(relPos);
     auto newSubgraph = context.getEmptySubqueryGraph();
@@ -452,6 +469,7 @@ void Planner::planRelScan(uint32_t relPos, const QueryGraphPlanningInfo& info) {
             // Use PackedExtend for eligible single-rel seeds so the bound node group stays unflat.
             // tryPlanPackedINLJoin depends on this when attaching a second rel as a sibling.
             if (clientContext->getClientConfig()->enablePackedPathExtend &&
+                !isExtensionAttachedRel(clientContext, *rel) &&
                 rel->getRelType() == QueryRelType::NON_RECURSIVE &&
                 extendDirection != ExtendDirection::BOTH && predicates.empty()) {
                 appendPackedExtend(boundNode, nbrNode, rel, extendDirection,
@@ -488,6 +506,7 @@ void Planner::planRelScan(uint32_t relPos, const QueryGraphPlanningInfo& info) {
         // Use PackedExtend for eligible single-rel seeds so the bound node group stays unflat.
         // tryPlanPackedINLJoin depends on this when attaching a second rel as a sibling.
         if (clientContext->getClientConfig()->enablePackedPathExtend &&
+            !isExtensionAttachedRel(clientContext, *rel) &&
             rel->getRelType() == QueryRelType::NON_RECURSIVE &&
             extendDirection != ExtendDirection::BOTH && predicates.empty()) {
             appendPackedExtend(boundNode, nbrNode, rel, extendDirection,
@@ -807,7 +826,8 @@ bool Planner::tryPlanPackedINLJoin(const SubqueryGraph& subgraph,
     }
     DASSERT(relPos != UINT32_MAX);
     auto rel = context.queryGraph->getQueryRel(relPos);
-    if (rel->getRelType() != QueryRelType::NON_RECURSIVE) {
+    if (rel->getRelType() != QueryRelType::NON_RECURSIVE ||
+        isExtensionAttachedRel(clientContext, *rel)) {
         return false;
     }
     const auto& boundNode = joinNodes[0];
@@ -1174,6 +1194,9 @@ bool Planner::tryPlanLookupJoin(const SubqueryGraph& innerSubgraph, const Logica
     // All fetched properties must exist in the inner table; otherwise fall back to
     // the hash join (the mapper would assert on a missing column).
     {
+        if (joinNode->getNumEntries() != 1 || !joinNode->getDbName(joinNode->getEntry(0)).empty()) {
+            return false;
+        }
         auto* catalog = catalog::Catalog::Get(*clientContext);
         auto* tx = transaction::Transaction::Get(*clientContext);
         auto* tableEntry = catalog->getTableCatalogEntry(tx, tableID);

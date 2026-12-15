@@ -11,6 +11,7 @@
 #include "common/arrow/arrow.h"
 #include "common/types/value/value.h"
 #include "query_summary.h"
+#include "transaction/storage_transaction.h"
 
 namespace lbug {
 namespace processor {
@@ -85,6 +86,11 @@ struct CachedPreparedStatement {
     // must not serve an execution that passes the same values again. Guarded by
     // ClientContext::mtx.
     bool needsRebind = false;
+    // Multi-database write tracking & cache invalidation (DuckDB StatementProperties-style).
+    bool usesAttachedDatabase = false;
+    bool modifiesNativeDatabase = false;
+    std::vector<std::pair<std::string, transaction::DatabaseModificationType>>
+        modifiedAttachedDatabases;
 
     // Pool of cloned physical plans ready for reuse, keyed by executing thread.
     // Cloning the cached template per execution costs hundreds of small allocations

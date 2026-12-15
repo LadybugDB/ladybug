@@ -227,6 +227,10 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapExtend(const LogicalOperator* l
     auto boundNode = extend->getBoundNode();
     auto nbrNode = extend->getNbrNode();
     auto rel = extend->getRel();
+    if (auto* extAttachedDB = tryGetExtensionAttachedDB(*rel); extAttachedDB != nullptr) {
+        auto prevOperator = mapOperator(logicalOperator->getChild(0).get());
+        return extAttachedDB->getCatalog()->planExtend(*this, *extend, std::move(prevOperator));
+    }
     auto extendDirection = extend->getDirection();
     const auto physicalOperatorType =
         logicalOperator->getOperatorType() == LogicalOperatorType::PACKED_EXTEND ?

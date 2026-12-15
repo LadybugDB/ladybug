@@ -2,6 +2,9 @@
 #include "binder/copy/bound_copy_to.h"
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
+#include "main/attached_database.h"
+#include "main/client_context.h"
+#include "main/database_manager.h"
 #include "planner/operator/logical_partitioner.h"
 #include "planner/operator/persistent/logical_copy_from.h"
 #include "planner/operator/persistent/logical_copy_to.h"
@@ -106,6 +109,15 @@ LogicalPlan Planner::planCopyRelFrom(const BoundCopyFromInfo* info) {
     } break;
     default:
         UNREACHABLE_CODE;
+    }
+    if (!info->dbName.empty()) {
+        auto* attachedDB =
+            main::DatabaseManager::Get(*clientContext)->getAttachedDatabase(info->dbName);
+        if (attachedDB != nullptr && attachedDB->ownsCatalog() &&
+            attachedDB->getDBType() != ATTACHED_LBUG_DB_TYPE) {
+            appendCopyFrom(*info, plan);
+            return plan;
+        }
     }
     auto& extraInfo = info->extraInfo->constCast<ExtraBoundCopyRelInfo>();
     // If the table entry doesn't exist, assume both directions

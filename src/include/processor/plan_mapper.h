@@ -15,14 +15,16 @@ class NodeOffsetMaskMap;
 class SemiMask;
 } // namespace common
 namespace main {
+class AttachedDatabase;
 class ClientContext;
-}
+} // namespace main
 namespace extension {
 class MapperExtension;
 }
 
 namespace binder {
 class NodeExpression;
+class NodeOrRelExpression;
 struct BoundCopyFromInfo;
 struct BoundDeleteInfo;
 struct BoundSetPropertyInfo;
@@ -70,6 +72,13 @@ public:
         common::ArrowResultConfig arrowConfig);
 
     uint32_t getOperatorID() { return physicalOperatorID++; }
+    main::ClientContext* getClientContext() const { return clientContext; }
+    ExecutionContext* getExecutionContext() const { return executionContext; }
+
+    // Returns the extension-owned AttachedDatabase (ownsCatalog() && non-LBUG) for `pattern`,
+    // or nullptr if the pattern targets native or LBUG storage.
+    main::AttachedDatabase* tryGetExtensionAttachedDB(
+        const binder::NodeOrRelExpression& pattern) const;
 
     static DataPos getDataPos(const binder::Expression& expression, const planner::Schema& schema) {
         return DataPos(schema.getExpressionPos(expression));

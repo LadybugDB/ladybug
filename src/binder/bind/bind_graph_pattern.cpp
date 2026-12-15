@@ -35,13 +35,12 @@ using namespace lbug::catalog;
 namespace lbug {
 namespace binder {
 
-// Returns true only for attached native LBUG databases. Foreign attached databases
-// (sqlite/duckdb/postgres/...) must not participate in default-database or rel-context
-// resolution: rel tables referencing foreign node tables live in the main catalog and
-// unqualified names must keep resolving there. Unknown (e.g. detached) names are not
-// LBUG databases rather than an error: stale shadow entries can outlive their database
-// (DETACH leaves shadows behind), and binding must keep resolving around them.
-static bool isLbugDatabase(main::DatabaseManager* dbManager, const std::string& dbName) {
+// Returns true for attached databases that own their own graph catalog (native LBUG
+// attachments and writable/DuckDB-style storage extensions where ownsCatalog() is true).
+// Legacy foreign attached databases (sqlite/duckdb/postgres/...) inject shadow entries
+// into the main catalog and must not participate in default-database or rel-context
+// resolution. Unknown (e.g. detached) names return false rather than throwing.
+static bool isCatalogOwningDatabase(main::DatabaseManager* dbManager, const std::string& dbName) {
     auto* attached = [&]() -> main::AttachedDatabase* {
         try {
             return dbManager->getAttachedDatabase(dbName);
@@ -49,7 +48,8 @@ static bool isLbugDatabase(main::DatabaseManager* dbManager, const std::string& 
             return nullptr;
         }
     }();
-    return attached != nullptr && attached->getDBType() == ATTACHED_LBUG_DB_TYPE;
+    return attached != nullptr &&
+           (attached->getDBType() == ATTACHED_LBUG_DB_TYPE || attached->ownsCatalog());
 }
 
 // A graph pattern contains node/rel and a set of key-value pairs associated with the variable. We
@@ -242,7 +242,7 @@ std::shared_ptr<RelExpression> Binder::bindQueryRel(const RelPattern& relPattern
     for (auto* node : {leftNode.get(), rightNode.get()}) {
         for (auto* entry : node->getEntries()) {
             auto dbName = node->getDbName(entry);
-            if (dbName.empty() || !isLbugDatabase(dbManager, dbName)) {
+            if (dbName.empty() || !isCatalogOwningDatabase(dbManager, dbName)) {
                 invalidContext = true;
             } else if (contextDbName.empty()) {
                 contextDbName = dbName;
@@ -936,7 +936,7 @@ Binder::bindNodeTableEntries(const std::vector<std::string>& tableNames) const {
         defaultGraphCatalog != nullptr) {
         catalog = defaultGraphCatalog;
     } else if (dbManager->hasDefaultDatabase() &&
-               isLbugDatabase(dbManager, dbManager->getDefaultDatabase())) {
+               isCatalogOwningDatabase(dbManager, dbManager->getDefaultDatabase())) {
         activeDbName = dbManager->getDefaultDatabase();
         catalog = dbManager->getAttachedDatabase(activeDbName)->getCatalog();
     } else {
@@ -1017,7 +1017,7 @@ std::pair<TableCatalogEntry*, std::string> Binder::bindNodeTableEntry(
             defaultGraphCatalog != nullptr) {
             catalog = defaultGraphCatalog;
         } else if (dbManager->hasDefaultDatabase() &&
-                   isLbugDatabase(dbManager, dbManager->getDefaultDatabase())) {
+                   isCatalogOwningDatabase(dbManager, dbManager->getDefaultDatabase())) {
             resolvedDbName = dbManager->getDefaultDatabase();
             catalog = dbManager->getAttachedDatabase(resolvedDbName)->getCatalog();
         } else {
@@ -1057,7 +1057,7 @@ Binder::bindRelGroupEntries(const std::vector<std::string>& tableNames,
                defaultGraphCatalog != nullptr) {
         catalog = defaultGraphCatalog;
     } else if (dbManager->hasDefaultDatabase() &&
-               isLbugDatabase(dbManager, dbManager->getDefaultDatabase())) {
+               isCatalogOwningDatabase(dbManager, dbManager->getDefaultDatabase())) {
         activeDbName = dbManager->getDefaultDatabase();
     } else {
         catalog = Catalog::Get(*clientContext);

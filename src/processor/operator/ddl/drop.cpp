@@ -22,6 +22,7 @@
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
 #include "transaction/transaction.h"
+#include "transaction/transaction_context.h"
 #include "transaction/transaction_manager.h"
 #include <format>
 
@@ -121,9 +122,34 @@ void Drop::dropSequence(const main::ClientContext* context) {
 }
 
 void Drop::dropTable(const main::ClientContext* context) {
-    auto catalog = Catalog::Get(*context);
     auto transaction = transaction::Transaction::Get(*context);
     auto memoryManager = storage::MemoryManager::Get(*context);
+    if (!dropInfo.dbName.empty()) {
+        auto* attachedDB =
+            main::DatabaseManager::Get(*context)->getAttachedDatabase(dropInfo.dbName);
+        auto* attachedCatalog = attachedDB->getCatalog();
+        if (!attachedCatalog->containsTable(transaction, dropInfo.name,
+                context->useInternalCatalogEntry())) {
+            auto message = std::format("Table {} does not exist.", dropInfo.name);
+            switch (dropInfo.conflictAction) {
+            case ConflictAction::ON_CONFLICT_DO_NOTHING: {
+                appendMessage(message, memoryManager);
+                return;
+            }
+            case ConflictAction::ON_CONFLICT_THROW: {
+                throw BinderException(message);
+            }
+            default:
+                UNREACHABLE_CODE;
+            }
+        }
+        auto& extTx = transaction::TransactionContext::Get(*context)->getOrBeginAttachedTransaction(
+            *attachedDB);
+        attachedCatalog->dropTable(*const_cast<main::ClientContext*>(context), extTx, dropInfo);
+        appendMessage(std::format("Table {} has been dropped.", dropInfo.name), memoryManager);
+        return;
+    }
+    auto catalog = Catalog::Get(*context);
     if (!catalog->containsTable(transaction, dropInfo.name, context->useInternalCatalogEntry())) {
         auto message = std::format("Table {} does not exist.", dropInfo.name);
         switch (dropInfo.conflictAction) {

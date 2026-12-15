@@ -843,10 +843,24 @@ static bool isColumnarNodeTable(const NodeTable* table) {
     return dynamic_cast<const storage::ColumnarNodeTableBase*>(table) != nullptr;
 }
 
+static bool isExtensionAttachedDB(main::ClientContext* context, const std::string& dbName) {
+    if (dbName.empty()) {
+        return false;
+    }
+    auto* dbManager = main::DatabaseManager::Get(*context);
+    if (!dbManager->hasAttachedDatabase(dbName)) {
+        return false;
+    }
+    auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+    return attachedDB != nullptr && attachedDB->getDBType() != ATTACHED_LBUG_DB_TYPE &&
+           attachedDB->ownsCatalog();
+}
+
 // Returns the name of a secondary ART index on the property, or an empty string if none exists.
 static std::string getSecondaryARTIndexName(const PropertyExpression& property, table_id_t tableID,
     main::ClientContext* context, const std::string& dbName) {
-    if (property.isPrimaryKey(tableID) || !property.hasProperty(tableID)) {
+    if (property.isPrimaryKey(tableID) || !property.hasProperty(tableID) ||
+        isExtensionAttachedDB(context, dbName)) {
         return {};
     }
     auto [cat, sm] = main::DatabaseManager::resolveTableStorage(*context, tableID, dbName);
@@ -1176,10 +1190,13 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
     };
     std::string dbName;
     if (tableIDs.size() == 1) {
-        primaryKeyEqualityComparison =
-            predicateSet.popNodePKEqualityComparison(*nodeID, tableIDs[0]);
         auto dbIt = dbMap.find(tableIDs[0]);
         dbName = dbIt != dbMap.end() ? dbIt->second : std::string{};
+        if (isExtensionAttachedDB(context, dbName)) {
+            return finishPushDown(op);
+        }
+        primaryKeyEqualityComparison =
+            predicateSet.popNodePKEqualityComparison(*nodeID, tableIDs[0]);
     }
     if (primaryKeyEqualityComparison != nullptr) { // Try rewrite index scan
         auto* table = getResolvedTable(tableIDs[0]);

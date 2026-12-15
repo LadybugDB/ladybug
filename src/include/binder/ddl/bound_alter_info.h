@@ -39,12 +39,14 @@ struct BoundAlterInfo {
     std::string tableName;
     std::unique_ptr<BoundExtraAlterInfo> extraInfo;
     common::ConflictAction onConflict;
+    std::string dbName;
 
     BoundAlterInfo(common::AlterType alterType, std::string tableName,
         std::unique_ptr<BoundExtraAlterInfo> extraInfo,
-        common::ConflictAction onConflict = common::ConflictAction::ON_CONFLICT_THROW)
+        common::ConflictAction onConflict = common::ConflictAction::ON_CONFLICT_THROW,
+        std::string dbName = "")
         : alterType{alterType}, tableName{std::move(tableName)}, extraInfo{std::move(extraInfo)},
-          onConflict{onConflict} {}
+          onConflict{onConflict}, dbName{std::move(dbName)} {}
     EXPLICIT_COPY_DEFAULT_MOVE(BoundAlterInfo);
 
     std::string toString() const;
@@ -52,7 +54,7 @@ struct BoundAlterInfo {
 private:
     BoundAlterInfo(const BoundAlterInfo& other)
         : alterType{other.alterType}, tableName{other.tableName},
-          extraInfo{other.extraInfo->copy()}, onConflict{other.onConflict} {}
+          extraInfo{other.extraInfo->copy()}, onConflict{other.onConflict}, dbName{other.dbName} {}
 };
 
 struct BoundExtraRenameTableInfo final : BoundExtraAlterInfo {

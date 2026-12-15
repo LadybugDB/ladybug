@@ -1,6 +1,10 @@
 #include "processor/plan_mapper.h"
 
+#include "binder/expression/node_rel_expression.h"
 #include "catalog/catalog.h"
+#include "catalog/catalog_entry/table_catalog_entry.h"
+#include "common/constants.h"
+#include "main/attached_database.h"
 #include "main/client_context.h"
 #include "main/database.h"
 #include "main/database_manager.h"
@@ -22,6 +26,25 @@ PlanMapper::PlanMapper(ExecutionContext* executionContext)
     : executionContext{executionContext}, physicalOperatorID{0} {
     clientContext = executionContext->clientContext;
     mapperExtensions = clientContext->getDatabase()->getMapperExtensions();
+}
+
+main::AttachedDatabase* PlanMapper::tryGetExtensionAttachedDB(
+    const NodeOrRelExpression& pattern) const {
+    auto* dbManager = main::DatabaseManager::Get(*clientContext);
+    for (auto* entry : pattern.getEntries()) {
+        auto dbName = pattern.getDbName(entry);
+        main::AttachedDatabase* attachedDB = nullptr;
+        if (!dbName.empty()) {
+            attachedDB = dbManager->getAttachedDatabase(dbName);
+        } else if (entry->getOwningCatalog() != nullptr) {
+            attachedDB = entry->getOwningCatalog()->getAttachedDatabase();
+        }
+        if (attachedDB != nullptr && attachedDB->ownsCatalog() &&
+            attachedDB->getDBType() != common::ATTACHED_LBUG_DB_TYPE) {
+            return attachedDB;
+        }
+    }
+    return nullptr;
 }
 
 std::unique_ptr<PhysicalPlan> PlanMapper::getPhysicalPlan(const LogicalPlan* logicalPlan,

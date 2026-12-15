@@ -1,6 +1,8 @@
 #include "processor/operator/transaction.h"
 
 #include "common/exception/transaction_manager.h"
+#include "main/attached_database.h"
+#include "main/database_manager.h"
 #include "processor/execution_context.h"
 #include "transaction/transaction_context.h"
 #include "transaction/transaction_manager.h"
@@ -41,6 +43,13 @@ bool Transaction::getNextTuplesInternal(ExecutionContext* context) {
     } break;
     case TransactionAction::CHECKPOINT: {
         TransactionManager::Get(*clientContext)->checkpoint(*clientContext);
+        auto* dbManager = main::DatabaseManager::Get(*clientContext);
+        for (auto* attachedDB : dbManager->getAttachedDatabases()) {
+            if (!attachedDB->isReadOnly() && attachedDB->hasStorageTransactionManager()) {
+                attachedDB->getStorageTransactionManager()->checkpoint(*clientContext,
+                    false /* force */);
+            }
+        }
     } break;
     default: {
         UNREACHABLE_CODE;
