@@ -112,31 +112,47 @@ PayloadScanner::PayloadScanner(MergedKeyBlocks* keyBlockToScan,
     hasUnflatColInPayload = this->payloadTables[0]->hasUnflatCol();
     if (!hasUnflatColInPayload) {
         tuplesToRead = std::make_unique<uint8_t*[]>(DEFAULT_VECTOR_CAPACITY);
+    } else if (skipNumber != UINT64_MAX) {
+        // A tuple holds one or more rows, so scan() skips rows of the first tuples, not whole
+        // tuples, and the first SKIP + LIMIT tuples hold every row it returns.
+        numRowsToSkip = skipNumber;
+        skipNumber = 0;
     }
     nextTupleIdxToReadInMergedKeyBlock = skipNumber == UINT64_MAX ? 0 : skipNumber;
     endTuplesIdxToReadInMergedKeyBlock =
-        limitNumber == UINT64_MAX ? this->keyBlockToScan->getNumTuples() :
-                                    std::min(nextTupleIdxToReadInMergedKeyBlock + limitNumber,
-                                        this->keyBlockToScan->getNumTuples());
+        limitNumber == UINT64_MAX ?
+            this->keyBlockToScan->getNumTuples() :
+            std::min(nextTupleIdxToReadInMergedKeyBlock + numRowsToSkip + limitNumber,
+                this->keyBlockToScan->getNumTuples());
     blockPtrInfo = std::make_unique<BlockPtrInfo>(nextTupleIdxToReadInMergedKeyBlock,
         endTuplesIdxToReadInMergedKeyBlock, this->keyBlockToScan);
 }
 
 uint64_t PayloadScanner::scan(std::vector<common::ValueVector*> vectorsToRead) {
+    // The payload table reads an unflat column into an unfiltered vector.
+    if (partlySkippedState != nullptr) {
+        partlySkippedState->getSelVectorUnsafe().setToUnfiltered();
+        partlySkippedState = nullptr;
+    }
     if (limitNumber <= 0 ||
         nextTupleIdxToReadInMergedKeyBlock >= endTuplesIdxToReadInMergedKeyBlock) {
         return 0;
     }
     if (scanSingleTuple(vectorsToRead)) {
-        auto payloadInfo = blockPtrInfo->curTuplePtr + payloadIdxOffset;
-        auto blockIdx = OrderByKeyEncoder::getEncodedFTBlockIdx(payloadInfo);
-        auto blockOffset = OrderByKeyEncoder::getEncodedFTBlockOffset(payloadInfo);
-        auto payloadTable = payloadTables[OrderByKeyEncoder::getEncodedFTIdx(payloadInfo)];
-        payloadTable->scan(vectorsToRead,
-            blockIdx * payloadTable->getNumTuplesPerBlock() + blockOffset, 1 /* numTuples */);
-        blockPtrInfo->curTuplePtr += keyBlockToScan->getNumBytesPerTuple();
-        blockPtrInfo->updateTuplePtrIfNecessary();
-        nextTupleIdxToReadInMergedKeyBlock++;
+        do {
+            if (nextTupleIdxToReadInMergedKeyBlock >= endTuplesIdxToReadInMergedKeyBlock) {
+                return 0;
+            }
+            auto payloadInfo = blockPtrInfo->curTuplePtr + payloadIdxOffset;
+            auto blockIdx = OrderByKeyEncoder::getEncodedFTBlockIdx(payloadInfo);
+            auto blockOffset = OrderByKeyEncoder::getEncodedFTBlockOffset(payloadInfo);
+            auto payloadTable = payloadTables[OrderByKeyEncoder::getEncodedFTIdx(payloadInfo)];
+            payloadTable->scan(vectorsToRead,
+                blockIdx * payloadTable->getNumTuplesPerBlock() + blockOffset, 1 /* numTuples */);
+            blockPtrInfo->curTuplePtr += keyBlockToScan->getNumBytesPerTuple();
+            blockPtrInfo->updateTuplePtrIfNecessary();
+            nextTupleIdxToReadInMergedKeyBlock++;
+        } while (numRowsToSkip > 0 && !skipRowsOfResultVectors(vectorsToRead));
         applyLimitOnResultVectors(vectorsToRead);
         return 1;
     } else {
@@ -180,6 +196,28 @@ bool PayloadScanner::scanSingleTuple(std::vector<common::ValueVector*> vectorsTo
         }
     }
     return hasUnflatColInPayload || hasFlatVectorToRead;
+}
+
+bool PayloadScanner::skipRowsOfResultVectors(
+    const std::vector<common::ValueVector*>& vectorsToRead) {
+    common::DataChunkState* unflatState = nullptr;
+    for (auto& vector : vectorsToRead) {
+        if (!vector->state->isFlat()) {
+            unflatState = vector->state.get();
+        }
+    }
+    // The payload has an unflat column, which the scan read into an unflat vector.
+    DASSERT(unflatState != nullptr);
+    auto& selVector = unflatState->getSelVectorUnsafe();
+    const auto numRows = selVector.getSelSize();
+    if (numRows <= numRowsToSkip) {
+        numRowsToSkip -= numRows;
+        return false;
+    }
+    selVector.setRange(numRowsToSkip, numRows - numRowsToSkip);
+    partlySkippedState = unflatState;
+    numRowsToSkip = 0;
+    return true;
 }
 
 void PayloadScanner::applyLimitOnResultVectors(std::vector<common::ValueVector*> vectorsToRead) {
