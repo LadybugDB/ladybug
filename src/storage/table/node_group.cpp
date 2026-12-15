@@ -343,6 +343,9 @@ NodeGroupScanResult NodeGroup::scanInternal(const SharedMutexUniqLock& lock,
     // Only meant for scanning once
     DASSERT(numRowsToScan <= DEFAULT_VECTOR_CAPACITY);
 
+    if (chunkedGroups.getNumGroupsNoLock() == 0) {
+        return NODE_GROUP_SCAN_EMPTY_RESULT;
+    }
     auto startRowIdxInGroup = getStartRowIdxInGroupNoLock();
     if (startOffsetInGroup < startRowIdxInGroup) {
         numRowsToScan = std::min(numRowsToScan, startRowIdxInGroup - startOffsetInGroup);
@@ -355,7 +358,9 @@ NodeGroupScanResult NodeGroup::scanInternal(const SharedMutexUniqLock& lock,
     nodeGroupScanState.nextRowToScan = startOffsetInGroup;
 
     const auto newChunkedGroupIdx = findChunkedGroupIdxFromRowIdxNoLock(startOffsetInGroup).first;
-    DASSERT(newChunkedGroupIdx != INVALID_CHUNKED_GROUP_IDX);
+    if (newChunkedGroupIdx == INVALID_CHUNKED_GROUP_IDX) {
+        return NODE_GROUP_SCAN_EMPTY_RESULT;
+    }
 
     const auto* chunkedGroupToScan = chunkedGroups.getGroup(lock, newChunkedGroupIdx);
     if (newChunkedGroupIdx != nodeGroupScanState.chunkedGroupIdx) {
@@ -1168,7 +1173,8 @@ std::pair<idx_t, row_idx_t> NodeGroup::findChunkedGroupIdxFromRowIdxNoLock(row_i
     rowIdx -= numRowsInFirstGroup;
     const auto chunkedGroupIdx = rowIdx / StorageConfig::CHUNKED_NODE_GROUP_CAPACITY + 1;
     const auto rowIdxInChunk = rowIdx % StorageConfig::CHUNKED_NODE_GROUP_CAPACITY;
-    if (chunkedGroupIdx >= chunkedGroups.getNumGroupsNoLock()) {
+    if (chunkedGroupIdx >= chunkedGroups.getNumGroupsNoLock() ||
+        rowIdxInChunk >= chunkedGroups.getGroupNoLock(chunkedGroupIdx)->getNumRows()) {
         return {INVALID_CHUNKED_GROUP_IDX, INVALID_START_ROW_IDX};
     }
     return {chunkedGroupIdx, rowIdxInChunk};

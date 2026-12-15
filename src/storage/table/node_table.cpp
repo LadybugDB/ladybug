@@ -389,8 +389,9 @@ void NodeTable::initScanState(Transaction* transaction, TableScanState& scanStat
         DASSERT(nodeGroup);
     } break;
     case TableScanSource::NONE: {
-        // DO NOTHING.
-    } break;
+        nodeScanState.nodeGroup = nullptr;
+        return;
+    }
     default: {
         UNREACHABLE_CODE;
     }
@@ -401,11 +402,25 @@ void NodeTable::initScanState(Transaction* transaction, TableScanState& scanStat
 void NodeTable::initScanState(Transaction* transaction, TableScanState& scanState,
     [[maybe_unused]] table_id_t tableID, offset_t startOffset) const {
     if (const auto localRowIdx = transaction->tryGetLocalRowIdx(*this, startOffset)) {
-        scanState.source = TableScanSource::UNCOMMITTED;
-        scanState.nodeGroupIdx = StorageUtils::getNodeGroupIdx(*localRowIdx);
+        const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(*localRowIdx);
+        const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
+        if (localTable == nullptr ||
+            nodeGroupIdx >= localTable->cast<LocalNodeTable>().getNumNodeGroups()) {
+            scanState.source = TableScanSource::NONE;
+            scanState.nodeGroupIdx = INVALID_NODE_GROUP_IDX;
+        } else {
+            scanState.source = TableScanSource::UNCOMMITTED;
+            scanState.nodeGroupIdx = nodeGroupIdx;
+        }
     } else {
-        scanState.source = TableScanSource::COMMITTED;
-        scanState.nodeGroupIdx = StorageUtils::getNodeGroupIdx(startOffset);
+        const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(startOffset);
+        if (nodeGroupIdx >= nodeGroups->getNumNodeGroups()) {
+            scanState.source = TableScanSource::NONE;
+            scanState.nodeGroupIdx = INVALID_NODE_GROUP_IDX;
+        } else {
+            scanState.source = TableScanSource::COMMITTED;
+            scanState.nodeGroupIdx = nodeGroupIdx;
+        }
     }
     initScanState(transaction, scanState);
 }
