@@ -870,7 +870,7 @@ static std::string getSecondaryARTIndexName(const PropertyExpression& property, 
                 ArtPrimaryKeyIndex::getIndexType().typeName)) {
             continue;
         }
-        auto index = table->getIndex(indexEntry->getIndexName());
+        auto index = table->getIndex(transaction, indexEntry->getIndexName());
         if (!index.has_value() || index.value()->isPrimary()) {
             continue;
         }
@@ -977,11 +977,11 @@ bool FilterPushDownOptimizer::isSecondaryARTLookupCheaper(table_id_t tableID,
     const auto numRows = static_cast<double>(stats->getTableCard());
     auto* sm = main::DatabaseManager::resolveTableStorage(*context, tableID, dbName).second;
     auto* table = sm->getTable(tableID)->ptrCast<NodeTable>();
-    auto index = table->getIndex(indexName);
-    if (!index.has_value()) {
+    auto holder = table->getIndexHolderShared(transaction::Transaction::Get(*context), indexName);
+    if (!holder || !holder->isLoaded()) {
         return true;
     }
-    auto& artIndex = index.value()->cast<ArtPrimaryKeyIndex>();
+    auto& artIndex = holder->getIndex()->cast<ArtPrimaryKeyIndex>();
     // A literal key is counted in the index: a per-key average misjudges hot keys and columns
     // whose distinct-value estimate is stale.
     double numMatchedRows = 0;
@@ -1199,7 +1199,7 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         }
     } else if (tableIDs.size() == 1) {
         auto* table = getResolvedTable(tableIDs[0]);
-        auto* pkIndex = table->tryGetPrimaryKeyIndex();
+        auto* pkIndex = table->tryGetPrimaryKeyIndex(transaction::Transaction::Get(*context));
         std::shared_ptr<Expression> primaryKeyList = nullptr;
         if ((pkIndex != nullptr || table->canUseInMemPKIndex()) && !isColumnarNodeTable(table)) {
             const auto isHashIndex =

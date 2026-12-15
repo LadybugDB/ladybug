@@ -160,7 +160,8 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapScanNodeTable(
         std::string indexType = "NONE";
         if (tableInfos.size() == 1) {
             auto& nodeTable = tableInfos[0].table->cast<storage::NodeTable>();
-            if (auto* pkIndex = nodeTable.tryGetPrimaryKeyIndex()) {
+            if (auto* pkIndex = nodeTable.tryGetPrimaryKeyIndex(
+                    transaction::Transaction::Get(*clientContext))) {
                 indexType = pkIndex->getIndexInfo().indexType;
             } else if (nodeTable.canUseInMemPKIndex()) {
                 indexType = "IN_MEM_HASH";

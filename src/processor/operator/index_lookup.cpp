@@ -209,7 +209,7 @@ void IndexLookup::initGlobalStateInternal(ExecutionContext* context) {
     auto* transaction = transaction::Transaction::Get(*context->clientContext);
     for (auto& info : infos) {
         info.noIndexLookupCache = nullptr;
-        if (info.nodeTable->tryGetPrimaryKeyIndex()) {
+        if (info.nodeTable->tryGetPrimaryKeyIndex(transaction)) {
             continue;
         }
         if (info.nodeTable->canUseInMemPKIndex()) {

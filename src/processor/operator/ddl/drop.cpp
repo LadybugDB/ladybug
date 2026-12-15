@@ -205,13 +205,16 @@ void Drop::dropTable(const main::ClientContext* context) {
         auto* storageManager = storage::StorageManager::Get(*context);
         if (auto* localStorage = transaction->getLocalStorage()) {
             for (const auto oid : droppedConstraintOIDs) {
-                localStorage->stageDroppedConstraintIndex(storageManager, oid);
-            }
-        } else {
-            for (const auto oid : droppedConstraintOIDs) {
-                storageManager->removeConstraintIndex(oid);
+                localStorage->clearConstraintDelta(storageManager, oid);
             }
         }
+        transaction->pushCommitCallback(
+            [storageManager, droppedConstraintOIDs = std::move(droppedConstraintOIDs)](
+                transaction::Transaction& txn) {
+                for (const auto oid : droppedConstraintOIDs) {
+                    storageManager->retireConstraintIndexByOID(oid, txn.getCommitTS());
+                }
+            });
     }
     // Checked after the catalog change, as TransactionManager::addLocalWriter requires.
     auto* transactionManager = transaction::TransactionManager::Get(*context);
@@ -318,7 +321,7 @@ void Drop::dropIndex(const main::ClientContext* context) {
     // Use getIndexHolder (not getIndex) so an unloaded/orphan holder — whose catalog entry
     // is already gone — is still recognized as present and can be dropped, instead of
     // throwing "Index ... not loaded yet".
-    const auto inStorage = nodeTable->getIndexHolder(dropInfo.indexName).has_value();
+    const auto inStorage = nodeTable->getIndexHolder(transaction, dropInfo.indexName).has_value();
     if (!inCatalog && !inStorage) {
         auto message =
             std::format("Index {} does not exist in table {}.", dropInfo.indexName, dropInfo.name);
@@ -339,8 +342,9 @@ void Drop::dropIndex(const main::ClientContext* context) {
         catalog->dropIndex(transaction, tableID, dropInfo.indexName);
     }
     if (inStorage) {
-        // Removes the in-memory index; its pages are reclaimed on the next checkpoint.
-        nodeTable->dropIndex(dropInfo.indexName);
+        // Marks the index dropped for this transaction; commit retires it past the snapshot
+        // horizon and rollback cleanly restores it.
+        nodeTable->dropIndex(transaction, dropInfo.indexName);
         // A storage-only index (the built-in PK hash index) has no catalog entry to record the
         // drop, but cached plans may rely on it (e.g. COUNT of the key bound as the internal id).
         transaction->recordCatalogChange(catalog);

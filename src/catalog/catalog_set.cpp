@@ -52,7 +52,7 @@ bool CatalogSet::containsEntryNoLock(const Transaction* transaction,
     // Check versions.
     const auto entry =
         traverseVersionChainsForTransactionNoLock(transaction, entries.at(name).get());
-    return !entry->isDeleted();
+    return entry != nullptr && !entry->isDeleted();
 }
 
 CatalogEntry* CatalogSet::getEntry(const Transaction* transaction, const std::string& name) {
@@ -140,7 +140,7 @@ CatalogEntry* CatalogSet::traverseVersionChainsForTransactionNoLock(const Transa
             // This entry was committed before the current transaction starts.
             break;
         }
-        currentEntry = currentEntry->getPrev();
+        currentEntry = currentEntry->getPrevUnsafe();
     }
     return currentEntry;
 }
@@ -150,7 +150,7 @@ CatalogEntry* CatalogSet::getCommittedEntryNoLock(CatalogEntry* entry) {
         if (entry->getTimestamp() < Transaction::START_TRANSACTION_ID) {
             break;
         }
-        entry = entry->getPrev();
+        entry = entry->getPrevUnsafe();
     }
     return entry;
 }
@@ -308,7 +308,7 @@ CatalogEntrySet CatalogSet::getEntries(const Transaction* transaction) {
     std::shared_lock lck{mtx};
     for (auto& [name, entry] : entries) {
         auto currentEntry = traverseVersionChainsForTransactionNoLock(transaction, entry.get());
-        if (currentEntry->isDeleted()) {
+        if (currentEntry == nullptr || currentEntry->isDeleted()) {
             continue;
         }
         result.emplace(name, currentEntry);
@@ -324,7 +324,7 @@ CatalogEntry* CatalogSet::getEntryOfOID(const Transaction* transaction, oid_t oi
         }
         const auto currentEntry =
             traverseVersionChainsForTransactionNoLock(transaction, entry.get());
-        if (currentEntry->isDeleted()) {
+        if (currentEntry == nullptr || currentEntry->isDeleted()) {
             continue;
         }
         return currentEntry;
@@ -449,6 +449,63 @@ std::unique_ptr<CatalogSet> CatalogSet::deserialize(Catalog* catalog, Deserializ
         }
     }
     return catalogSet;
+}
+
+size_t CatalogSet::pruneObsoleteVersions(transaction_t horizon) {
+    std::unique_lock lck{mtx};
+    size_t pruned = 0;
+    for (auto it = entries.begin(); it != entries.end();) {
+        auto* head = it->second.get();
+        auto* cur = head;
+        // Skip uncommitted entries (UndoBuffer holds raw pointers to their immediate prev).
+        while (cur != nullptr && cur->getTimestamp() >= Transaction::START_TRANSACTION_ID) {
+            cur = cur->getPrevUnsafe();
+        }
+        if (cur == nullptr) {
+            ++it;
+            continue;
+        }
+        if (horizon != INVALID_TRANSACTION) {
+            while (cur != nullptr && cur->getTimestamp() > horizon) {
+                cur = cur->getPrevUnsafe();
+            }
+            if (cur == nullptr) {
+                ++it;
+                continue;
+            }
+        }
+        // `cur` is the newest committed version visible at `horizon` (or latest committed if
+        // horizon == INVALID_TRANSACTION). If `cur` is the head and is a committed tombstone
+        // at or before `horizon`, erase the entire map entry; otherwise truncate strictly older
+        // versions below `cur`.
+        if (cur == head && cur->isDeleted() &&
+            (horizon == INVALID_TRANSACTION || cur->getTimestamp() <= horizon)) {
+            for (auto* p = head; p != nullptr; p = p->getPrevUnsafe()) {
+                ++pruned;
+            }
+            it = entries.erase(it);
+            continue;
+        }
+        if (cur->getPrevUnsafe() != nullptr) {
+            for (auto* p = cur->getPrevUnsafe(); p != nullptr; p = p->getPrevUnsafe()) {
+                ++pruned;
+            }
+            cur->setPrev(nullptr);
+        }
+        ++it;
+    }
+    return pruned;
+}
+
+size_t CatalogSet::getTotalVersionChainNodes() const {
+    std::shared_lock lck{mtx};
+    size_t total = 0;
+    for (const auto& [_, entry] : entries) {
+        for (const auto* cur = entry.get(); cur != nullptr; cur = cur->getPrevUnsafe()) {
+            ++total;
+        }
+    }
+    return total;
 }
 
 std::string CatalogSet::getOwnerCatalogName() const {

@@ -111,18 +111,54 @@ inline hash_t HashIndex<string_t>::hashStored(const Transaction* transaction,
 }
 
 template<typename T>
-bool HashIndex<T>::checkpoint(PageAllocator& pageAllocator) {
+bool HashIndex<T>::vacuumDeadEntries(const Transaction* transaction,
+    const std::function<bool(offset_t)>& isDeadOffset) {
+    if (!isDeadOffset || indexHeaderForWriteTrx.numEntries == 0) {
+        return false;
+    }
+    bool vacuumedAny = false;
+    auto sweepArray = [&](DiskArray<OnDiskSlotType>& slots) {
+        const auto numSlots = slots.getNumElements(transaction->getType());
+        for (uint64_t slotId = 0; slotId < numSlots; ++slotId) {
+            auto slot = slots.get(slotId, transaction);
+            bool modified = false;
+            for (auto entryPos = 0u; entryPos < PERSISTENT_SLOT_CAPACITY; ++entryPos) {
+                if (slot.header.isEntryValid(entryPos) &&
+                    isDeadOffset(slot.entries[entryPos].value)) {
+                    slot.header.setEntryInvalid(entryPos);
+                    DASSERT(indexHeaderForWriteTrx.numEntries > 0);
+                    indexHeaderForWriteTrx.numEntries--;
+                    modified = true;
+                }
+            }
+            if (modified) {
+                slots.update(transaction, slotId, slot);
+                vacuumedAny = true;
+            }
+        }
+    };
+    sweepArray(*pSlots);
+    sweepArray(*oSlots);
+    return vacuumedAny;
+}
+
+template<typename T>
+bool HashIndex<T>::checkpoint(PageAllocator& pageAllocator,
+    const std::function<bool(offset_t)>& isDeadOffset) {
+    auto transaction = &DUMMY_CHECKPOINT_TRANSACTION;
+    const bool vacuumed = vacuumDeadEntries(transaction, isDeadOffset);
+    if (vacuumed) {
+        hasVacuumChanges = true;
+    }
     if (localStorage->hasUpdates()) {
-        auto transaction = &DUMMY_CHECKPOINT_TRANSACTION;
         auto netInserts = localStorage->getNetInserts();
         if (netInserts > 0) {
             reserve(pageAllocator, transaction, netInserts);
         }
+        visible_func deletePredicate =
+            isDeadOffset ? visible_func{isDeadOffset} : visible_func{[](offset_t) { return true; }};
         localStorage->applyLocalChanges(
-            [&](Key) {
-                // TODO(Guodong/Ben): FIX-ME. We should vacuum the index during checkpoint.
-                // DO NOTHING.
-            },
+            [&](Key key) { deleteFromPersistentIndex(transaction, key, deletePredicate); },
             [&](const auto& insertions) {
                 mergeBulkInserts(pageAllocator, transaction, insertions);
             });
@@ -132,17 +168,18 @@ bool HashIndex<T>::checkpoint(PageAllocator& pageAllocator) {
     }
     pSlots->checkpoint();
     oSlots->checkpoint();
-    return false;
+    return vacuumed;
 }
 
 template<typename T>
 bool HashIndex<T>::checkpointInMemory() {
-    if (!localStorage->hasUpdates()) {
+    if (!localStorage->hasUpdates() && !hasVacuumChanges) {
         return false;
     }
     pSlots->checkpointInMemoryIfNecessary();
     oSlots->checkpointInMemoryIfNecessary();
     localStorage->clear();
+    hasVacuumChanges = false;
     if constexpr (std::same_as<string_t, T>) {
         overflowFileHandle->checkpointInMemory();
     }
@@ -151,12 +188,13 @@ bool HashIndex<T>::checkpointInMemory() {
 
 template<typename T>
 bool HashIndex<T>::rollbackInMemory() {
-    if (!localStorage->hasUpdates()) {
+    if (!localStorage->hasUpdates() && !hasVacuumChanges) {
         return false;
     }
     pSlots->rollbackInMemoryIfNecessary();
     oSlots->rollbackInMemoryIfNecessary();
     localStorage->clear();
+    hasVacuumChanges = false;
     return true;
 }
 
@@ -164,6 +202,7 @@ template<typename T>
 void HashIndex<T>::rollbackCheckpoint() {
     pSlots->rollbackInMemoryIfNecessary();
     oSlots->rollbackInMemoryIfNecessary();
+    hasVacuumChanges = false;
 }
 
 template<typename T>
@@ -775,6 +814,7 @@ void PrimaryKeyIndex::rollbackCheckpoint() {
         hashIndexStorageInfo.overflowHeaderPage = stagedOverflowHeaderPage;
         hasStagedCheckpoint = false;
         stagedIndexChanged = false;
+        stagedClearDeadEntries = false;
     }
     for (idx_t i = 0; i < NUM_HASH_INDEXES; ++i) {
         hashIndices[i]->rollbackCheckpoint();
@@ -800,6 +840,10 @@ void PrimaryKeyIndex::finalize(main::ClientContext*) {
         stagedIndexChanged = false;
         checkpointInMemory();
     }
+    if (stagedClearDeadEntries) {
+        stagedClearDeadEntries = false;
+        clearMayHaveDeadEntries();
+    }
 }
 
 static void updateOverflowHeaderPageIfNeeded(IndexStorageInfo* storageInfo,
@@ -810,14 +854,21 @@ static void updateOverflowHeaderPageIfNeeded(IndexStorageInfo* storageInfo,
     }
 }
 
-void PrimaryKeyIndex::checkpoint(main::ClientContext*, storage::PageAllocator& pageAllocator,
-    ShadowFile&) {
+void PrimaryKeyIndex::checkpoint(main::ClientContext* context,
+    storage::PageAllocator& pageAllocator, ShadowFile& shadowFile_) {
+    checkpointWithVacuum(context, pageAllocator, shadowFile_, nullptr,
+        false /* clearDeadFlagOnFinalize */);
+}
+
+void PrimaryKeyIndex::checkpointWithVacuum(main::ClientContext*,
+    storage::PageAllocator& pageAllocator, ShadowFile&,
+    const std::function<bool(common::offset_t)>& isDeadOffset, bool clearDeadFlagOnFinalize) {
     auto& hashIndexStorageInfo = storageInfo->cast<PrimaryKeyIndexStorageInfo>();
     stagedFirstHeaderPage = hashIndexStorageInfo.firstHeaderPage;
     stagedOverflowHeaderPage = hashIndexStorageInfo.overflowHeaderPage;
     bool indexChanged = false;
     for (auto i = 0u; i < NUM_HASH_INDEXES; i++) {
-        if (hashIndices[i]->checkpoint(pageAllocator)) {
+        if (hashIndices[i]->checkpoint(pageAllocator, isDeadOffset)) {
             indexChanged = true;
         }
     }
@@ -844,6 +895,15 @@ void PrimaryKeyIndex::checkpoint(main::ClientContext*, storage::PageAllocator& p
     // post-commit.
     hasStagedCheckpoint = true;
     stagedIndexChanged = indexChanged;
+    stagedClearDeadEntries = clearDeadFlagOnFinalize;
+}
+
+uint64_t PrimaryKeyIndex::getTotalPersistentEntries() const {
+    uint64_t total = 0;
+    for (const auto& header : hashIndexHeadersForReadTrx) {
+        total += header.numEntries;
+    }
+    return total;
 }
 
 PrimaryKeyIndex::~PrimaryKeyIndex() = default;

@@ -86,6 +86,12 @@ public:
         return nextOID;
     }
 
+    // Reclaims obsolete committed version-chain nodes strictly older than `horizon` (or all
+    // superseded versions when `horizon == INVALID_TRANSACTION`), and erases fully obsolete
+    // deleted chains. Never touches uncommitted entries or their immediate prev pointers.
+    size_t pruneObsoleteVersions(common::transaction_t horizon);
+    size_t getTotalVersionChainNodes() const;
+
 private:
     bool containsEntryNoLock(const transaction::Transaction* transaction,
         const std::string& name) const;

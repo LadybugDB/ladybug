@@ -23,22 +23,23 @@ void WALReplayer::replayCreateIndexRecord(WALRecord& walRecord) const {
     const auto recordedIndexID = indexCatalogEntry->getOID();
     indexCatalogEntry->setTableID(
         getReplayedEntryID(CatalogEntryType::NODE_TABLE_ENTRY, indexCatalogEntry->getTableID()));
+    oid_t replayedIndexID = INVALID_OID;
     if (!catalog->containsIndex(trx, indexCatalogEntry->getTableID(),
             indexCatalogEntry->getIndexName())) {
-        const auto replayedIndexID = catalog->createIndex(trx, std::move(record.ownedCatalogEntry));
+        replayedIndexID = catalog->createIndex(trx, std::move(record.ownedCatalogEntry));
         recordReplayedEntryID(CatalogEntryType::INDEX_ENTRY, recordedIndexID, replayedIndexID);
     } else {
         auto* existingIndex = catalog->getIndex(trx, indexCatalogEntry->getTableID(),
             indexCatalogEntry->getIndexName());
-        recordReplayedEntryID(CatalogEntryType::INDEX_ENTRY, recordedIndexID,
-            existingIndex->getOID());
+        replayedIndexID = existingIndex->getOID();
+        recordReplayedEntryID(CatalogEntryType::INDEX_ENTRY, recordedIndexID, replayedIndexID);
     }
     record.indexInfo->tableID =
         getReplayedEntryID(CatalogEntryType::NODE_TABLE_ENTRY, record.indexInfo->tableID);
     auto* table = storage::PartitionStorageRegistry::resolveNodeTableByID(&clientContext,
         record.indexInfo->tableID)
                       ->ptrCast<NodeTable>();
-    if (table->getIndex(record.indexInfo->name).has_value()) {
+    if (table->getIndex(trx, record.indexInfo->name).has_value()) {
         return;
     }
     if (record.indexInfo->indexType != ArtPrimaryKeyIndex::getIndexType().typeName) {
@@ -46,7 +47,7 @@ void WALReplayer::replayCreateIndexRecord(WALRecord& walRecord) const {
     }
     auto index = ArtPrimaryKeyIndex::loadFromWAL(&clientContext, storageManager,
         std::move(*record.indexInfo), record.treeBytes);
-    table->addIndex(std::move(index));
+    table->addIndex(trx, replayedIndexID, std::move(index));
 }
 
 } // namespace storage

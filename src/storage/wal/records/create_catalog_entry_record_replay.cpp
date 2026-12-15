@@ -34,7 +34,7 @@ static void rebuildArtIndexFromCatalog(main::ClientContext& clientContext,
     auto& property = tableEntry->getProperty(propertyIDs[0]);
     auto columnID = tableEntry->getColumnID(propertyIDs[0]);
     auto* table = storageManager->getTable(indexEntry.getTableID())->ptrCast<NodeTable>();
-    if (table->getIndex(indexEntry.getIndexName()).has_value()) {
+    if (table->getIndex(transaction, indexEntry.getIndexName()).has_value()) {
         return;
     }
     auto isPrimary = false;
@@ -45,7 +45,7 @@ static void rebuildArtIndexFromCatalog(main::ClientContext& clientContext,
     IndexInfo indexInfo{indexEntry.getIndexName(), indexEntry.getIndexType(),
         indexEntry.getTableID(), {columnID}, {property.getType().getPhysicalType()}, isPrimary,
         true};
-    table->buildIndexAndAdd(&clientContext,
+    table->buildIndexAndAdd(&clientContext, transaction, indexEntry.getOID(),
         ArtPrimaryKeyIndex::createNewIndex(std::move(indexInfo)));
 }
 

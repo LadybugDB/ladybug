@@ -449,15 +449,24 @@ ShadowFile& StorageManager::getShadowFile() const {
     return *shadowFile;
 }
 
-void StorageManager::reclaimDroppedIndexes() {
-    std::shared_lock lck{mtx};
+bool StorageManager::reclaimDroppedIndexes(transaction_t retentionHorizon) {
+    bool reclaimed = false;
     auto* pageAllocator = dataFH->getPageManager();
-    for (const auto& [tableID, table] : tables) {
-        if (table->getTableType() != TableType::NODE) {
-            continue;
+    {
+        std::shared_lock lck{mtx};
+        for (const auto& [tableID, table] : tables) {
+            if (table->getTableType() != TableType::NODE) {
+                continue;
+            }
+            if (table->cast<NodeTable>().reclaimDroppedIndexes(*pageAllocator, retentionHorizon)) {
+                reclaimed = true;
+            }
         }
-        table->cast<NodeTable>().reclaimDroppedIndexes(*pageAllocator);
     }
+    if (indexRegistry.reclaimRetiredTableIndexes(retentionHorizon, pageAllocator)) {
+        reclaimed = true;
+    }
+    return reclaimed;
 }
 
 void StorageManager::reclaimDroppedTables(const Catalog& catalog) {
@@ -540,8 +549,10 @@ bool StorageManager::checkpoint(main::ClientContext* context, const Catalog& cat
         }
     }
     lck.unlock();
-    hasChanges = checkpointConstraintIndexes(context, catalog, pageAllocator) || hasChanges;
-    reclaimDroppedIndexes();
+    hasChanges =
+        checkpointConstraintIndexes(context, catalog, pageAllocator, INVALID_TRANSACTION) ||
+        hasChanges;
+    hasChanges = reclaimDroppedIndexes(INVALID_TRANSACTION) || hasChanges;
     reclaimDroppedTables(catalog);
     // Remove partition children (and their files) whose catalog entry is gone. Only the main
     // storage manager may sweep the registry: attached/graph catalogs don't contain the
@@ -606,8 +617,9 @@ bool StorageManager::checkpoint(main::ClientContext* context, const Catalog& cat
         }
     }
     lck.unlock();
-    hasChanges = checkpointConstraintIndexes(context, catalog, pageAllocator) || hasChanges;
-    reclaimDroppedIndexes();
+    hasChanges = checkpointConstraintIndexes(context, catalog, pageAllocator, retentionHorizon) ||
+                 hasChanges;
+    hasChanges = reclaimDroppedIndexes(retentionHorizon) || hasChanges;
     reclaimDroppedTables(catalog);
     // See the other overload: registry sweeps are main-storage-manager only.
     if (this == context->getDatabase()->getStorageManager()) {
@@ -627,12 +639,24 @@ std::unordered_map<table_id_t, uint64_t> StorageManager::captureChangeEpochs() c
 }
 
 bool StorageManager::vacuumInMemoryUpdates(transaction_t horizon) {
-    std::shared_lock lck{mtx};
     bool didWork = false;
-    for (const auto& [id, table] : tables) {
-        if (table->vacuumInMemoryUpdates(horizon)) {
-            didWork = true;
+    {
+        std::shared_lock lck{mtx};
+        for (const auto& [id, table] : tables) {
+            if (table->vacuumInMemoryUpdates(horizon)) {
+                didWork = true;
+            }
+            if (table->getTableType() == TableType::NODE &&
+                table->cast<NodeTable>().reclaimDroppedIndexesInMemory(horizon)) {
+                didWork = true;
+            }
         }
+    }
+    if (indexRegistry.reclaimRetiredTableIndexes(horizon, nullptr)) {
+        didWork = true;
+    }
+    if (indexRegistry.reclaimRetiredConstraintIndexesInMemory(horizon)) {
+        didWork = true;
     }
     return didWork;
 }
@@ -666,13 +690,15 @@ void StorageManager::finalizeCheckpoint(main::ClientContext& context) {
     for (auto& [id, table] : tables) {
         table->finalizeCheckpoint(context);
     }
-    std::unique_lock cLck{constraintIndexesMtx};
-    for (auto& [_, index] : constraintIndexes) {
-        index->finalizeCheckpoint();
+    std::unique_lock cLck{indexRegistry.getMutex()};
+    for (auto& [_, managed] : indexRegistry.getConstraintIndexesUnsafe()) {
+        if (managed.index != nullptr) {
+            managed.index->finalizeCheckpoint();
+        }
     }
-    checkpointedConstraintIndexes.clear();
-    droppedConstraintIndexPageRanges.clear();
-    hasConstraintIndexChanges = false;
+    indexRegistry.getCheckpointedConstraintOIDsUnsafe().clear();
+    indexRegistry.getDroppedConstraintPageRangesUnsafe().clear();
+    indexRegistry.hasConstraintIndexChangesUnsafe() = false;
 }
 
 void StorageManager::rollbackCheckpoint(const Catalog& catalog, main::ClientContext* context) {
@@ -705,81 +731,106 @@ void StorageManager::rollbackCheckpoint(const Catalog& catalog, main::ClientCont
         tables.at(tableEntry->getTableID())->rollbackCheckpoint();
     }
     {
-        std::unique_lock cLck{constraintIndexesMtx};
-        for (const auto oid : checkpointedConstraintIndexes) {
-            if (const auto it = constraintIndexes.find(oid); it != constraintIndexes.end()) {
-                it->second->rollbackCheckpoint();
+        std::unique_lock cLck{indexRegistry.getMutex()};
+        auto& constraintIndexes = indexRegistry.getConstraintIndexesUnsafe();
+        auto& checkpointedOIDs = indexRegistry.getCheckpointedConstraintOIDsUnsafe();
+        for (const auto oid : checkpointedOIDs) {
+            if (const auto it = constraintIndexes.find(oid);
+                it != constraintIndexes.end() && it->second.index != nullptr) {
+                it->second.index->rollbackCheckpoint();
             }
         }
-        checkpointedConstraintIndexes.clear();
+        checkpointedOIDs.clear();
+        if (!indexRegistry.getDroppedConstraintPageRangesUnsafe().empty()) {
+            indexRegistry.hasConstraintIndexChangesUnsafe() = true;
+        }
     }
     dataFH->getPageManager()->rollbackCheckpoint();
 }
 
-void StorageManager::recordDroppedConstraintIndexPagesLocked(const ArtPrimaryKeyIndex& index) {
-    if (inMemory) {
-        return;
-    }
-    const auto range = index.getTreePageRange();
-    if (range.startPageIdx != INVALID_PAGE_IDX && range.numPages > 0) {
-        droppedConstraintIndexPageRanges.push_back(range);
-    }
+ArtPrimaryKeyIndex* StorageManager::getConstraintIndex(common::oid_t constraintOID) const {
+    return indexRegistry.getConstraintIndex(constraintOID).get();
 }
 
-ArtPrimaryKeyIndex* StorageManager::getConstraintIndex(common::oid_t constraintOID) const {
-    std::shared_lock lck{constraintIndexesMtx};
-    const auto it = constraintIndexes.find(constraintOID);
-    return it == constraintIndexes.end() ? nullptr : it->second.get();
+std::shared_ptr<ArtPrimaryKeyIndex> StorageManager::getConstraintIndexShared(
+    common::oid_t constraintOID) const {
+    return indexRegistry.getLiveConstraintIndex(constraintOID);
 }
 
 void StorageManager::addConstraintIndex(common::oid_t constraintOID,
     std::unique_ptr<ArtPrimaryKeyIndex> index) {
-    std::unique_lock lck{constraintIndexesMtx};
-    if (auto it = constraintIndexes.find(constraintOID); it != constraintIndexes.end()) {
-        recordDroppedConstraintIndexPagesLocked(*it->second);
-        constraintIndexes.erase(it);
-    }
-    constraintIndexes.emplace(constraintOID, std::move(index));
-    hasConstraintIndexChanges = true;
+    indexRegistry.addConstraintIndex(constraintOID,
+        std::shared_ptr<ArtPrimaryKeyIndex>(std::move(index)), inMemory);
 }
 
 void StorageManager::removeConstraintIndex(common::oid_t constraintOID) {
-    std::unique_lock lck{constraintIndexesMtx};
-    auto it = constraintIndexes.find(constraintOID);
-    if (it == constraintIndexes.end()) {
-        return;
-    }
-    recordDroppedConstraintIndexPagesLocked(*it->second);
-    constraintIndexes.erase(it);
-    hasConstraintIndexChanges = true;
+    indexRegistry.removeConstraintIndexImmediate(constraintOID, inMemory);
+}
+
+void StorageManager::removeConstraintIndexOnRollback(common::oid_t constraintOID) {
+    indexRegistry.removeConstraintIndexOnRollback(constraintOID);
+}
+
+void StorageManager::retireConstraintIndexByOID(common::oid_t constraintOID,
+    common::transaction_t dropCommitTS) {
+    indexRegistry.retireConstraintIndexByOID(constraintOID, dropCommitTS);
+}
+
+std::shared_ptr<ArtPrimaryKeyIndex> StorageManager::replaceConstraintIndex(
+    common::oid_t constraintOID, std::unique_ptr<ArtPrimaryKeyIndex> newIndex) {
+    return indexRegistry.replaceConstraintIndex(constraintOID,
+        std::shared_ptr<ArtPrimaryKeyIndex>(std::move(newIndex)));
+}
+
+void StorageManager::restoreConstraintIndexOnRollback(common::oid_t constraintOID,
+    std::shared_ptr<ArtPrimaryKeyIndex> previousIndex) {
+    indexRegistry.restoreConstraintIndexOnRollback(constraintOID, std::move(previousIndex));
+}
+
+void StorageManager::retireConstraintIndex(std::shared_ptr<ArtPrimaryKeyIndex> oldIndex,
+    common::transaction_t dropCommitTS) {
+    indexRegistry.retireConstraintIndex(std::move(oldIndex), dropCommitTS);
 }
 
 bool StorageManager::checkpointConstraintIndexes(main::ClientContext* context,
-    const Catalog& catalog, PageAllocator& pageAllocator) {
+    const Catalog& catalog, PageAllocator& pageAllocator, transaction_t retentionHorizon) {
     std::unordered_set<oid_t> liveOIDs;
     for (const auto* entry : catalog.getConstraintEntries(&DUMMY_CHECKPOINT_TRANSACTION)) {
         liveOIDs.insert(entry->getOID());
     }
-    std::unique_lock lck{constraintIndexesMtx};
-    checkpointedConstraintIndexes.clear();
-    bool changed = hasConstraintIndexChanges;
-    for (auto it = constraintIndexes.begin(); it != constraintIndexes.end();) {
-        if (!liveOIDs.contains(it->first)) {
-            recordDroppedConstraintIndexPagesLocked(*it->second);
-            it = constraintIndexes.erase(it);
-            changed = true;
-        } else {
-            ++it;
+    std::unique_lock lck{indexRegistry.getMutex()};
+    auto& constraintIndexes = indexRegistry.getConstraintIndexesUnsafe();
+    auto& droppedPages = indexRegistry.getDroppedConstraintPageRangesUnsafe();
+    auto& checkpointedOIDs = indexRegistry.getCheckpointedConstraintOIDsUnsafe();
+    auto& hasChanges = indexRegistry.hasConstraintIndexChangesUnsafe();
+    checkpointedOIDs.clear();
+    bool changed =
+        indexRegistry.drainReclaimableRetiredConstraintsLocked(retentionHorizon, inMemory);
+    changed = hasChanges || changed;
+    if (retentionHorizon == INVALID_TRANSACTION) {
+        for (auto it = constraintIndexes.begin(); it != constraintIndexes.end();) {
+            if (!liveOIDs.contains(it->first)) {
+                if (!inMemory && it->second.index != nullptr) {
+                    indexRegistry.recordDroppedConstraintPagesLocked(*it->second.index);
+                }
+                it = constraintIndexes.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
         }
     }
-    for (const auto& range : droppedConstraintIndexPageRanges) {
+    for (const auto& range : droppedPages) {
         pageAllocator.freePageRange(range);
         changed = true;
     }
-    for (auto& [oid, index] : constraintIndexes) {
-        if (index->isDirty()) {
-            index->checkpoint(context, pageAllocator, *shadowFile);
-            checkpointedConstraintIndexes.push_back(oid);
+    for (auto& [oid, managed] : constraintIndexes) {
+        if (managed.dropCommitTS != INVALID_TRANSACTION || managed.index == nullptr) {
+            continue;
+        }
+        if (managed.index->isDirty()) {
+            managed.index->checkpoint(context, pageAllocator, *shadowFile);
+            checkpointedOIDs.push_back(oid);
             changed = true;
         }
     }
@@ -791,13 +842,14 @@ void StorageManager::serializeConstraintIndexes(const Catalog& catalog,
     auto constraintEntries = catalog.getConstraintEntries(transaction);
     std::sort(constraintEntries.begin(), constraintEntries.end(),
         [](const auto* a, const auto* b) { return a->getOID() < b->getOID(); });
-    std::shared_lock lck{constraintIndexesMtx};
+    std::shared_lock lck{indexRegistry.getMutex()};
+    const auto& constraintIndexes = indexRegistry.getConstraintIndexesUnsafe();
     std::vector<std::pair<oid_t, const ArtPrimaryKeyIndex*>> toSerialize;
     toSerialize.reserve(constraintEntries.size());
     for (const auto* entry : constraintEntries) {
         if (const auto it = constraintIndexes.find(entry->getOID());
-            it != constraintIndexes.end()) {
-            toSerialize.emplace_back(entry->getOID(), it->second.get());
+            it != constraintIndexes.end() && it->second.index != nullptr) {
+            toSerialize.emplace_back(entry->getOID(), it->second.index.get());
         }
     }
     ser.writeDebuggingInfo("num_constraint_indexes");
@@ -819,7 +871,7 @@ void StorageManager::deserializeConstraintIndexes(main::ClientContext* context,
     if (numConstraintIndexes > MAX_CONSTRAINT_INDEXES) {
         throw RuntimeException("The database file may be corrupted.");
     }
-    std::unordered_map<oid_t, std::unique_ptr<ArtPrimaryKeyIndex>> loadedIndexes;
+    std::unordered_map<oid_t, IndexRegistry::ManagedConstraintIndex> loadedIndexes;
     loadedIndexes.reserve(numConstraintIndexes);
     for (uint64_t i = 0; i < numConstraintIndexes; ++i) {
         oid_t constraintOID = INVALID_OID;
@@ -841,16 +893,17 @@ void StorageManager::deserializeConstraintIndexes(main::ClientContext* context,
         }
         auto loaded = ArtPrimaryKeyIndex::load(context, this, std::move(indexInfo),
             std::span<uint8_t>(storageInfoBuffer.get(), storageInfoSize));
-        auto artIndex = std::unique_ptr<ArtPrimaryKeyIndex>(
+        auto artIndex = std::shared_ptr<ArtPrimaryKeyIndex>(
             dynamic_cast_checked<ArtPrimaryKeyIndex*>(loaded.release()));
         artIndex->clearDirty();
-        loadedIndexes.emplace(constraintOID, std::move(artIndex));
+        loadedIndexes.emplace(constraintOID,
+            IndexRegistry::ManagedConstraintIndex{std::move(artIndex), INVALID_TRANSACTION});
     }
-    std::unique_lock lck{constraintIndexesMtx};
-    constraintIndexes = std::move(loadedIndexes);
-    checkpointedConstraintIndexes.clear();
-    droppedConstraintIndexPageRanges.clear();
-    hasConstraintIndexChanges = false;
+    std::unique_lock lck{indexRegistry.getMutex()};
+    indexRegistry.getConstraintIndexesUnsafe() = std::move(loadedIndexes);
+    indexRegistry.getCheckpointedConstraintOIDsUnsafe().clear();
+    indexRegistry.getDroppedConstraintPageRangesUnsafe().clear();
+    indexRegistry.hasConstraintIndexChangesUnsafe() = false;
 }
 
 std::optional<std::reference_wrapper<const IndexType>> StorageManager::getIndexType(
@@ -1062,11 +1115,11 @@ void StorageManager::deserialize(main::ClientContext* context, const Catalog* ca
     if (deSer.getStorageVersion() >= StorageVersionInfo::STORAGE_VERSION_54) {
         deserializeConstraintIndexes(context, deSer);
     } else {
-        std::unique_lock lck{constraintIndexesMtx};
-        constraintIndexes.clear();
-        checkpointedConstraintIndexes.clear();
-        droppedConstraintIndexPageRanges.clear();
-        hasConstraintIndexChanges = false;
+        std::unique_lock lck{indexRegistry.getMutex()};
+        indexRegistry.getConstraintIndexesUnsafe().clear();
+        indexRegistry.getCheckpointedConstraintOIDsUnsafe().clear();
+        indexRegistry.getDroppedConstraintPageRangesUnsafe().clear();
+        indexRegistry.hasConstraintIndexChangesUnsafe() = false;
     }
 }
 

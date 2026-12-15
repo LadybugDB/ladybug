@@ -457,11 +457,11 @@ std::string NodeBatchInsertPrintInfo::toString() const {
 void NodeBatchInsertSharedState::initTargetPKIndex(const ExecutionContext* context,
     NodeBatchInsertTarget& target) {
     auto* nodeTable = target.table;
-    target.startOffsetBeforeCopy =
-        nodeTable->getNumTotalRows(Transaction::Get(*context->clientContext));
-    auto* pkIndex = nodeTable->tryGetPKIndex();
+    auto* transaction = Transaction::Get(*context->clientContext);
+    target.startOffsetBeforeCopy = nodeTable->getNumTotalRows(transaction);
+    auto* pkIndex = nodeTable->tryGetPKIndex(transaction);
     if (!pkIndex) {
-        if (nodeTable->tryGetPrimaryKeyIndex() != nullptr) {
+        if (nodeTable->tryGetPrimaryKeyIndex(transaction) != nullptr) {
             if (skipDuplicatePK) {
                 throw RuntimeException(
                     "IGNORE_ERRORS=true (DUPLICATE_PK_ONLY) is only supported for node tables "
@@ -1010,7 +1010,7 @@ void NodeBatchInsert::writeAndResetNodeGroup(transaction::Transaction* transacti
         indexBuilder->insert(nodeGroup->getColumnChunk(nodeSharedState->pkColumnID),
             warningChunkData, nodeOffset, numRowsWritten, errorHandler);
     } else if (sharedTarget.usePrimaryKeyIndexCommitInsert) {
-        auto* index = nodeTable->tryGetPrimaryKeyIndex();
+        auto* index = nodeTable->tryGetPrimaryKeyIndex(transaction);
         DASSERT(index != nullptr);
         commitPrimaryKeyIndexInsertions(transaction, *nodeTable, *index,
             nodeGroup->getColumnChunk(nodeSharedState->pkColumnID), nodeOffset, numRowsWritten,
@@ -1026,11 +1026,11 @@ void NodeBatchInsert::writeAndResetNodeGroup(transaction::Transaction* transacti
             transaction->getClientContext(), nodeTable, *nodeGroup, info->insertColumnIDs,
             info->outputDataColumns, numRowsWritten);
     }
-    for (auto& indexHolder : nodeTable->getIndexes()) {
-        if (!indexHolder.isLoaded()) {
+    for (const auto& indexHolder : nodeTable->getVisibleIndexHolders(transaction)) {
+        if (!indexHolder->isLoaded()) {
             continue;
         }
-        auto* index = indexHolder.getIndex();
+        auto* index = indexHolder->getIndex();
         if (index->isPrimary()) {
             continue;
         }
@@ -1099,8 +1099,8 @@ void NodeBatchInsert::finalize(ExecutionContext* context) {
             // span chunks are reported before the transaction commits.
             sharedTarget.noIndexPKValidator->finalize();
         }
-        for (auto& index : sharedTarget.table->getIndexes()) {
-            index.finalize(clientContext);
+        for (const auto& indexHolder : sharedTarget.table->getVisibleIndexHolders(transaction)) {
+            indexHolder->finalize(clientContext);
         }
     }
     // When IGNORE_ERRORS (general or DUPLICATE_PK_ONLY) is active, duplicate-PK / erroneous rows
