@@ -22,6 +22,7 @@ add_library(lbug_storage
         shadow_file.cpp
         shadow_utils.cpp
         partition_storage_registry.cpp
+        storage_extension.cpp
         storage_manager.cpp
         unique_constraint_checker.cpp
         storage_utils.cpp

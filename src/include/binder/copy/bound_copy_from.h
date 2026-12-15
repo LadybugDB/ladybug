@@ -39,16 +39,20 @@ struct LBUG_API BoundCopyFromInfo {
     // Set when copying into a partitioned parent: the write is routed into the partition
     // subgraphs at runtime.
     std::optional<common::NodePartitionWriteInfo> partitionInfo;
+    // Attached database name when copying into an attached database; empty for native.
+    std::string dbName;
 
     BoundCopyFromInfo(std::string tableName, common::TableType tableType,
         std::unique_ptr<BoundBaseScanSource> source, std::shared_ptr<Expression> offset,
         expression_vector columnExprs, std::vector<common::ColumnEvaluateType> columnEvaluateTypes,
         std::unique_ptr<ExtraBoundCopyFromInfo> extraInfo, bool skipDuplicatePK = false,
-        std::optional<common::NodePartitionWriteInfo> partitionInfo = std::nullopt)
+        std::optional<common::NodePartitionWriteInfo> partitionInfo = std::nullopt,
+        std::string dbName = "")
         : tableName{std::move(tableName)}, tableType{tableType}, source{std::move(source)},
           offset{std::move(offset)}, columnExprs{std::move(columnExprs)},
           columnEvaluateTypes{std::move(columnEvaluateTypes)}, extraInfo{std::move(extraInfo)},
-          skipDuplicatePK{skipDuplicatePK}, partitionInfo{std::move(partitionInfo)} {}
+          skipDuplicatePK{skipDuplicatePK}, partitionInfo{std::move(partitionInfo)},
+          dbName{std::move(dbName)} {}
 
     EXPLICIT_COPY_DEFAULT_MOVE(BoundCopyFromInfo);
 
@@ -66,7 +70,8 @@ private:
     BoundCopyFromInfo(const BoundCopyFromInfo& other)
         : tableName{other.tableName}, tableType{other.tableType}, offset{other.offset},
           columnExprs{other.columnExprs}, columnEvaluateTypes{other.columnEvaluateTypes},
-          skipDuplicatePK{other.skipDuplicatePK}, partitionInfo{other.partitionInfo} {
+          skipDuplicatePK{other.skipDuplicatePK}, partitionInfo{other.partitionInfo},
+          dbName{other.dbName} {
         source = other.source ? other.source->copy() : nullptr;
         if (other.extraInfo) {
             extraInfo = other.extraInfo->copy();

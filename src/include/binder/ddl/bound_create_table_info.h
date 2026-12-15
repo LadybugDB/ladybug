@@ -40,14 +40,16 @@ struct BoundCreateTableInfo {
     std::unique_ptr<BoundExtraCreateCatalogEntryInfo> extraInfo;
     bool isInternal = false;
     bool hasParent = false;
+    std::string dbName;
 
     BoundCreateTableInfo() = default;
     BoundCreateTableInfo(catalog::CatalogEntryType type, std::string tableName,
         common::ConflictAction onConflict,
         std::unique_ptr<BoundExtraCreateCatalogEntryInfo> extraInfo, bool isInternal,
-        bool hasParent = false)
+        bool hasParent = false, std::string dbName = "")
         : type{type}, tableName{std::move(tableName)}, onConflict{onConflict},
-          extraInfo{std::move(extraInfo)}, isInternal{isInternal}, hasParent{hasParent} {}
+          extraInfo{std::move(extraInfo)}, isInternal{isInternal}, hasParent{hasParent},
+          dbName{std::move(dbName)} {}
     EXPLICIT_COPY_DEFAULT_MOVE(BoundCreateTableInfo);
 
     std::string toString() const;
@@ -56,7 +58,7 @@ private:
     BoundCreateTableInfo(const BoundCreateTableInfo& other)
         : type{other.type}, tableName{other.tableName}, onConflict{other.onConflict},
           extraInfo{other.extraInfo->copy()}, isInternal{other.isInternal},
-          hasParent{other.hasParent} {}
+          hasParent{other.hasParent}, dbName{other.dbName} {}
 };
 
 struct LBUG_API BoundExtraCreateTableInfo : BoundExtraCreateCatalogEntryInfo {

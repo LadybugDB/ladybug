@@ -19,10 +19,14 @@
 #include "common/string_utils.h"
 #include "extension/extension_manager.h"
 #include "function/function_collection.h"
+#include "main/attached_database.h"
 #include "main/client_context.h"
 #include "main/database_manager.h"
+#include "processor/operator/physical_operator.h"
 #include "storage/storage_version_info.h"
+#include "transaction/storage_transaction.h"
 #include "transaction/transaction.h"
+#include "transaction/transaction_context.h"
 #include <format>
 
 using namespace lbug::binder;
@@ -1128,6 +1132,99 @@ size_t Catalog::getTotalVersionChainNodes() const {
         total += graphs->getTotalVersionChainNodes();
     }
     return total;
+}
+StorageTransaction* Catalog::tryGetStorageTransaction(const Transaction* transaction) const {
+    if (attachedDatabase == nullptr || !attachedDatabase->hasStorageTransactionManager() ||
+        transaction == nullptr) {
+        return nullptr;
+    }
+    auto* clientContext = transaction->getClientContext();
+    if (clientContext == nullptr) {
+        return nullptr;
+    }
+    auto* txContext = TransactionContext::Get(*clientContext);
+    if (txContext == nullptr || !txContext->hasActiveTransaction()) {
+        return nullptr;
+    }
+    return &txContext->getOrBeginAttachedTransaction(*attachedDatabase);
+}
+
+StorageTransaction& Catalog::getStorageTransaction(const Transaction* transaction) const {
+    auto* tx = tryGetStorageTransaction(transaction);
+    if (tx == nullptr) {
+        throw RuntimeException(std::format("Cannot obtain storage transaction for database '{}'.",
+            attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+    }
+    return *tx;
+}
+
+CatalogEntry* Catalog::createTable(main::ClientContext& /*context*/,
+    StorageTransaction& /*transaction*/, const BoundCreateTableInfo& /*info*/) {
+    throw RuntimeException(std::format("CREATE TABLE is not supported by attached database '{}'.",
+        attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+}
+
+void Catalog::dropTable(main::ClientContext& /*context*/, StorageTransaction& /*transaction*/,
+    const parser::DropInfo& /*dropInfo*/) {
+    throw RuntimeException(std::format("DROP TABLE is not supported by attached database '{}'.",
+        attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+}
+
+void Catalog::alterTable(main::ClientContext& /*context*/, StorageTransaction& /*transaction*/,
+    const BoundAlterInfo& /*alterInfo*/) {
+    throw RuntimeException(std::format("ALTER TABLE is not supported by attached database '{}'.",
+        attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+}
+
+std::unique_ptr<processor::PhysicalOperator> Catalog::planScanNodeTable(
+    processor::PlanMapper& /*mapper*/, const planner::LogicalScanNodeTable& /*scan*/) {
+    throw RuntimeException(
+        std::format("Node table scan is not supported by attached database '{}'.",
+            attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+}
+
+std::unique_ptr<processor::PhysicalOperator> Catalog::planExtend(processor::PlanMapper& /*mapper*/,
+    const planner::LogicalExtend& /*extend*/,
+    std::unique_ptr<processor::PhysicalOperator> /*prevOperator*/) {
+    throw RuntimeException(
+        std::format("Relationship extend is not supported by attached database '{}'.",
+            attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+}
+
+std::unique_ptr<processor::PhysicalOperator> Catalog::planInsert(processor::PlanMapper& /*mapper*/,
+    const planner::LogicalInsert& /*insert*/,
+    std::unique_ptr<processor::PhysicalOperator> /*prevOperator*/) {
+    throw RuntimeException(
+        std::format("CREATE (INSERT) is not supported by attached database '{}'.",
+            attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+}
+
+std::unique_ptr<processor::PhysicalOperator> Catalog::planSetProperty(
+    processor::PlanMapper& /*mapper*/, const planner::LogicalSetProperty& /*setProperty*/,
+    std::unique_ptr<processor::PhysicalOperator> /*prevOperator*/) {
+    throw RuntimeException(std::format("SET is not supported by attached database '{}'.",
+        attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+}
+
+std::unique_ptr<processor::PhysicalOperator> Catalog::planDelete(processor::PlanMapper& /*mapper*/,
+    const planner::LogicalDelete& /*del*/,
+    std::unique_ptr<processor::PhysicalOperator> /*prevOperator*/) {
+    throw RuntimeException(std::format("DELETE is not supported by attached database '{}'.",
+        attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+}
+
+std::unique_ptr<processor::PhysicalOperator> Catalog::planMerge(processor::PlanMapper& /*mapper*/,
+    const planner::LogicalMerge& /*merge*/,
+    std::unique_ptr<processor::PhysicalOperator> /*prevOperator*/) {
+    throw RuntimeException(std::format("MERGE is not supported by attached database '{}'.",
+        attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
+}
+
+std::unique_ptr<processor::PhysicalOperator> Catalog::planCopyFrom(
+    processor::PlanMapper& /*mapper*/, const planner::LogicalCopyFrom& /*copyFrom*/,
+    std::unique_ptr<processor::PhysicalOperator> /*prevOperator*/) {
+    throw RuntimeException(std::format("COPY FROM is not supported by attached database '{}'.",
+        attachedDatabase != nullptr ? attachedDatabase->getDBName() : catalogName));
 }
 
 } // namespace catalog

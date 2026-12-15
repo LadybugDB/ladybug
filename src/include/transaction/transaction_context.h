@@ -1,14 +1,17 @@
 #pragma once
 
+#include <memory>
 #include <mutex>
 
+#include "storage_transaction.h"
 #include "transaction.h"
 
 namespace lbug {
 
 namespace main {
+class AttachedDatabase;
 class ClientContext;
-}
+} // namespace main
 
 namespace transaction {
 
@@ -53,6 +56,25 @@ public:
 
     void clearTransaction();
 
+    // Multi-database transaction coordination (DuckDB MetaTransaction-style):
+    // Lazily begins (or returns) the StorageTransaction for `db` in the active transaction.
+    StorageTransaction& getOrBeginAttachedTransaction(main::AttachedDatabase& db);
+    // Returns the active StorageTransaction for `db`, or nullptr if none has been started.
+    StorageTransaction* tryGetAttachedTransaction(main::AttachedDatabase& db) const;
+    // Returns true if the active transaction has an open StorageTransaction for `db`.
+    bool hasActiveAttachedTransaction(const main::AttachedDatabase& db) const;
+    // Marks the native database as modified in the active transaction, enforcing that
+    // a single transaction writes to at most one database.
+    void registerNativeDatabaseModify();
+    // Marks `db` as modified in the active transaction, validating write eligibility and
+    // single-modified-database semantics, lazily starting its StorageTransaction, and
+    // promoting it to read-write.
+    StorageTransaction& registerAttachedDatabaseModify(main::AttachedDatabase& db,
+        DatabaseModificationType modification);
+
+    bool isNativeDatabaseModified() const;
+    main::AttachedDatabase* getModifiedAttachedDatabase() const;
+
     static TransactionContext* Get(const main::ClientContext& context);
 
 private:
@@ -60,6 +82,8 @@ private:
     void beginManualTransaction(TransactionType transactionType);
 
 private:
+    struct AttachedTransactionState;
+
     std::mutex mtx;
     main::ClientContext& clientContext;
     // MANUAL implies activeTransaction != nullptr: beginManualTransaction sets the mode only after
@@ -67,6 +91,7 @@ private:
     // the invariant relies on a connection being used by one thread at a time.
     TransactionMode mode;
     Transaction* activeTransaction;
+    std::unique_ptr<AttachedTransactionState> attachedState;
 };
 
 } // namespace transaction

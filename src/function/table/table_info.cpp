@@ -174,8 +174,7 @@ static std::unique_ptr<TableFuncBindData> bindFunc(const main::ClientContext* co
     CatalogEntryType type = CatalogEntryType::DUMMY_ENTRY;
     auto transaction = transaction::Transaction::Get(*context);
     auto catalog = Catalog::Get(*context);
-    if (catalog->containsTable(transaction, tableName)) {
-        auto entry = catalog->getTableCatalogEntry(transaction, tableName);
+    auto populateFromEntry = [&](TableCatalogEntry* entry) {
         switch (entry->getType()) {
         case CatalogEntryType::NODE_TABLE_ENTRY: {
             columnNames.emplace_back("primary key");
@@ -189,18 +188,34 @@ static std::unique_ptr<TableFuncBindData> bindFunc(const main::ClientContext* co
             infos = getRelPropertyInfos(entry->ptrCast<RelGroupCatalogEntry>());
             type = CatalogEntryType::REL_GROUP_ENTRY;
         } break;
+        case CatalogEntryType::FOREIGN_TABLE_ENTRY: {
+            infos = getForeignPropertyInfos(entry);
+            type = CatalogEntryType::FOREIGN_TABLE_ENTRY;
+        } break;
         default:
             UNREACHABLE_CODE;
         }
+    };
+    auto splitName = common::StringUtils::split(tableName, ".");
+    if (splitName.size() >= 2) {
+        auto dbName = splitName[0];
+        auto tblName = splitName[1];
+        auto db = main::DatabaseManager::Get(*context)->getAttachedDatabase(dbName);
+        auto entry = db->getCatalog()->getTableCatalogEntry(transaction, tblName);
+        populateFromEntry(entry);
+    } else if (catalog->containsTable(transaction, tableName)) {
+        auto entry = catalog->getTableCatalogEntry(transaction, tableName);
+        populateFromEntry(entry);
     } else {
-        auto splitName = common::StringUtils::split(tableName, ".");
-        if (splitName.size() >= 2) {
-            auto dbName = splitName[0];
-            auto tblName = splitName[1];
-            auto db = main::DatabaseManager::Get(*context)->getAttachedDatabase(dbName);
-            auto entry = db->getCatalog()->getTableCatalogEntry(transaction, tblName);
-            infos = getForeignPropertyInfos(entry);
-            type = CatalogEntryType::FOREIGN_TABLE_ENTRY;
+        auto* dbManager = main::DatabaseManager::Get(*context);
+        if (dbManager->hasDefaultDatabase()) {
+            auto* db = dbManager->getAttachedDatabase(dbManager->getDefaultDatabase());
+            if (db != nullptr && db->ownsCatalog() &&
+                db->getCatalog()->containsTable(transaction, tableName)) {
+                populateFromEntry(db->getCatalog()->getTableCatalogEntry(transaction, tableName));
+            } else {
+                throw CatalogException(std::format("{} does not exist in catalog.", tableName));
+            }
         } else {
             throw CatalogException(std::format("{} does not exist in catalog.", tableName));
         }
