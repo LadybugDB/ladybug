@@ -73,6 +73,10 @@ public:
 private:
     bool scanSingleTuple(std::vector<common::ValueVector*> vectorsToRead) const;
 
+    // Drops the rows that SKIP still has to pass from the tuple just read. Returns false if that
+    // is all of them.
+    bool skipRowsOfResultVectors(const std::vector<common::ValueVector*>& vectorsToRead);
+
     void applyLimitOnResultVectors(std::vector<common::ValueVector*> vectorsToRead);
 
 private:
@@ -86,6 +90,9 @@ private:
     uint64_t endTuplesIdxToReadInMergedKeyBlock;
     std::vector<FactorizedTable*> payloadTables;
     uint64_t limitNumber;
+    uint64_t numRowsToSkip = 0;
+    // Its selection vector starts past the rows skipped in the last tuple read.
+    common::DataChunkState* partlySkippedState = nullptr;
 };
 
 } // namespace processor
