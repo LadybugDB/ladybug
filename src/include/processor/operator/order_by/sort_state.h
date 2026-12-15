@@ -86,7 +86,7 @@ private:
     std::unique_ptr<uint8_t*[]> tuplesToRead;
     std::unique_ptr<BlockPtrInfo> blockPtrInfo;
     MergedKeyBlocks* keyBlockToScan;
-    uint32_t nextTupleIdxToReadInMergedKeyBlock;
+    uint64_t nextTupleIdxToReadInMergedKeyBlock;
     uint64_t endTuplesIdxToReadInMergedKeyBlock;
     std::vector<FactorizedTable*> payloadTables;
     uint64_t limitNumber;

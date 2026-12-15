@@ -118,12 +118,13 @@ PayloadScanner::PayloadScanner(MergedKeyBlocks* keyBlockToScan,
         numRowsToSkip = skipNumber;
         skipNumber = 0;
     }
-    nextTupleIdxToReadInMergedKeyBlock = skipNumber == UINT64_MAX ? 0 : skipNumber;
+    const auto numTuples = this->keyBlockToScan->getNumTuples();
+    nextTupleIdxToReadInMergedKeyBlock =
+        skipNumber == UINT64_MAX ? 0 : std::min(skipNumber, numTuples);
     endTuplesIdxToReadInMergedKeyBlock =
         limitNumber == UINT64_MAX ?
-            this->keyBlockToScan->getNumTuples() :
-            std::min(nextTupleIdxToReadInMergedKeyBlock + numRowsToSkip + limitNumber,
-                this->keyBlockToScan->getNumTuples());
+            numTuples :
+            std::min(nextTupleIdxToReadInMergedKeyBlock + numRowsToSkip + limitNumber, numTuples);
     blockPtrInfo = std::make_unique<BlockPtrInfo>(nextTupleIdxToReadInMergedKeyBlock,
         endTuplesIdxToReadInMergedKeyBlock, this->keyBlockToScan);
 }
