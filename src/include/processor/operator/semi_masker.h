@@ -20,7 +20,9 @@ struct SemiMaskerLocalState {
         // offsets are 4 KB.
         static constexpr uint64_t BATCH_SIZE = 512;
 
-        explicit BufferedMask(std::unique_ptr<common::SemiMask> mask) : mask{std::move(mask)} {}
+        explicit BufferedMask(std::unique_ptr<common::SemiMask> ownMask)
+            : mask{ownMask.get()}, ownMask{std::move(ownMask)} {}
+        explicit BufferedMask(common::SemiMask* sharedMask) : mask{sharedMask} {}
 
         // Allocates the buffer; add() needs it. A thread may see no node of most tables of a
         // masker, so the buffer comes when its table does rather than with the mask.
@@ -45,7 +47,9 @@ struct SemiMaskerLocalState {
             numPending = 0;
         }
 
-        std::unique_ptr<common::SemiMask> mask;
+        // The thread's own mask, or one that the masker's threads share.
+        common::SemiMask* mask;
+        std::unique_ptr<common::SemiMask> ownMask;
         std::unique_ptr<common::offset_t[]> pending;
         uint64_t numPending = 0;
     };
@@ -83,14 +87,24 @@ public:
 
     void mergeToGlobal();
 
-    // Re-arm the state for another execution of a cached physical plan. Local states (and the
-    // masks they fill) are recreated by every worker thread via appendLocalState(); keeping
+    // Re-arm the state for another execution of a cached physical plan. Local states and the
+    // masks they fill, the shared ones included, are recreated via appendLocalState(); keeping
     // entries from a previous execution would re-merge that execution's node offsets into the
     // global masks.
-    void resetForReuse() { localInfos.clear(); }
+    void resetForReuse() {
+        localInfos.clear();
+        sharedMasks.clear();
+    }
 
 private:
+    // The mask of a table that the masker's threads all add to. The caller holds `mtx`, or is
+    // the only thread left.
+    common::SemiMask* getSharedMask(common::table_id_t tableID);
+
     common::table_id_map_t<std::vector<common::SemiMask*>> masksPerTable;
+    // A table whose mask class takes nodes from several threads at once has one mask here in
+    // place of a mask per thread.
+    common::table_id_map_t<std::unique_ptr<common::SemiMask>> sharedMasks;
     std::vector<std::shared_ptr<SemiMaskerLocalState>> localInfos;
     std::mutex mtx;
 };

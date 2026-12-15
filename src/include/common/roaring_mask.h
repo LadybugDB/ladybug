@@ -6,7 +6,8 @@
 namespace lbug {
 namespace common {
 
-// The mask of a table whose offsets fit 32 bits; SemiMaskUtil::createMask picks the class.
+// The mask of a table too large for BitmapSemiMask whose offsets fit 32 bits;
+// SemiMaskUtil::createMask picks the class.
 class Roaring32BitmapSemiMask final : public SemiMask {
 public:
     explicit Roaring32BitmapSemiMask(offset_t maxOffset)
