@@ -24,6 +24,7 @@
 #include "storage/unique_constraint_checker.h"
 #include "storage/wal/local_wal.h"
 #include "transaction/transaction.h"
+#include "transaction/transaction_context.h"
 #include "transaction/transaction_manager.h"
 #include <format>
 
@@ -50,6 +51,25 @@ bool isSecondaryArtIndex(const Index& index) {
 // conflict check, because a rollback restores it from its undo log.
 bool updatesAfterTableWrite(const Index& index) {
     return index.getIndexInfo().indexType == "HNSW" || isSecondaryArtIndex(index);
+}
+
+// Indexes with needCommitInsert() == false (e.g. FTSIndex) normally run insert() directly during
+// NodeTable::insert(), where newly inserted rows carry disjoint uncommitted offsets
+// (>= MAX_NUM_ROWS_IN_TABLE). In auto-commit and WAL recovery no query can observe the index before
+// commit, so deferring insert() to NodeTable::commit() lets the index see only final committed
+// offsets. In manual transactions we still run insert() eagerly so in-transaction queries see the
+// uncommitted row, then delete the temporary local-offset entry and re-insert at the committed
+// offset during NodeTable::commit().
+bool shouldDeferDirectInsertIndex(const Transaction* transaction) {
+    if (transaction == nullptr) {
+        return false;
+    }
+    if (transaction->isRecovery()) {
+        return true;
+    }
+    auto* context = transaction->getClientContext();
+    return context != nullptr &&
+           transaction::TransactionContext::Get(*context)->isAutoTransaction();
 }
 } // namespace
 
@@ -126,6 +146,59 @@ std::unique_ptr<NodeTableScanState> IndexScanHelper::initScanState(const Transac
 }
 
 namespace {
+
+struct UncommittedDirectIndexCommitter final : IndexScanHelper {
+    UncommittedDirectIndexCommitter(row_idx_t startNodeOffset, row_idx_t localStartOffset,
+        bool deleteLocalFirst, NodeTable* table, Index* index, visible_func isVisible)
+        : IndexScanHelper(table, index), startNodeOffset(startNodeOffset),
+          localStartOffset(localStartOffset), deleteLocalFirst(deleteLocalFirst),
+          nodeIDVector(LogicalType::INTERNAL_ID()), localNodeIDVector(LogicalType::INTERNAL_ID()),
+          isVisible(std::move(isVisible)) {}
+
+    std::unique_ptr<NodeTableScanState> initScanState(const Transaction* transaction,
+        DataChunk& dataChunk) override {
+        auto scanState = IndexScanHelper::initScanState(transaction, dataChunk);
+        nodeIDVector.setState(dataChunk.state);
+        localNodeIDVector.setState(dataChunk.state);
+        scanState->source = TableScanSource::UNCOMMITTED;
+        return scanState;
+    }
+
+    bool processScanOutput(main::ClientContext* context, NodeGroupScanResult scanResult,
+        const std::vector<ValueVector*>& scannedVectors) override {
+        if (scanResult == NODE_GROUP_SCAN_EMPTY_RESULT) {
+            return false;
+        }
+        auto* transaction = transaction::Transaction::Get(*context);
+        for (auto i = 0u; i < scanResult.numRows; i++) {
+            nodeIDVector.setValue(i, nodeID_t{startNodeOffset + i, table->getTableID()});
+            localNodeIDVector.setValue(i, nodeID_t{localStartOffset + i, table->getTableID()});
+        }
+        if (deleteLocalFirst) {
+            if (!deleteState) {
+                deleteState =
+                    index->initDeleteState(transaction, MemoryManager::Get(*context), isVisible);
+            }
+            index->delete_(transaction, localNodeIDVector, *deleteState);
+        }
+        if (!insertState) {
+            insertState = index->initInsertState(context, isVisible);
+        }
+        index->insert(transaction, nodeIDVector, scannedVectors, *insertState);
+        startNodeOffset += scanResult.numRows;
+        localStartOffset += scanResult.numRows;
+        return true;
+    }
+
+    row_idx_t startNodeOffset;
+    row_idx_t localStartOffset;
+    bool deleteLocalFirst;
+    ValueVector nodeIDVector;
+    ValueVector localNodeIDVector;
+    visible_func isVisible;
+    std::unique_ptr<Index::InsertState> insertState;
+    std::unique_ptr<Index::DeleteState> deleteState;
+};
 
 struct UncommittedIndexInserter final : IndexScanHelper {
     UncommittedIndexInserter(row_idx_t startNodeOffset, NodeTable* table, Index* index,
@@ -571,6 +644,7 @@ void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) 
     UniqueConstraintChecker::recordInsert(transaction->getClientContext(), this,
         nodeInsertState.propertyVectors, nullptr, nullptr);
     // The local table appended the property vectors as its columns, in order.
+    const bool deferDirectInsert = shouldDeferDirectInsertIndex(transaction);
     for (auto i = 0u; i < indexes.size(); i++) {
         // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
         // and index->insert() would segfault. Such a holder has no catalog entry, so no
@@ -579,6 +653,9 @@ void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) 
             continue;
         }
         auto index = indexes[i].getIndex();
+        if (deferDirectInsert && !index->needCommitInsert()) {
+            continue;
+        }
         std::vector<ValueVector*> indexedPropertyVectors;
         for (const auto columnID : index->getIndexInfo().columnIDs) {
             indexedPropertyVectors.push_back(
@@ -737,6 +814,7 @@ bool NodeTable::tryUpdate(Transaction* transaction, TableUpdateState& updateStat
     // A secondary ART index takes the transaction's own rows only at commit; lookups read them
     // from the local table until then.
     const auto skipArt = transaction->isUnCommitted(*this, nodeOffset);
+    const bool skipDeferredDirectIndex = skipArt && shouldDeferDirectInsertIndex(transaction);
     // Indexes that need to read the OLD value from the node table (e.g. FTS re-tokenizing the
     // document being deleted) must be updated before the row is written.
     for (auto i = 0u; i < indexes.size(); i++) {
@@ -745,7 +823,8 @@ bool NodeTable::tryUpdate(Transaction* transaction, TableUpdateState& updateStat
             continue;
         }
         auto index = indexes[i].getIndex();
-        if (!nodeUpdateState.needToUpdateIndex(i) || updatesAfterTableWrite(*index)) {
+        if (!nodeUpdateState.needToUpdateIndex(i) || updatesAfterTableWrite(*index) ||
+            (skipDeferredDirectIndex && !index->needCommitInsert())) {
             continue;
         }
         index->update(transaction, nodeUpdateState.nodeIDVector, nodeUpdateState.propertyVector,
@@ -806,12 +885,16 @@ bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState)
             transaction->getClientContext(), this, nodeOffset, nodeDeleteState.constraintHelper);
     }
     const auto skipArt = transaction->isUnCommitted(*this, nodeOffset);
+    const bool skipDeferredDirectIndex = skipArt && shouldDeferDirectInsertIndex(transaction);
     // Secondary ART indexes change after the table write, as in update().
     auto deleteFromIndexes = [&](bool secondaryArt) {
         for (auto& index : indexes) {
             // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
             // and delete_() would segfault. See insert().
             if (!index.isLoaded() || isSecondaryArtIndex(*index.getIndex()) != secondaryArt) {
+                continue;
+            }
+            if (skipDeferredDirectIndex && !index.needCommitInsert()) {
                 continue;
             }
             auto indexDeleteState = index.getIndex()->initDeleteState(transaction, memoryManager,
@@ -855,9 +938,21 @@ void NodeTable::addColumn(Transaction* transaction, TableAddColumnState& addColu
     auto& definition = addColumnState.propertyDefinition;
     auto column = ColumnFactory::createColumn(definition.getName(), definition.getType().copy(),
         pageAllocator.getDataFH(), memoryManager, shadowFile, enableCompression);
+    column_id_t newColID = INVALID_COLUMN_ID;
     {
         std::unique_lock schemaLck{schemaMtx};
+        newColID = static_cast<column_id_t>(columns.size());
         columns.push_back(std::move(column));
+    }
+    nodeGroups->addColumn(addColumnState, &pageAllocator);
+    if (addColumnState.columnID < newColID) {
+        // A prior rolled-back ADD left an inactive storage column at addColumnState.columnID
+        // that no committed transaction can reference. Move the freshly populated column into
+        // that catalog slot on both committed and local storage so catalog ID == storage slot
+        // everywhere (reads, updates, stats, commits, and checkpoints).
+        nodeGroups->swapColumns(addColumnState.columnID, newColID);
+        std::unique_lock schemaLck{schemaMtx};
+        std::swap(columns[addColumnState.columnID], columns[newColID]);
     }
     LocalTable* localTable = nullptr;
     if (transaction->getLocalStorage()) {
@@ -866,7 +961,6 @@ void NodeTable::addColumn(Transaction* transaction, TableAddColumnState& addColu
     if (localTable) {
         localTable->addColumn(addColumnState);
     }
-    nodeGroups->addColumn(addColumnState, &pageAllocator);
     setHasChanges();
 }
 
@@ -960,6 +1054,11 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
             continue;
         }
         if (!index.needCommitInsert()) {
+            const bool deleteLocalFirst = !shouldDeferDirectInsertIndex(transaction);
+            UncommittedDirectIndexCommitter directCommitter{startNodeOffset,
+                localNodeTable.getStartOffset(), deleteLocalFirst, this, index.getIndex(),
+                getVisibleFunc(transaction)};
+            scanIndexColumns(context, directCommitter, localNodeTable.getNodeGroups());
             continue;
         }
         UncommittedIndexInserter indexInserter{startNodeOffset, this, index.getIndex(),
@@ -2117,6 +2216,15 @@ std::optional<Index*> NodeTable::getIndex(const std::string& name) const {
         }
     }
     return std::nullopt;
+}
+
+bool NodeTable::hasLoadedDirectInsertIndex() const {
+    for (const auto& index : indexes) {
+        if (index.isLoaded() && !index.needCommitInsert()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void NodeTable::serialize(Serializer& serializer) const {

@@ -254,6 +254,7 @@ public:
     std::optional<std::reference_wrapper<IndexHolder>> getIndexHolder(const std::string& name);
     std::optional<Index*> getIndex(const std::string& name) const;
     std::vector<IndexHolder>& getIndexes() { return indexes; }
+    bool hasLoadedDirectInsertIndex() const;
 
     common::column_id_t getNumColumns() const {
         std::shared_lock lck{schemaMtx};

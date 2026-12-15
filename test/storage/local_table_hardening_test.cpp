@@ -258,6 +258,32 @@ TEST_F(LocalTableHardeningTest,
         conn->query("MATCH (a:N {id: 1}), (b:N {id: 2}) CREATE (a)-[:R]->(b);")->isSuccess());
 }
 
+TEST_F(LocalTableHardeningTest, AddColumnAfterRolledBackDifferentTypeAddMatchesCommittedAndLocal) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE T(id INT64 PRIMARY KEY, b INT64);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:T {id: 1, b: 10});")->isSuccess());
+
+    // Rolled-back ADD leaves an inactive STRING storage column behind at catalog ID 2.
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("ALTER TABLE T ADD e STRING DEFAULT 'rolled_back';")->isSuccess());
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+
+    // Subsequent ADD of a different type (INT64) reuses catalog ID 2 while local rows already
+    // exist. Both committed and local storage must align catalog ID 2 to the fresh INT64 column.
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:T {id: 2, b: 20});")->isSuccess());
+    ASSERT_TRUE(conn->query("ALTER TABLE T ADD z INT64 DEFAULT 9;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:T {id: 3, b: 30, z: 11});")->isSuccess());
+    EXPECT_EQ(queryRows(*conn, "MATCH (t:T) RETURN t.id, t.z ORDER BY t.id;"),
+        (std::vector<std::string>{"1|9", "2|9", "3|11"}));
+    ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+
+    EXPECT_EQ(queryRows(*conn, "MATCH (t:T) RETURN t.id, t.z ORDER BY t.id;"),
+        (std::vector<std::string>{"1|9", "2|9", "3|11"}));
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    EXPECT_EQ(queryRows(*conn, "MATCH (t:T) RETURN t.id, t.z ORDER BY t.id;"),
+        (std::vector<std::string>{"1|9", "2|9", "3|11"}));
+}
+
 TEST(LocalTableHardeningWalTest, WalReplayPreservesMultiWriterNodeRelEndpoints) {
     const auto tmpDir =
         std::filesystem::temp_directory_path() / "lbug_local_table_hardening_wal_test";
