@@ -31,6 +31,10 @@ class StorageTransactionManager;
 // Base class for transactions owned by a storage extension's AttachedDatabase.
 // Analogous to DuckDB's Transaction base class: each attached database manages
 // its own isolation, snapshot pinning, staging of uncommitted writes, and commit/rollback.
+// Extension callbacks (e.g. StorageTransactionManager::startTransaction/commitTransaction/
+// rollbackTransaction and StorageTransaction hooks) run without the coordinator's internal
+// mutex held and must not assume that lock is held; re-entering the
+// TransactionContext/StorageTransaction::get/tryGet APIs is allowed.
 class LBUG_API StorageTransaction {
 public:
     StorageTransaction(StorageTransactionManager& manager, main::ClientContext& clientContext)
@@ -68,7 +72,8 @@ protected:
 };
 
 // Base class for transaction managers owned by a storage extension's AttachedDatabase.
-// Analogous to DuckDB's TransactionManager base class.
+// Analogous to DuckDB's TransactionManager base class. Callbacks are invoked without the
+// coordinator's internal mutex held and may re-enter StorageTransaction::get/tryGet.
 class LBUG_API StorageTransactionManager {
 public:
     explicit StorageTransactionManager(main::AttachedDatabase& db) : db{db} {}

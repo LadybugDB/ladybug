@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -57,6 +59,18 @@ public:
     bool isReadOnly() const { return readOnly; }
     void setReadOnly(bool readOnly_) { readOnly = readOnly_; }
 
+    // Tracks open StorageTransactions held by any connection's TransactionContext so that
+    // DETACH cannot destroy this database while another connection can still reach it.
+    void acquireActiveTransaction() {
+        activeTransactionCount.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void releaseActiveTransaction() {
+        activeTransactionCount.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    bool hasActiveTransactions() const {
+        return activeTransactionCount.load(std::memory_order_acquire) > 0;
+    }
+
     // True when this attached database owns its own graph catalog (node/rel tables,
     // transactions, and/or DML) directly instead of injecting shadow entries into the
     // main catalog. Defaults to true when a StorageTransactionManager is attached.
@@ -91,6 +105,7 @@ protected:
     // Appended at the end for extension ABI safety.
     std::unique_ptr<transaction::StorageTransactionManager> storageTransactionManager;
     bool readOnly = true;
+    std::atomic<size_t> activeTransactionCount{0};
 };
 
 class AttachedLbugDatabase final : public AttachedDatabase {
