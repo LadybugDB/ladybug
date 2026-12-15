@@ -65,8 +65,9 @@ void WALReplayer::replayDropCatalogEntryRecord(const WALRecord& walRecord) const
             if (storageManager->containsTable(tableID) &&
                 storageManager->getTable(tableID)->getTableType() == common::TableType::NODE) {
                 auto* nodeTable = storageManager->getTable(tableID)->ptrCast<storage::NodeTable>();
-                if (nodeTable->getIndexHolder(droppedIndexEntry->getIndexName()).has_value()) {
-                    nodeTable->dropIndex(droppedIndexEntry->getIndexName());
+                if (nodeTable->getIndexHolder(transaction, droppedIndexEntry->getIndexName())
+                        .has_value()) {
+                    nodeTable->dropIndex(transaction, droppedIndexEntry->getIndexName());
                 }
             }
         }

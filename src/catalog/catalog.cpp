@@ -1048,5 +1048,87 @@ void Catalog::deserialize(Deserializer& deSer, bool hasGraphs) {
     }
 }
 
+size_t Catalog::pruneObsoleteVersions(common::transaction_t horizon) {
+    size_t pruned = 0;
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        if (tables) {
+            pruned += tables->pruneObsoleteVersions(horizon);
+        }
+    }
+    if (sequences) {
+        pruned += sequences->pruneObsoleteVersions(horizon);
+    }
+    if (functions) {
+        pruned += functions->pruneObsoleteVersions(horizon);
+    }
+    if (types) {
+        pruned += types->pruneObsoleteVersions(horizon);
+    }
+    if (indexes) {
+        pruned += indexes->pruneObsoleteVersions(horizon);
+    }
+    if (constraints) {
+        pruned += constraints->pruneObsoleteVersions(horizon);
+    }
+    if (macros) {
+        pruned += macros->pruneObsoleteVersions(horizon);
+    }
+    if (internalTables) {
+        pruned += internalTables->pruneObsoleteVersions(horizon);
+    }
+    if (internalSequences) {
+        pruned += internalSequences->pruneObsoleteVersions(horizon);
+    }
+    if (internalFunctions) {
+        pruned += internalFunctions->pruneObsoleteVersions(horizon);
+    }
+    if (graphs) {
+        pruned += graphs->pruneObsoleteVersions(horizon);
+    }
+    return pruned;
+}
+
+size_t Catalog::getTotalVersionChainNodes() const {
+    size_t total = 0;
+    {
+        std::shared_lock tablesLck{tablesSwapMtx};
+        if (tables) {
+            total += tables->getTotalVersionChainNodes();
+        }
+    }
+    if (sequences) {
+        total += sequences->getTotalVersionChainNodes();
+    }
+    if (functions) {
+        total += functions->getTotalVersionChainNodes();
+    }
+    if (types) {
+        total += types->getTotalVersionChainNodes();
+    }
+    if (indexes) {
+        total += indexes->getTotalVersionChainNodes();
+    }
+    if (constraints) {
+        total += constraints->getTotalVersionChainNodes();
+    }
+    if (macros) {
+        total += macros->getTotalVersionChainNodes();
+    }
+    if (internalTables) {
+        total += internalTables->getTotalVersionChainNodes();
+    }
+    if (internalSequences) {
+        total += internalSequences->getTotalVersionChainNodes();
+    }
+    if (internalFunctions) {
+        total += internalFunctions->getTotalVersionChainNodes();
+    }
+    if (graphs) {
+        total += graphs->getTotalVersionChainNodes();
+    }
+    return total;
+}
+
 } // namespace catalog
 } // namespace lbug

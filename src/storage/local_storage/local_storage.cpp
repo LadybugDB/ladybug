@@ -266,55 +266,15 @@ void LocalStorage::retainOptimisticAllocations(StorageManager* sm, const NodeGro
     nodeGroup.reclaimStorage(retainer);
 }
 
-LocalConstraintDelta::LocalConstraintDelta() = default;
-LocalConstraintDelta::~LocalConstraintDelta() = default;
-LocalConstraintDelta::LocalConstraintDelta(LocalConstraintDelta&&) noexcept = default;
-LocalConstraintDelta& LocalConstraintDelta::operator=(LocalConstraintDelta&&) noexcept = default;
-
-static std::string keyBytesToString(const std::vector<uint8_t>& key) {
-    return std::string(reinterpret_cast<const char*>(key.data()), key.size());
-}
-
-static std::vector<uint8_t> stringToKeyBytes(const std::string& key) {
-    return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(key.data()),
-        reinterpret_cast<const uint8_t*>(key.data()) + key.size());
-}
-
-ArtPrimaryKeyIndex* LocalStorage::getEffectiveConstraintIndex(StorageManager* sm,
-    common::oid_t constraintOID) const {
-    {
-        std::lock_guard lck{constraintMtx};
-        const LocalConstraintKey mapKey{sm, constraintOID};
-        if (pendingDroppedConstraints.contains(mapKey)) {
-            return nullptr;
-        }
-        if (const auto it = pendingConstraintIndexes.find(mapKey);
-            it != pendingConstraintIndexes.end()) {
-            return it->second.get();
-        }
-    }
-    return sm != nullptr ? sm->getConstraintIndex(constraintOID) : nullptr;
-}
-
-bool LocalStorage::constraintKeyExistsInDelta(StorageManager* sm, common::oid_t constraintOID,
-    const std::vector<uint8_t>& key, bool& deletedInTxn) const {
-    deletedInTxn = false;
+LocalIndexLookupState LocalStorage::lookupConstraintDelta(StorageManager* sm,
+    common::oid_t constraintOID, const std::vector<uint8_t>& key) const {
     std::lock_guard lck{constraintMtx};
     const LocalConstraintKey mapKey{sm, constraintOID};
     const auto it = constraintDeltas.find(mapKey);
     if (it == constraintDeltas.end()) {
-        return false;
+        return LocalIndexLookupState::KEY_NOT_EXIST;
     }
-    const auto& delta = it->second;
-    const auto keyStr = keyBytesToString(key);
-    if (delta.insertedKeys.contains(keyStr)) {
-        return true;
-    }
-    if (delta.bulkInsertedKeys && delta.bulkInsertedKeys->containsKey(key)) {
-        return true;
-    }
-    deletedInTxn = delta.deletedCommittedKeys.contains(keyStr);
-    return false;
+    return it->second.lookup(key);
 }
 
 bool LocalStorage::checkAndRecordConstraintKey(StorageManager* sm, common::oid_t constraintOID,
@@ -323,40 +283,8 @@ bool LocalStorage::checkAndRecordConstraintKey(StorageManager* sm, common::oid_t
     std::lock_guard lck{constraintMtx};
     const LocalConstraintKey mapKey{sm, constraintOID};
     auto& delta = constraintDeltas[mapKey];
-    if (delta.constraintName.empty()) {
-        delta.constraintName = constraintName;
-    }
-    const auto keyStr = keyBytesToString(key);
-    if (delta.insertedKeys.contains(keyStr)) {
-        return false;
-    }
-    if (delta.bulkInsertedKeys && delta.bulkInsertedKeys->containsKey(key)) {
-        return false;
-    }
-    if (!delta.deletedCommittedKeys.contains(keyStr) && committedIndex != nullptr) {
-        // Capture the committed index's version BEFORE containsKey so any concurrent commit that
-        // overlaps this lookup advances the version and triggers a full commit-time recheck.
-        const auto observedVersion = committedIndex->getCommitVersion();
-        if (committedIndex->containsKey(key)) {
-            return false;
-        }
-        if (delta.insertedKeys.empty() && !delta.bulkInsertedKeys &&
-            !delta.hasBaseCommittedVersion) {
-            delta.baseCommittedVersion = observedVersion;
-            delta.hasBaseCommittedVersion = true;
-        } else if (delta.hasBaseCommittedVersion && delta.baseCommittedVersion != observedVersion) {
-            delta.hasBaseCommittedVersion = false;
-        }
-    }
-    if (isBulk) {
-        if (!delta.bulkInsertedKeys) {
-            delta.bulkInsertedKeys =
-                ArtPrimaryKeyIndex::createUniqueConstraintIndex(constraintName, INVALID_TABLE_ID);
-        }
-        return delta.bulkInsertedKeys->insertUniqueKey(key);
-    }
-    delta.insertedKeys.insert(keyStr);
-    return true;
+    delta.setName(constraintName);
+    return delta.checkAndRecord(committedIndex, key, isBulk);
 }
 
 void LocalStorage::recordCommittedNodeStartOffset(const std::string& ownerCatalogName,
@@ -383,16 +311,8 @@ void LocalStorage::recordConstraintInsert(StorageManager* sm, common::oid_t cons
     std::lock_guard lck{constraintMtx};
     const LocalConstraintKey mapKey{sm, constraintOID};
     auto& delta = constraintDeltas[mapKey];
-    if (delta.constraintName.empty()) {
-        delta.constraintName = constraintName;
-    }
-    // Separate check+record paths always re-verify insertedKeys at commit under the commit lock.
-    delta.hasBaseCommittedVersion = false;
-    auto keyStr = keyBytesToString(key);
-    if (!endpointPatches.empty()) {
-        delta.uncommittedEndpointPatches[keyStr] = std::move(endpointPatches);
-    }
-    delta.insertedKeys.insert(std::move(keyStr));
+    delta.setName(constraintName);
+    delta.recordInsert(key, std::move(endpointPatches));
 }
 
 void LocalStorage::recordConstraintDelete(StorageManager* sm, common::oid_t constraintOID,
@@ -401,49 +321,13 @@ void LocalStorage::recordConstraintDelete(StorageManager* sm, common::oid_t cons
     std::lock_guard lck{constraintMtx};
     const LocalConstraintKey mapKey{sm, constraintOID};
     auto& delta = constraintDeltas[mapKey];
-    if (delta.constraintName.empty()) {
-        delta.constraintName = constraintName;
-    }
-    auto keyStr = keyBytesToString(key);
-    if (delta.insertedKeys.erase(keyStr) > 0) {
-        delta.uncommittedEndpointPatches.erase(keyStr);
-        return;
-    }
-    if (delta.bulkInsertedKeys && delta.bulkInsertedKeys->eraseUniqueKey(key)) {
-        return;
-    }
-    // Only record a committed-key delete when the key actually exists in the committed index;
-    // never turn an unknown/unrecorded key into a delete of another row's committed key.
-    if (committedIndex != nullptr && committedIndex->containsKey(key)) {
-        delta.deletedCommittedKeys.insert(std::move(keyStr));
-    }
+    delta.setName(constraintName);
+    delta.recordDelete(committedIndex, key);
 }
 
-void LocalStorage::stageCreatedConstraintIndex(StorageManager* sm, common::oid_t constraintOID,
-    std::unique_ptr<ArtPrimaryKeyIndex> index) {
+void LocalStorage::clearConstraintDelta(StorageManager* sm, common::oid_t constraintOID) {
     std::lock_guard lck{constraintMtx};
-    const LocalConstraintKey mapKey{sm, constraintOID};
-    pendingDroppedConstraints.erase(mapKey);
-    pendingConstraintIndexes[mapKey] = std::move(index);
-}
-
-void LocalStorage::stageDroppedConstraintIndex(StorageManager* sm, common::oid_t constraintOID) {
-    std::lock_guard lck{constraintMtx};
-    const LocalConstraintKey mapKey{sm, constraintOID};
-    constraintDeltas.erase(mapKey);
-    const bool hadStaged = pendingConstraintIndexes.erase(mapKey) > 0;
-    if (!hadStaged || (sm != nullptr && sm->getConstraintIndex(constraintOID) != nullptr)) {
-        pendingDroppedConstraints.insert(mapKey);
-    }
-}
-
-void LocalStorage::stageReplacedConstraintIndex(StorageManager* sm, common::oid_t constraintOID,
-    std::unique_ptr<ArtPrimaryKeyIndex> newIndex) {
-    std::lock_guard lck{constraintMtx};
-    const LocalConstraintKey mapKey{sm, constraintOID};
-    constraintDeltas.erase(mapKey);
-    pendingDroppedConstraints.erase(mapKey);
-    pendingConstraintIndexes[mapKey] = std::move(newIndex);
+    constraintDeltas.erase(LocalConstraintKey{sm, constraintOID});
 }
 
 void LocalStorage::validateConstraintDeltasBeforeCommit() const {
@@ -453,121 +337,36 @@ void LocalStorage::validateConstraintDeltasBeforeCommit() const {
     }
     std::lock_guard lck{constraintMtx};
     for (const auto& [key, delta] : constraintDeltas) {
-        if (pendingDroppedConstraints.contains(key)) {
-            continue;
-        }
-        ArtPrimaryKeyIndex* targetIndex = nullptr;
-        if (const auto it = pendingConstraintIndexes.find(key);
-            it != pendingConstraintIndexes.end()) {
-            targetIndex = it->second.get();
-        } else {
-            targetIndex = key.storageManager->getConstraintIndex(key.constraintOID);
-        }
+        auto targetIndex = key.storageManager->getConstraintIndexShared(key.constraintOID);
         if (targetIndex == nullptr) {
             throw common::CatalogException(
                 std::format("Write-write conflict on constraint {}: it was dropped by another "
                             "transaction.",
-                    delta.constraintName));
+                    delta.getName()));
         }
-        // Materialize touched disk-backed indexes during validation (before table data is
-        // published) so applyConstraintDeltasOnCommit performs pure in-memory mutations with no
-        // disk I/O.
-        targetIndex->ensureMaterialized();
-        if (delta.hasBaseCommittedVersion &&
-            targetIndex->getCommitVersion() == delta.baseCommittedVersion) {
-            continue;
-        }
-        for (const auto& kStr : delta.insertedKeys) {
-            if (delta.deletedCommittedKeys.contains(kStr)) {
-                continue;
-            }
-            if (targetIndex->containsKey(stringToKeyBytes(kStr))) {
-                throw common::RuntimeException(std::format(
-                    "Unique constraint {} violated: duplicate key.", delta.constraintName));
-            }
-        }
-        if (delta.bulkInsertedKeys && !targetIndex->isEmpty()) {
-            delta.bulkInsertedKeys->forEachKey([&](const std::vector<uint8_t>& kBytes) {
-                if (delta.deletedCommittedKeys.contains(keyBytesToString(kBytes))) {
-                    return;
-                }
-                if (targetIndex->containsKey(kBytes)) {
-                    throw common::RuntimeException(std::format(
-                        "Unique constraint {} violated: duplicate key.", delta.constraintName));
-                }
-            });
-        }
+        delta.validateAgainst(*targetIndex);
     }
 }
 
 void LocalStorage::applyConstraintDeltasOnCommit() {
     std::lock_guard lck{constraintMtx};
-    for (const auto& key : pendingDroppedConstraints) {
-        key.storageManager->removeConstraintIndex(key.constraintOID);
-    }
-    for (auto& [key, index] : pendingConstraintIndexes) {
-        if (index != nullptr) {
-            key.storageManager->addConstraintIndex(key.constraintOID, std::move(index));
-        }
-    }
+    auto remapFn = [this](const std::string& ownerCatalogName, common::table_id_t tableID,
+                       common::offset_t localOffset) {
+        return remapCommittedNodeOffset(ownerCatalogName, tableID, localOffset);
+    };
     for (auto& [key, delta] : constraintDeltas) {
-        if (pendingDroppedConstraints.contains(key)) {
-            continue;
-        }
-        auto* committedIndex = key.storageManager->getConstraintIndex(key.constraintOID);
+        auto committedIndex = key.storageManager->getConstraintIndexShared(key.constraintOID);
         if (committedIndex == nullptr) {
             continue;
         }
-        bool mutated = false;
-        for (const auto& kStr : delta.deletedCommittedKeys) {
-            committedIndex->eraseUniqueKey(stringToKeyBytes(kStr));
-            mutated = true;
-        }
-        for (const auto& kStr : delta.insertedKeys) {
-            auto keyBytes = stringToKeyBytes(kStr);
-            if (const auto patchIt = delta.uncommittedEndpointPatches.find(kStr);
-                patchIt != delta.uncommittedEndpointPatches.end()) {
-                for (const auto& patch : patchIt->second) {
-                    DASSERT(patch.offsetBytePos + sizeof(offset_t) <= keyBytes.size());
-                    offset_t localOffset = 0;
-                    for (size_t b = 0; b < sizeof(offset_t); ++b) {
-                        localOffset = (localOffset << 8) | keyBytes[patch.offsetBytePos + b];
-                    }
-                    const auto committedOffset = remapCommittedNodeOffset(patch.ownerCatalogName,
-                        patch.nodeTableID, localOffset);
-                    for (size_t b = 0; b < sizeof(offset_t); ++b) {
-                        keyBytes[patch.offsetBytePos + b] = static_cast<uint8_t>(
-                            committedOffset >> ((sizeof(offset_t) - 1 - b) * 8));
-                    }
-                }
-            }
-            committedIndex->insertUniqueKey(keyBytes);
-            mutated = true;
-        }
-        if (delta.bulkInsertedKeys) {
-            if (committedIndex->isEmpty()) {
-                committedIndex->stealTreeFrom(*delta.bulkInsertedKeys);
-            } else {
-                delta.bulkInsertedKeys->forEachKey([&](const std::vector<uint8_t>& kBytes) {
-                    committedIndex->insertUniqueKey(kBytes);
-                });
-            }
-            mutated = true;
-        }
-        if (mutated) {
-            committedIndex->bumpCommitVersion();
-        }
+        delta.applyTo(*committedIndex, remapFn);
     }
     constraintDeltas.clear();
-    pendingConstraintIndexes.clear();
-    pendingDroppedConstraints.clear();
 }
 
 void LocalStorage::rollbackConstraintChanges() {
     std::lock_guard lck{constraintMtx};
     constraintDeltas.clear();
-    pendingConstraintIndexes.clear();
-    pendingDroppedConstraints.clear();
 }
 
 void LocalStorage::commit() {
@@ -607,7 +406,7 @@ void LocalStorage::commit() {
     for (auto& [key, localTable] : tables) {
         if (localTable->getTableType() == TableType::NODE && localTable->getNumTotalRows() > 0 &&
             dynamic_cast_checked<const NodeTable&>(localTable->getTable())
-                .hasLoadedDirectInsertIndex()) {
+                .hasLoadedDirectInsertIndex(transaction)) {
             directIndexNodeKeys.push_back(key);
         }
     }

@@ -332,6 +332,9 @@ public:
     // no default: a caller that reads a `graphs` set from such a file parses stale bytes.
     void deserialize(common::Deserializer& deSer, bool hasGraphs);
 
+    size_t pruneObsoleteVersions(common::transaction_t horizon);
+    size_t getTotalVersionChainNodes() const;
+
     template<class TARGET>
     TARGET* ptrCast() {
         return common::dynamic_cast_checked<TARGET*>(this);

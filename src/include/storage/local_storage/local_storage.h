@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "common/copy_constructors.h"
+#include "storage/local_storage/local_index_delta.h"
 #include "storage/local_storage/local_table.h"
 #include "storage/optimistic_allocator.h"
 
@@ -50,26 +51,7 @@ struct LocalConstraintKeyHash {
     }
 };
 
-struct LocalConstraintDelta {
-    struct EndpointRemapPatch {
-        size_t offsetBytePos = 0;
-        std::string ownerCatalogName;
-        common::table_id_t nodeTableID = common::INVALID_TABLE_ID;
-    };
-
-    std::string constraintName;
-    std::unordered_set<std::string> insertedKeys;
-    std::unordered_set<std::string> deletedCommittedKeys;
-    std::unordered_map<std::string, std::vector<EndpointRemapPatch>> uncommittedEndpointPatches;
-    std::unique_ptr<ArtPrimaryKeyIndex> bulkInsertedKeys;
-    uint64_t baseCommittedVersion = 0;
-    bool hasBaseCommittedVersion = false;
-
-    LocalConstraintDelta();
-    ~LocalConstraintDelta();
-    LocalConstraintDelta(LocalConstraintDelta&&) noexcept;
-    LocalConstraintDelta& operator=(LocalConstraintDelta&&) noexcept;
-};
+using LocalConstraintDelta = LocalByteKeyIndexDelta;
 
 // Data structures in LocalStorage are not thread-safe.
 // For now, we only support single thread insertions and updates. Once we optimize them with
@@ -114,12 +96,12 @@ public:
     common::offset_t remapCommittedNodeOffset(const std::string& ownerCatalogName,
         common::table_id_t tableID, common::offset_t nodeOffset) const;
 
-    // Transactional UNIQUE constraint delta & staged DDL overlay (keyed by constraint OID).
-    // Shared StorageManager::constraintIndexes is never mutated until commit.
-    ArtPrimaryKeyIndex* getEffectiveConstraintIndex(StorageManager* sm,
-        common::oid_t constraintOID) const;
-    bool constraintKeyExistsInDelta(StorageManager* sm, common::oid_t constraintOID,
-        const std::vector<uint8_t>& key, bool& deletedInTxn) const;
+    // Transactional UNIQUE constraint delta overlay (keyed by constraint OID).
+    // Physical index lifecycle (CREATE/DROP/ALTER) is governed directly by CatalogSet MVCC and
+    // StorageManager's OID-keyed IndexRegistry; LocalStorage only buffers per-transaction key
+    // mutations until commit.
+    LocalIndexLookupState lookupConstraintDelta(StorageManager* sm, common::oid_t constraintOID,
+        const std::vector<uint8_t>& key) const;
     bool checkAndRecordConstraintKey(StorageManager* sm, common::oid_t constraintOID,
         const std::string& constraintName, const ArtPrimaryKeyIndex* committedIndex,
         const std::vector<uint8_t>& key, bool isBulk);
@@ -130,11 +112,7 @@ public:
     void recordConstraintDelete(StorageManager* sm, common::oid_t constraintOID,
         const std::string& constraintName, const ArtPrimaryKeyIndex* committedIndex,
         const std::vector<uint8_t>& key);
-    void stageCreatedConstraintIndex(StorageManager* sm, common::oid_t constraintOID,
-        std::unique_ptr<ArtPrimaryKeyIndex> index);
-    void stageDroppedConstraintIndex(StorageManager* sm, common::oid_t constraintOID);
-    void stageReplacedConstraintIndex(StorageManager* sm, common::oid_t constraintOID,
-        std::unique_ptr<ArtPrimaryKeyIndex> newIndex);
+    void clearConstraintDelta(StorageManager* sm, common::oid_t constraintOID);
 
 private:
     void validateConstraintDeltasBeforeCommit() const;
@@ -160,14 +138,10 @@ private:
     std::vector<std::unique_ptr<OptimisticAllocator>> optimisticAllocators;
     std::unordered_map<StorageManager*, OptimisticAllocator*> allocatorsByStorageManager;
 
-    // Transactional overlay and staged DDL changes for ART-backed UNIQUE constraints.
+    // Transactional key-mutation overlay for ART-backed UNIQUE constraints.
     mutable std::mutex constraintMtx;
     std::unordered_map<LocalConstraintKey, LocalConstraintDelta, LocalConstraintKeyHash>
         constraintDeltas;
-    std::unordered_map<LocalConstraintKey, std::unique_ptr<ArtPrimaryKeyIndex>,
-        LocalConstraintKeyHash>
-        pendingConstraintIndexes;
-    std::unordered_set<LocalConstraintKey, LocalConstraintKeyHash> pendingDroppedConstraints;
 };
 
 } // namespace storage

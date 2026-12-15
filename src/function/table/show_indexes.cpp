@@ -142,8 +142,8 @@ static std::unique_ptr<TableFuncBindData> bindFunc(const main::ClientContext* co
         auto* nodeTable = storage::PartitionStorageRegistry::resolveNodeTableByID(
             const_cast<main::ClientContext*>(context), tableID)
                               ->ptrCast<storage::NodeTable>();
-        for (auto& indexHolder : nodeTable->getIndexes()) {
-            const auto& storageIndexInfo = indexHolder.getIndexInfo();
+        for (const auto& indexHolder : nodeTable->getVisibleIndexHolders(transaction)) {
+            const auto& storageIndexInfo = indexHolder->getIndexInfo();
             if (!storageIndexInfo.isPrimary || !storageIndexInfo.isBuiltin) {
                 continue;
             }
@@ -153,7 +153,7 @@ static std::unique_ptr<TableFuncBindData> bindFunc(const main::ClientContext* co
             if (storageIndexInfo.isPrimary && hasCatalogPKIndex) {
                 continue;
             }
-            if (!indexHolder.isLoaded()) {
+            if (!indexHolder->isLoaded()) {
                 continue;
             }
             indexesInfo.emplace_back(tableEntry->getName(), storageIndexInfo.name,

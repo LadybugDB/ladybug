@@ -408,6 +408,7 @@ void Checkpointer::postCheckpointCleanup(bool canResetPageManagerToCurrent) try 
         if (catalogVersionAtCheckpointByCatalog.contains(target.catalog)) {
             target.catalog->resetVersion(catalogVersionAtCheckpointByCatalog[target.catalog]);
         }
+        target.catalog->pruneObsoleteVersions(retentionHorizon);
         const auto walRotated = walRotatedByManager.at(target.storageManager);
         const auto hasPostCheckpointWAL =
             walRotated && target.storageManager->getWAL().getFileSize() > 0;

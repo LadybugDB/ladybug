@@ -229,7 +229,8 @@ static std::shared_ptr<Expression> rewritePrimaryKeyToInternalID(const Expressio
     // Attached tables and partition children keep the property, and so do Icebug-disk and Arrow
     // tables, whose default hash index does not enforce the key of their files.
     auto* table = storage::StorageManager::tryGetNativeNodeTable(*context, *entry);
-    if (table == nullptr || table->tryGetPrimaryKeyIndex() == nullptr) {
+    if (table == nullptr ||
+        table->tryGetPrimaryKeyIndex(transaction::Transaction::Get(*context)) == nullptr) {
         return nullptr;
     }
     // The alias keeps the key in the aggregate's text, which names an unaliased result column.

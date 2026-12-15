@@ -158,8 +158,14 @@ void Transaction::runCallbacks(bool committed) {
         std::lock_guard lck{callbacksMutex};
         callbacks.swap(committed ? commitCallbacks : rollbackCallbacks);
     }
-    for (auto& callback : callbacks) {
-        callback(*this);
+    if (committed) {
+        for (auto& callback : callbacks) {
+            callback(*this);
+        }
+    } else {
+        for (auto it = callbacks.rbegin(); it != callbacks.rend(); ++it) {
+            (*it)(*this);
+        }
     }
     std::lock_guard lck{callbacksMutex};
     commitCallbacks.clear();

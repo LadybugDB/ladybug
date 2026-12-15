@@ -268,10 +268,10 @@ void scanRelPairIntoArt(main::ClientContext* context, transaction::Transaction* 
         }
         if (!endpointPatches.empty() && recordEndpointDeltaConstraintOID != INVALID_OID &&
             localStorage != nullptr) {
-            bool deletedInTxn = false;
-            if (localStorage->constraintKeyExistsInDelta(storageManager,
-                    recordEndpointDeltaConstraintOID, keyBuf, deletedInTxn) ||
-                (!deletedInTxn && art.containsKey(keyBuf))) {
+            const auto deltaState = localStorage->lookupConstraintDelta(storageManager,
+                recordEndpointDeltaConstraintOID, keyBuf);
+            if (deltaState == LocalIndexLookupState::KEY_FOUND ||
+                (deltaState != LocalIndexLookupState::KEY_DELETED && art.containsKey(keyBuf))) {
                 if (failOnDuplicate) {
                     throwDuplicateError(constraintName);
                 }
@@ -436,8 +436,7 @@ void RelDetachDeleteConstraintHelper::recordDeletedEdge(const ValueVector& bound
             }
         }
         if (!hasNull && !keyBuf.empty()) {
-            auto* committedArt =
-                localStorage->getEffectiveConstraintIndex(storageManager, spec.constraintOID);
+            auto* committedArt = storageManager->getConstraintIndex(spec.constraintOID);
             localStorage->recordConstraintDelete(storageManager, spec.constraintOID,
                 spec.constraintName, committedArt, keyBuf);
         }
@@ -829,13 +828,7 @@ void UniqueConstraintChecker::buildMissingConstraintIndexesOnOpen(
 
 ArtPrimaryKeyIndex* UniqueConstraintChecker::getConstraintIndex(main::ClientContext* context,
     const ConstraintCatalogEntry* constraint) {
-    auto* storageManager = StorageManager::Get(*context);
-    auto* transaction = transaction::Transaction::Get(*context);
-    if (transaction != nullptr && transaction->getLocalStorage() != nullptr) {
-        return transaction->getLocalStorage()->getEffectiveConstraintIndex(storageManager,
-            constraint->getOID());
-    }
-    return storageManager->getConstraintIndex(constraint->getOID());
+    return StorageManager::Get(*context)->getConstraintIndex(constraint->getOID());
 }
 
 void UniqueConstraintChecker::rebuildTableConstraintIndexes(main::ClientContext* context,
@@ -853,11 +846,22 @@ void UniqueConstraintChecker::rebuildTableConstraintIndexes(main::ClientContext*
         auto rebuilt =
             buildConstraintIndex(context, tableEntry, parts, constraint->getConstraintName(),
                 true /* includeUncommitted */, false /* failOnDuplicate */);
+        const auto constraintOID = constraint->getOID();
+        auto oldIndex = storageManager->replaceConstraintIndex(constraintOID, std::move(rebuilt));
         if (stageInLocalStorage && localStorage != nullptr) {
-            localStorage->stageReplacedConstraintIndex(storageManager, constraint->getOID(),
-                std::move(rebuilt));
-        } else {
-            storageManager->addConstraintIndex(constraint->getOID(), std::move(rebuilt));
+            localStorage->clearConstraintDelta(storageManager, constraintOID);
+            transaction->pushRollbackCallback(
+                [storageManager, constraintOID, oldIndex](transaction::Transaction&) {
+                    storageManager->restoreConstraintIndexOnRollback(constraintOID, oldIndex);
+                });
+            if (oldIndex != nullptr) {
+                transaction->pushCommitCallback(
+                    [storageManager, oldIndex](transaction::Transaction& txn) {
+                        storageManager->retireConstraintIndex(oldIndex, txn.getCommitTS());
+                    });
+            }
+        } else if (oldIndex != nullptr) {
+            storageManager->retireConstraintIndex(oldIndex, 0);
         }
     }
 }
@@ -896,12 +900,15 @@ void UniqueConstraintChecker::checkInsert(main::ClientContext* context, Table* t
         }
         auto* committedArt = getConstraintIndex(context, constraint);
         DASSERT(committedArt != nullptr);
-        bool deletedInTxn = false;
-        if (localStorage != nullptr && localStorage->constraintKeyExistsInDelta(storageManager,
-                                           constraint->getOID(), *key, deletedInTxn)) {
+        const auto deltaState =
+            localStorage != nullptr ?
+                localStorage->lookupConstraintDelta(storageManager, constraint->getOID(), *key) :
+                LocalIndexLookupState::KEY_NOT_EXIST;
+        if (deltaState == LocalIndexLookupState::KEY_FOUND) {
             throwDuplicateError(constraint->getConstraintName());
         }
-        if (!deletedInTxn && committedArt != nullptr && committedArt->containsKey(*key)) {
+        if (deltaState != LocalIndexLookupState::KEY_DELETED && committedArt != nullptr &&
+            committedArt->containsKey(*key)) {
             throwDuplicateError(constraint->getConstraintName());
         }
     }
@@ -1007,8 +1014,7 @@ void UniqueConstraintChecker::commitPreparedDelete(main::ClientContext* context,
     }
     auto* localStorage = transaction->getLocalStorage();
     for (const auto& entry : pending.entries) {
-        auto* committedArt =
-            localStorage->getEffectiveConstraintIndex(pending.storageManager, entry.constraintOID);
+        auto* committedArt = pending.storageManager->getConstraintIndex(entry.constraintOID);
         localStorage->recordConstraintDelete(pending.storageManager, entry.constraintOID,
             entry.constraintName, committedArt, entry.key);
     }

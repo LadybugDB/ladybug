@@ -298,9 +298,10 @@ static offset_t tableFunc(const TableFuncInput& input, TableFuncOutput& output) 
                 appendStorageInfoForNodeGroup(localState, dataChunk, outputData,
                     nodeTable.getNodeGroup(i));
             }
-            for (const auto& indexHolder : nodeTable.getIndexes()) {
-                if (indexHolder.isLoaded()) {
-                    appendStorageInfoForIndex(localState, dataChunk, *indexHolder.getIndex());
+            for (const auto& indexHolder : nodeTable.getVisibleIndexHolders(
+                     transaction::Transaction::Get(*input.context->clientContext))) {
+                if (indexHolder->isLoaded()) {
+                    appendStorageInfoForIndex(localState, dataChunk, *indexHolder->getIndex());
                 }
             }
         } break;

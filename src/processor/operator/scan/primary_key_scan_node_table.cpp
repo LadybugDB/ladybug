@@ -60,7 +60,7 @@ void PrimaryKeyScanNodeTable::initGlobalStateInternal(ExecutionContext* context)
         auto* transaction = transaction::Transaction::Get(*context->clientContext);
         for (auto& tableInfo : tableInfos) {
             auto& table = tableInfo.table->cast<NodeTable>();
-            if (table.tryGetPrimaryKeyIndex() == nullptr && table.canUseInMemPKIndex()) {
+            if (table.tryGetPrimaryKeyIndex(transaction) == nullptr && table.canUseInMemPKIndex()) {
                 table.getOrBuildInMemPKIndex(transaction, context->clientContext);
             }
         }
