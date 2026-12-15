@@ -377,12 +377,12 @@ std::unique_ptr<Statement> Transformer::transformDrop(CypherParser::IC_DropConte
         auto schemaNames = ctx.iC_DropIndexName()->oC_SchemaName();
         auto tableName = transformSchemaName(*schemaNames[0]);
         auto indexName = transformSchemaName(*schemaNames[1]);
-        return std::make_unique<Drop>(
-            DropInfo{std::move(tableName), DropType::INDEX, conflictAction, std::move(indexName)});
+        return std::make_unique<Drop>(DropInfo{std::move(tableName), DropType::INDEX,
+            conflictAction, std::move(indexName), ""});
     }
     auto name = transformSchemaName(*ctx.oC_SchemaName());
     auto dropType = transformDropType(ctx);
-    return std::make_unique<Drop>(DropInfo{std::move(name), dropType, conflictAction, ""});
+    return std::make_unique<Drop>(DropInfo{std::move(name), dropType, conflictAction, "", ""});
 }
 
 std::unique_ptr<Statement> Transformer::transformRenameTable(

@@ -37,34 +37,44 @@ struct TransactionContext::AttachedTransactionState {
     ModifiedDatabaseKind modifiedKind = ModifiedDatabaseKind::NONE;
     main::AttachedDatabase* modifiedAttachedDB = nullptr;
 
+    ~AttachedTransactionState() { releaseEntries(); }
+
+    void releaseEntriesNoLock() {
+        for (auto& entry : entries) {
+            if (entry.db != nullptr) {
+                entry.db->releaseActiveTransaction();
+                entry.db = nullptr;
+            }
+        }
+    }
+
+    void releaseEntries() {
+        std::lock_guard lck{mtx};
+        releaseEntriesNoLock();
+    }
+
     void clear() {
         std::lock_guard lck{mtx};
+        releaseEntriesNoLock();
         entries.clear();
         dbToIndex.clear();
         modifiedKind = ModifiedDatabaseKind::NONE;
         modifiedAttachedDB = nullptr;
     }
 
-    StorageTransaction& getOrBeginNoLock(main::ClientContext& context, main::AttachedDatabase& db) {
-        auto it = dbToIndex.find(&db);
-        if (it != dbToIndex.end()) {
-            return *entries[it->second].transaction;
+    StorageTransaction* findNoLock(main::AttachedDatabase* db) {
+        auto it = dbToIndex.find(db);
+        if (it == dbToIndex.end()) {
+            return nullptr;
         }
-        auto* txnManager = db.getStorageTransactionManager();
-        if (txnManager == nullptr) {
-            throw RuntimeException(std::format(
-                "Attached database '{}' does not provide a transaction manager.", db.getDBName()));
-        }
-        auto tx = txnManager->startTransaction(context);
-        if (tx == nullptr) {
-            throw RuntimeException(std::format(
-                "Transaction manager for attached database '{}' returned a null transaction.",
-                db.getDBName()));
-        }
+        return entries[it->second].transaction.get();
+    }
+
+    void insertNoLock(main::AttachedDatabase& db, std::unique_ptr<StorageTransaction> tx) {
         auto idx = entries.size();
         entries.push_back(AttachedTransactionEntry{&db, std::move(tx), false /* finalized */});
         dbToIndex.emplace(&db, idx);
-        return *entries[idx].transaction;
+        db.acquireActiveTransaction();
     }
 
     std::exception_ptr rollbackAllUnfinalized() {
@@ -155,18 +165,40 @@ StorageTransaction& TransactionContext::getOrBeginAttachedTransaction(main::Atta
     if (!hasActiveTransaction()) {
         throw TransactionManagerException("No active transaction.");
     }
-    std::lock_guard lck{attachedState->mtx};
-    return attachedState->getOrBeginNoLock(clientContext, db);
+    if (auto* existing = tryGetAttachedTransaction(db)) {
+        return *existing;
+    }
+    auto* txnManager = db.getStorageTransactionManager();
+    if (txnManager == nullptr) {
+        throw RuntimeException(std::format(
+            "Attached database '{}' does not provide a transaction manager.", db.getDBName()));
+    }
+    // Invoke extension code outside attachedState->mtx: startTransaction may re-enter the
+    // transaction context (e.g. StorageTransaction::get/tryGet), which would deadlock.
+    auto tx = txnManager->startTransaction(clientContext);
+    if (tx == nullptr) {
+        throw RuntimeException(std::format(
+            "Transaction manager for attached database '{}' returned a null transaction.",
+            db.getDBName()));
+    }
+    std::unique_ptr<StorageTransaction> duplicate;
+    {
+        std::unique_lock lck{attachedState->mtx};
+        if (auto* existing = attachedState->findNoLock(&db)) {
+            // Another thread won the race while we were starting the transaction; discard
+            // the duplicate (RAII cleanup) after releasing the lock.
+            duplicate = std::move(tx);
+            return *existing;
+        }
+        attachedState->insertNoLock(db, std::move(tx));
+        return *attachedState->entries.back().transaction;
+    }
 }
 
 StorageTransaction* TransactionContext::tryGetAttachedTransaction(
     main::AttachedDatabase& db) const {
     std::lock_guard lck{attachedState->mtx};
-    auto it = attachedState->dbToIndex.find(&db);
-    if (it == attachedState->dbToIndex.end()) {
-        return nullptr;
-    }
-    return attachedState->entries[it->second].transaction.get();
+    return attachedState->findNoLock(&db);
 }
 
 bool TransactionContext::hasActiveAttachedTransaction(const main::AttachedDatabase& db) const {
@@ -211,29 +243,50 @@ StorageTransaction& TransactionContext::registerAttachedDatabaseModify(main::Att
         throw RuntimeException(std::format(
             "Attached database '{}' does not support write transactions.", db.getDBName()));
     }
-    std::lock_guard lck{attachedState->mtx};
-    if (attachedState->modifiedKind == ModifiedDatabaseKind::NATIVE) {
-        throw TransactionManagerException(std::format(
-            "Attempting to write to attached database '{}' in a transaction that has already "
-            "modified the native database. A single transaction can only write to a single "
-            "database.",
-            db.getDBName()));
+    {
+        std::lock_guard lck{attachedState->mtx};
+        if (attachedState->modifiedKind == ModifiedDatabaseKind::NATIVE) {
+            throw TransactionManagerException(std::format(
+                "Attempting to write to attached database '{}' in a transaction that has "
+                "already modified the native database. A single transaction can only write to "
+                "a single database.",
+                db.getDBName()));
+        }
+        if (attachedState->modifiedKind == ModifiedDatabaseKind::ATTACHED &&
+            attachedState->modifiedAttachedDB != &db) {
+            throw TransactionManagerException(std::format(
+                "Attempting to write to attached database '{}' in a transaction that has "
+                "already modified attached database '{}'. A single transaction can only write "
+                "to a single database.",
+                db.getDBName(), attachedState->modifiedAttachedDB->getDBName()));
+        }
     }
-    if (attachedState->modifiedKind == ModifiedDatabaseKind::ATTACHED &&
-        attachedState->modifiedAttachedDB != &db) {
-        throw TransactionManagerException(std::format(
-            "Attempting to write to attached database '{}' in a transaction that has already "
-            "modified attached database '{}'. A single transaction can only write to a single "
-            "database.",
-            db.getDBName(), attachedState->modifiedAttachedDB->getDBName()));
-    }
-    auto& tx = attachedState->getOrBeginNoLock(clientContext, db);
+    auto& tx = getOrBeginAttachedTransaction(db);
+    // Extension hooks run without attachedState->mtx held (they may re-enter the coordinator).
     if (tx.isReadOnly()) {
         tx.setReadWrite();
     }
     tx.setModification(modification);
-    attachedState->modifiedKind = ModifiedDatabaseKind::ATTACHED;
-    attachedState->modifiedAttachedDB = &db;
+    {
+        std::lock_guard lck{attachedState->mtx};
+        if (attachedState->modifiedKind == ModifiedDatabaseKind::NATIVE) {
+            throw TransactionManagerException(std::format(
+                "Attempting to write to attached database '{}' in a transaction that has "
+                "already modified the native database. A single transaction can only write to "
+                "a single database.",
+                db.getDBName()));
+        }
+        if (attachedState->modifiedKind == ModifiedDatabaseKind::ATTACHED &&
+            attachedState->modifiedAttachedDB != &db) {
+            throw TransactionManagerException(std::format(
+                "Attempting to write to attached database '{}' in a transaction that has "
+                "already modified attached database '{}'. A single transaction can only write "
+                "to a single database.",
+                db.getDBName(), attachedState->modifiedAttachedDB->getDBName()));
+        }
+        attachedState->modifiedKind = ModifiedDatabaseKind::ATTACHED;
+        attachedState->modifiedAttachedDB = &db;
+    }
     return tx;
 }
 

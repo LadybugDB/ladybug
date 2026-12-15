@@ -26,8 +26,12 @@ void DetachDatabase::executeInternal(ExecutionContext* context) {
     auto clientContext = context->clientContext;
     auto dbManager = main::DatabaseManager::Get(*clientContext);
     auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+    // Fast path for this connection, then the cross-connection count: TransactionContext
+    // entries hold raw AttachedDatabase* pointers, so detaching while another connection has
+    // an open StorageTransaction would leave a dangling pointer behind.
     if (transaction::TransactionContext::Get(*clientContext)
-            ->hasActiveAttachedTransaction(*attachedDB)) {
+            ->hasActiveAttachedTransaction(*attachedDB) ||
+        attachedDB->hasActiveTransactions()) {
         throw common::RuntimeException(
             std::format("Cannot detach database '{}' while it has an active transaction.", dbName));
     }

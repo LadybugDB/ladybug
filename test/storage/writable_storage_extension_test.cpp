@@ -1650,6 +1650,29 @@ TEST_F(WritableStorageExtensionTest, AttachUseDetachAndCatalogInspection) {
     execExpectError(*conn1, "MATCH (p:ext.Person) RETURN p.name");
 }
 
+TEST_F(WritableStorageExtensionTest, DetachFailsWhileAnotherConnectionHasActiveTransaction) {
+    exec(*conn1, "ATTACH 'store_detach_other' AS ext (DBTYPE mockgraph)");
+    exec(*conn1, "CREATE NODE TABLE ext.Person (id INT64 PRIMARY KEY, name STRING)");
+
+    // conn1 lazily starts an attached StorageTransaction on first access.
+    exec(*conn1, "BEGIN TRANSACTION");
+    exec(*conn1, "MATCH (p:ext.Person) RETURN p.name");
+
+    // Detaching from another connection must not destroy the AttachedDatabase while conn1
+    // still holds a raw pointer to it through its attached transaction entry.
+    auto err = execExpectError(*conn2, "DETACH ext");
+    EXPECT_NE(err.find("active transaction"), std::string::npos);
+
+    // Refused detach must leave the attached database intact and usable.
+    auto scanRes = exec(*conn1, "MATCH (p:ext.Person) RETURN p.name");
+    EXPECT_EQ(scanRes->getNumTuples(), 0u);
+
+    // Once the transaction ends, detach succeeds.
+    exec(*conn1, "ROLLBACK");
+    exec(*conn2, "DETACH ext");
+    execExpectError(*conn2, "MATCH (p:ext.Person) RETURN p.name");
+}
+
 TEST_F(WritableStorageExtensionTest, FullDMLAndGraphTraversal) {
     exec(*conn1, "ATTACH 'store_dml' AS g (DBTYPE mockgraph)");
     exec(*conn1, "CREATE NODE TABLE g.Person (id INT64 PRIMARY KEY, name STRING, age INT64)");
