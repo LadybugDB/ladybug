@@ -90,3 +90,4 @@ src/include/processor/result/result_set_descriptor.h
 src/include/processor/result/flat_tuple.h
 src/include/storage/predicate/column_predicate.h
 src/include/storage/storage_version_info.h
+src/include/transaction/storage_transaction.h
