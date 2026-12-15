@@ -98,6 +98,8 @@ public:
     explicit Transaction(TransactionType transactionType) noexcept;
     Transaction(TransactionType transactionType, common::transaction_t ID,
         common::transaction_t startTS) noexcept;
+    Transaction(TransactionType transactionType, common::transaction_t ID,
+        common::transaction_t startTS, main::ClientContext* clientContext) noexcept;
 
     ~Transaction();
 
