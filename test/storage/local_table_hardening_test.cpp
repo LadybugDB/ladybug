@@ -18,6 +18,7 @@
 #include "storage/table/node_table.h"
 #include "test_helper/test_helper.h"
 #include "transaction/transaction.h"
+#include "transaction/transaction_context.h"
 
 using namespace lbug::common;
 using namespace lbug::main;
@@ -238,6 +239,9 @@ TEST_F(LocalTableHardeningTest,
             ->isSuccess());
     auto inTxnDup = conn->query("MATCH (a:N {id: 10}), (b:N {id: 20}) CREATE (a)-[:R]->(b);");
     EXPECT_FALSE(inTxnDup->isSuccess());
+    // A failed statement inside a manual transaction automatically rolls back the transaction,
+    // leaving no active transaction or staged nodes/constraint before phase 2 begins.
+    ASSERT_FALSE(TransactionContext::Get(*getClientContext(*conn))->hasActiveTransaction());
 
     // 2. Commit uncommitted nodes + edge + CREATE CONSTRAINT in one txn, then verify the
     //    committed constraint index remapped local offsets so post-commit duplicates are rejected.

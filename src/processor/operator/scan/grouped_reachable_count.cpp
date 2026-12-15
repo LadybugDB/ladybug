@@ -3,6 +3,7 @@
 #include <limits>
 #include <unordered_map>
 
+#include "common/constants.h"
 #include "common/exception/runtime.h"
 #include "common/system_config.h"
 #include "common/vector/value_vector.h"
@@ -10,6 +11,8 @@
 #include "main/client_context.h"
 #include "processor/execution_context.h"
 #include "storage/buffer_manager/memory_manager.h"
+#include "storage/local_storage/local_node_table.h"
+#include "storage/local_storage/local_storage.h"
 #include "transaction/transaction.h"
 
 using namespace lbug::common;
@@ -250,18 +253,43 @@ void GroupedReachableCount::compute(ExecutionContext* context) {
     DASSERT(direction == RelDataDirection::FWD);
     auto* clientContext = context->clientContext;
     auto* transaction = Transaction::Get(*clientContext);
-    auto maxOffset = graph->getMaxOffset(transaction, srcTableID);
     initLookupState(context, transaction);
+
+    // Map committed offsets [0, numCommittedRows) and disjoint uncommitted offsets
+    // [localStartOffset, localStartOffset + numLocalRows) onto compact slots [0, totalSlots).
+    const offset_t numCommittedRows = nodeTable->getNumTotalRows(nullptr /* transaction */);
+    offset_t numLocalRows = 0;
+    offset_t localStartOffset = StorageConstants::MAX_NUM_ROWS_IN_TABLE;
+    if (transaction->getLocalStorage() != nullptr) {
+        if (auto* localTable = transaction->getLocalStorage()->getLocalTable(*nodeTable)) {
+            auto& localNodeTable = localTable->cast<LocalNodeTable>();
+            localStartOffset = localNodeTable.getStartOffset();
+            numLocalRows = localNodeTable.getNumTotalRows();
+        }
+    }
+    const offset_t totalSlots = numCommittedRows + numLocalRows;
+    const auto toOffset = [&](offset_t slot) -> offset_t {
+        return slot < numCommittedRows ? slot : localStartOffset + (slot - numCommittedRows);
+    };
+    const auto toSlot = [&](offset_t offset) -> offset_t {
+        if (offset < numCommittedRows) {
+            return offset;
+        }
+        if (offset >= localStartOffset && offset - localStartOffset < numLocalRows) {
+            return numCommittedRows + (offset - localStartOffset);
+        }
+        return INVALID_OFFSET;
+    };
 
     // Per-destination walk counts: L_0[v] = 1 per visible source, L_{d+1} propagated over
     // forward edges. The walk count of `v` is sum_{d in [lo, up]} L_d[v].
-    std::vector<uint64_t> cur(maxOffset, 0), next(maxOffset, 0), total(maxOffset, 0);
+    std::vector<uint64_t> cur(totalSlots, 0), next(totalSlots, 0), total(totalSlots, 0);
     storage::NodeVisibilityCache visibility{*nodeTable, transaction};
-    for (offset_t offset = 0; offset < maxOffset; ++offset) {
-        if (visibility.isVisible(offset)) {
-            cur[offset] = 1;
+    for (offset_t slot = 0; slot < totalSlots; ++slot) {
+        if (visibility.isVisible(toOffset(slot))) {
+            cur[slot] = 1;
             if (lowerBound == 0) {
-                total[offset] = 1;
+                total[slot] = 1;
             }
         }
     }
@@ -269,12 +297,12 @@ void GroupedReachableCount::compute(ExecutionContext* context) {
     // upperBound can be UINT16_MAX and a uint16_t counter would wrap and loop forever.
     for (uint32_t depth = 1; depth <= upperBound; ++depth) {
         std::fill(next.begin(), next.end(), 0);
-        for (offset_t offset = 0; offset < maxOffset; ++offset) {
-            auto count = cur[offset];
+        for (offset_t slot = 0; slot < totalSlots; ++slot) {
+            auto count = cur[slot];
             if (count == 0) {
                 continue;
             }
-            nodeID_t nodeID{offset, srcTableID};
+            nodeID_t nodeID{toOffset(slot), srcTableID};
             for (auto& scanState : scanStates) {
                 for (auto chunk : graph->scanFwd(nodeID, *scanState)) {
                     chunk.forEach([&](auto neighbors, auto /*propertyVectors*/, auto i) {
@@ -282,14 +310,18 @@ void GroupedReachableCount::compute(ExecutionContext* context) {
                         if (nbr.tableID != dstTableID) {
                             return;
                         }
-                        addWalk(next[nbr.offset], count, std::numeric_limits<uint64_t>::max());
+                        const auto nbrSlot = toSlot(nbr.offset);
+                        if (nbrSlot == INVALID_OFFSET) {
+                            return;
+                        }
+                        addWalk(next[nbrSlot], count, std::numeric_limits<uint64_t>::max());
                     });
                 }
             }
         }
         if (depth >= lowerBound) {
-            for (offset_t offset = 0; offset < maxOffset; ++offset) {
-                addWalk(total[offset], next[offset], std::numeric_limits<uint64_t>::max());
+            for (offset_t slot = 0; slot < totalSlots; ++slot) {
+                addWalk(total[slot], next[slot], std::numeric_limits<uint64_t>::max());
             }
         }
         cur.swap(next);
@@ -297,11 +329,12 @@ void GroupedReachableCount::compute(ExecutionContext* context) {
 
     std::unordered_map<std::string, size_t> groupIndex;
     std::vector<KeyValue> keys;
-    for (offset_t offset = 0; offset < maxOffset; ++offset) {
-        auto walkCount = total[offset];
+    for (offset_t slot = 0; slot < totalSlots; ++slot) {
+        auto walkCount = total[slot];
         if (walkCount == 0) {
             continue;
         }
+        const auto offset = toOffset(slot);
         bool scoreIsNull = true;
         double score = 0.0;
         readNodeProperties(transaction, offset, keys, scoreIsNull, score);

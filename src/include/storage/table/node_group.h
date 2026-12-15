@@ -196,6 +196,15 @@ public:
     virtual void addColumn(TableAddColumnState& addColumnState, PageAllocator* pageAllocator,
         ColumnStats* newColumnStats);
 
+    void swapColumns(common::column_id_t lhs, common::column_id_t rhs) {
+        DASSERT(lhs < dataTypes.size() && rhs < dataTypes.size());
+        std::swap(dataTypes[lhs], dataTypes[rhs]);
+        const auto lock = chunkedGroups.lock();
+        for (auto& chunkedGroup : chunkedGroups.getAllGroups(lock)) {
+            chunkedGroup->swapColumns(lhs, rhs);
+        }
+    }
+
     void applyFuncToChunkedGroups(version_record_handler_op_t func, common::row_idx_t startRow,
         common::row_idx_t numRows, common::transaction_t commitTS) const;
     virtual void rollbackInsert(common::row_idx_t startRow);

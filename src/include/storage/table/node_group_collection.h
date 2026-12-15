@@ -105,6 +105,16 @@ public:
 
     void addColumn(TableAddColumnState& addColumnState, PageAllocator* pageAllocator = nullptr);
 
+    void swapColumns(common::column_id_t lhs, common::column_id_t rhs) {
+        const auto lock = nodeGroups.lock();
+        DASSERT(lhs < types.size() && rhs < types.size());
+        std::swap(types[lhs], types[rhs]);
+        stats.swapColumns(lhs, rhs);
+        for (const auto& nodeGroup : nodeGroups.getAllGroups(lock)) {
+            nodeGroup->swapColumns(lhs, rhs);
+        }
+    }
+
     uint64_t getEstimatedMemoryUsage() const;
 
     void checkpoint(MemoryManager& memoryManager, NodeGroupCheckpointState& state);
