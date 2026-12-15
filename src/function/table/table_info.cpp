@@ -196,28 +196,33 @@ static std::unique_ptr<TableFuncBindData> bindFunc(const main::ClientContext* co
             UNREACHABLE_CODE;
         }
     };
+    auto* dbManager = main::DatabaseManager::Get(*context);
     auto splitName = common::StringUtils::split(tableName, ".");
-    if (splitName.size() >= 2) {
-        auto dbName = splitName[0];
-        auto tblName = splitName[1];
-        auto db = main::DatabaseManager::Get(*context)->getAttachedDatabase(dbName);
-        auto entry = db->getCatalog()->getTableCatalogEntry(transaction, tblName);
-        populateFromEntry(entry);
-    } else if (catalog->containsTable(transaction, tableName)) {
+    if (catalog->containsTable(transaction, tableName)) {
         auto entry = catalog->getTableCatalogEntry(transaction, tableName);
         populateFromEntry(entry);
+    } else if (splitName.size() >= 2 && dbManager->hasAttachedDatabase(splitName[0])) {
+        auto* db = dbManager->getAttachedDatabase(splitName[0]);
+        auto entry = db->getCatalog()->getTableCatalogEntry(transaction, splitName[1]);
+        populateFromEntry(entry);
     } else {
-        auto* dbManager = main::DatabaseManager::Get(*context);
+        bool resolved = false;
         if (dbManager->hasDefaultDatabase()) {
             auto* db = dbManager->getAttachedDatabase(dbManager->getDefaultDatabase());
             if (db != nullptr && db->ownsCatalog() &&
                 db->getCatalog()->containsTable(transaction, tableName)) {
                 populateFromEntry(db->getCatalog()->getTableCatalogEntry(transaction, tableName));
+                resolved = true;
+            }
+        }
+        if (!resolved) {
+            if (splitName.size() >= 2) {
+                auto* db = dbManager->getAttachedDatabase(splitName[0]);
+                auto entry = db->getCatalog()->getTableCatalogEntry(transaction, splitName[1]);
+                populateFromEntry(entry);
             } else {
                 throw CatalogException(std::format("{} does not exist in catalog.", tableName));
             }
-        } else {
-            throw CatalogException(std::format("{} does not exist in catalog.", tableName));
         }
     }
     columnNames = TableFunction::extractYieldVariables(columnNames, input->yieldVariables);
