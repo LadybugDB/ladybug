@@ -399,10 +399,7 @@ void appendExactNestedValue(std::vector<uint8_t>& out, const Value& value) {
         appendFloat(out, v);
     } break;
     case PhysicalTypeID::INTERVAL: {
-        const auto& iv = value.val.intervalVal;
-        const int128_t total = int128_t(iv.months) * int128_t(Interval::MICROS_PER_MONTH) +
-                               int128_t(iv.days) * int128_t(Interval::MICROS_PER_DAY) +
-                               int128_t(iv.micros);
+        const int128_t total = Interval::totalMicros(value.val.intervalVal);
         appendInt128(out, total.high, total.low);
     } break;
     case PhysicalTypeID::INTERNAL_ID: {
@@ -510,10 +507,7 @@ bool ArtKey::appendExactKeyPart(std::vector<uint8_t>& out, const ValueVector* ve
         return true;
     }
     case PhysicalTypeID::INTERVAL: {
-        const auto iv = vector->getValue<interval_t>(vectorPos);
-        const int128_t total = int128_t(iv.months) * int128_t(Interval::MICROS_PER_MONTH) +
-                               int128_t(iv.days) * int128_t(Interval::MICROS_PER_DAY) +
-                               int128_t(iv.micros);
+        const int128_t total = Interval::totalMicros(vector->getValue<interval_t>(vectorPos));
         appendInt128(out, total.high, total.low);
         return true;
     }
