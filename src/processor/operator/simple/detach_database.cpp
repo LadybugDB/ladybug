@@ -25,17 +25,20 @@ std::string DetatchDatabasePrintInfo::toString() const {
 void DetachDatabase::executeInternal(ExecutionContext* context) {
     auto clientContext = context->clientContext;
     auto dbManager = main::DatabaseManager::Get(*clientContext);
-    auto* attachedDB = dbManager->getAttachedDatabase(dbName);
-    // Fast path for this connection, then the cross-connection count: TransactionContext
-    // entries hold raw AttachedDatabase* pointers, so detaching while another connection has
-    // an open StorageTransaction would leave a dangling pointer behind.
-    if (transaction::TransactionContext::Get(*clientContext)
-            ->hasActiveAttachedTransaction(*attachedDB) ||
-        attachedDB->hasActiveTransactions()) {
-        throw common::RuntimeException(
-            std::format("Cannot detach database '{}' while it has an active transaction.", dbName));
+    // Check existence up front with the historical DETACH error surfaced by detachDatabase().
+    if (dbManager->hasAttachedDatabase(dbName)) {
+        auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+        // Fast path for this connection, then the cross-connection count: TransactionContext
+        // entries hold raw AttachedDatabase* pointers, so detaching while another connection has
+        // an open StorageTransaction would leave a dangling pointer behind.
+        if (transaction::TransactionContext::Get(*clientContext)
+                ->hasActiveAttachedTransaction(*attachedDB) ||
+            attachedDB->hasActiveTransactions()) {
+            throw common::RuntimeException(std::format(
+                "Cannot detach database '{}' while it has an active transaction.", dbName));
+        }
+        attachedDB->onDetach(*clientContext);
     }
-    attachedDB->onDetach(*clientContext);
     // Attached foreign databases register shadow entries (node tables and
     // rel groups) in the main catalog under bare table names. Remove the
     // ones owned by the detached database: left behind, they shadow
