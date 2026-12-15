@@ -223,6 +223,37 @@ TEST_F(LocalTableHardeningTest, DropAndAddColumnUncommittedNodeAndRelOps) {
         (std::vector<std::string>{"1|2|50|60|70"}));
 }
 
+TEST_F(LocalTableHardeningTest,
+    CreateRelEndpointUniqueConstraintWithUncommittedNodesRemapsOnCommit) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE N(id INT64 PRIMARY KEY);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE REL TABLE R(FROM N TO N);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:N {id: 1}), (:N {id: 2});")->isSuccess());
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+
+    // 1. In-transaction duplicate after CREATE CONSTRAINT on uncommitted endpoints must fail.
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (a:N {id: 10})-[:R]->(b:N {id: 20});")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE CONSTRAINT r_pair FOR ()-[r:R]-() REQUIRE (r.src, r.dst) IS UNIQUE;")
+            ->isSuccess());
+    auto inTxnDup = conn->query("MATCH (a:N {id: 10}), (b:N {id: 20}) CREATE (a)-[:R]->(b);");
+    EXPECT_FALSE(inTxnDup->isSuccess());
+
+    // 2. Commit uncommitted nodes + edge + CREATE CONSTRAINT in one txn, then verify the
+    //    committed constraint index remapped local offsets so post-commit duplicates are rejected.
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (a:N {id: 10})-[:R]->(b:N {id: 20});")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE CONSTRAINT r_pair FOR ()-[r:R]-() REQUIRE (r.src, r.dst) IS UNIQUE;")
+            ->isSuccess());
+    ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+
+    auto postCommitDup = conn->query("MATCH (a:N {id: 10}), (b:N {id: 20}) CREATE (a)-[:R]->(b);");
+    EXPECT_FALSE(postCommitDup->isSuccess());
+    ASSERT_TRUE(
+        conn->query("MATCH (a:N {id: 1}), (b:N {id: 2}) CREATE (a)-[:R]->(b);")->isSuccess());
+}
+
 TEST(LocalTableHardeningWalTest, WalReplayPreservesMultiWriterNodeRelEndpoints) {
     const auto tmpDir =
         std::filesystem::temp_directory_path() / "lbug_local_table_hardening_wal_test";
