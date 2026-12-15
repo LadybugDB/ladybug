@@ -84,7 +84,12 @@ PlannerTableStats buildCommittedPlannerTableStats(StorageManager& storageManager
     table_id_t physicalTableID, PlannerStatsMode mode) {
     auto tableID = physicalTableID == INVALID_TABLE_ID ? tableEntry.getTableID() : physicalTableID;
     auto* table = resolveStatsTable(storageManager, context, tableID);
-    auto* committedTxn = &DUMMY_CHECKPOINT_TRANSACTION;
+    // Use a lightweight committed-view transaction that carries `context` (needed by columnar
+    // backends such as IcebugDisk and Lance to access VFS) with null localStorage so uncommitted
+    // rows never leak into globally cached planner stats.
+    const Transaction committedTxnObj(TransactionType::CHECKPOINT,
+        Transaction::DUMMY_TRANSACTION_ID, Transaction::START_TRANSACTION_ID - 1, context);
+    const auto* committedTxn = &committedTxnObj;
     auto plannerStats = PlannerTableStats{};
     plannerStats.tableID = tableID;
     plannerStats.tableType = tableEntry.getTableType();

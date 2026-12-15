@@ -54,8 +54,12 @@ Transaction::Transaction(TransactionType transactionType) noexcept
 
 Transaction::Transaction(TransactionType transactionType, common::transaction_t ID,
     common::transaction_t startTS) noexcept
+    : Transaction(transactionType, ID, startTS, nullptr) {}
+
+Transaction::Transaction(TransactionType transactionType, common::transaction_t ID,
+    common::transaction_t startTS, main::ClientContext* clientContext) noexcept
     : type{transactionType}, ID{ID}, startTS{startTS}, commitTS{common::INVALID_TRANSACTION},
-      clientContext{nullptr}, undoBuffer{nullptr}, forceCheckpoint{false} {
+      clientContext{clientContext}, undoBuffer{nullptr}, forceCheckpoint{false} {
     currentTS = common::Timestamp::getCurrentTimestamp().value;
 }
 
