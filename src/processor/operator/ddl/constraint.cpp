@@ -105,9 +105,9 @@ void CreateConstraint::executeInternal(ExecutionContext* context) {
                     info.constraintName, tableEntry->getName()));
         }
     }
-    auto constraintArt =
-        storage::UniqueConstraintChecker::buildConstraintIndex(clientContext, tableEntry, parts,
-            info.constraintName, true /* includeUncommitted */, true /* failOnDuplicate */);
+    auto constraintArt = storage::UniqueConstraintChecker::buildConstraintIndex(clientContext,
+        tableEntry, parts, info.constraintName, true /* includeUncommitted */,
+        true /* failOnDuplicate */, nullptr /* overrideTxn */, constraintOID);
     auto* storageManager = storage::StorageManager::Get(*clientContext);
     if (auto* localStorage = transaction->getLocalStorage()) {
         localStorage->stageCreatedConstraintIndex(storageManager, constraintOID,

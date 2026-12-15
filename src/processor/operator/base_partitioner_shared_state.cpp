@@ -5,7 +5,7 @@
 
 namespace lbug::processor {
 void PartitionerSharedState::initialize(const common::logical_type_vec_t&,
-    common::idx_t numPartitioners, const main::ClientContext* clientContext) {
+    common::idx_t numPartitioners, const main::ClientContext*) {
     DASSERT(numPartitioners >= 1 && numPartitioners <= DIRECTIONS);
     // Partition buffers cover committed node groups only; rels referencing uncommitted local nodes
     // (>= MAX_NUM_ROWS_IN_TABLE) are routed through LocalRelTable in Partitioner::executeInternal.

@@ -182,7 +182,7 @@ void scanNodeTableIntoArt(transaction::Transaction* transaction, NodeTable* tabl
 void scanRelPairIntoArt(main::ClientContext* context, transaction::Transaction* transaction,
     RelTable* pairTable, const std::vector<UniqueConstraintChecker::ResolvedPart>& parts,
     ArtPrimaryKeyIndex& art, const std::string& constraintName, bool includeUncommitted,
-    bool failOnDuplicate) {
+    bool failOnDuplicate, oid_t recordEndpointDeltaConstraintOID) {
     using ResolvedPart = UniqueConstraintChecker::ResolvedPart;
     auto mm = MemoryManager::Get(*context);
     auto storageManager = StorageManager::Get(*context);
@@ -234,18 +234,51 @@ void scanRelPairIntoArt(main::ClientContext* context, transaction::Transaction* 
     std::vector<uint8_t> keyBuf;
     keyBuf.reserve(parts.size() * 8);
 
+    auto* localStorage = transaction->getLocalStorage();
     auto emitRowKey = [&](sel_t pos, offset_t parentOffset) {
         keyBuf.clear();
+        std::vector<LocalConstraintDelta::EndpointRemapPatch> endpointPatches;
         for (auto j = 0u; j < parts.size(); j++) {
             if (parts[j].kind == ResolvedPart::Kind::SRC) {
+                if (parentOffset != INVALID_OFFSET &&
+                    parentOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
+                    endpointPatches.push_back(
+                        LocalConstraintDelta::EndpointRemapPatch{keyBuf.size() + sizeof(table_id_t),
+                            pairTable->getOwnerCatalogName(), boundTableID});
+                }
                 ArtKey::appendNodeIDKeyPart(keyBuf, nodeID_t{parentOffset, boundTableID});
                 continue;
             }
-            if (!ArtKey::appendExactKeyPart(keyBuf, outVectors[scanIdx[j]], pos)) {
+            auto* vec = outVectors[scanIdx[j]];
+            if (parts[j].kind == ResolvedPart::Kind::DST && !vec->isNull(pos)) {
+                const auto dstID = vec->getValue<nodeID_t>(pos);
+                if (dstID.offset != INVALID_OFFSET &&
+                    dstID.offset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
+                    endpointPatches.push_back(
+                        LocalConstraintDelta::EndpointRemapPatch{keyBuf.size() + sizeof(table_id_t),
+                            pairTable->getOwnerCatalogName(), dstID.tableID});
+                }
+            }
+            if (!ArtKey::appendExactKeyPart(keyBuf, vec, pos)) {
                 return;
             }
         }
         if (keyBuf.empty()) {
+            return;
+        }
+        if (!endpointPatches.empty() && recordEndpointDeltaConstraintOID != INVALID_OID &&
+            localStorage != nullptr) {
+            bool deletedInTxn = false;
+            if (localStorage->constraintKeyExistsInDelta(storageManager,
+                    recordEndpointDeltaConstraintOID, keyBuf, deletedInTxn) ||
+                (!deletedInTxn && art.containsKey(keyBuf))) {
+                if (failOnDuplicate) {
+                    throwDuplicateError(constraintName);
+                }
+                return;
+            }
+            localStorage->recordConstraintInsert(storageManager, recordEndpointDeltaConstraintOID,
+                constraintName, &art, keyBuf, std::move(endpointPatches));
             return;
         }
         if (!art.insertUniqueKey(keyBuf) && failOnDuplicate) {
@@ -742,7 +775,8 @@ std::vector<UniqueConstraintChecker::ResolvedPart> UniqueConstraintChecker::reso
 std::unique_ptr<ArtPrimaryKeyIndex> UniqueConstraintChecker::buildConstraintIndex(
     main::ClientContext* context, TableCatalogEntry* tableEntry,
     const std::vector<ResolvedPart>& parts, const std::string& constraintName,
-    bool includeUncommitted, bool failOnDuplicate, const transaction::Transaction* overrideTxn) {
+    bool includeUncommitted, bool failOnDuplicate, const transaction::Transaction* overrideTxn,
+    oid_t recordEndpointDeltaConstraintOID) {
     auto art =
         ArtPrimaryKeyIndex::createUniqueConstraintIndex(constraintName, tableEntry->getTableID());
     if (parts.empty()) {
@@ -763,7 +797,7 @@ std::unique_ptr<ArtPrimaryKeyIndex> UniqueConstraintChecker::buildConstraintInde
     for (const auto& pairInfo : relGroupEntry.getRelEntryInfos()) {
         auto* pairTable = storageManager->getTable(pairInfo.oid)->ptrCast<RelTable>();
         scanRelPairIntoArt(context, transaction, pairTable, parts, *art, constraintName,
-            includeUncommitted, failOnDuplicate);
+            includeUncommitted, failOnDuplicate, recordEndpointDeltaConstraintOID);
     }
     return art;
 }

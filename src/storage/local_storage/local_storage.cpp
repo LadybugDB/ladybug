@@ -423,7 +423,6 @@ void LocalStorage::stageCreatedConstraintIndex(StorageManager* sm, common::oid_t
     std::unique_ptr<ArtPrimaryKeyIndex> index) {
     std::lock_guard lck{constraintMtx};
     const LocalConstraintKey mapKey{sm, constraintOID};
-    constraintDeltas.erase(mapKey);
     pendingDroppedConstraints.erase(mapKey);
     pendingConstraintIndexes[mapKey] = std::move(index);
 }
