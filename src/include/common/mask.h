@@ -6,7 +6,7 @@
 namespace lbug {
 namespace common {
 
-// Note that this class is NOT thread-safe.
+// Note that a mask is NOT thread-safe, unless its class says what several threads may do at once.
 class SemiMask {
 public:
     explicit SemiMask(offset_t maxOffset) : maxOffset{maxOffset}, enabled{false} {}
@@ -41,6 +41,22 @@ public:
     // of another table is kept. `selected` may be the buffer that `positions` views.
     virtual sel_t selectMasked(table_id_t tableID, const nodeID_t* nodeIDs,
         std::span<const sel_t> positions, sel_t* selected) const = 0;
+
+protected:
+    // selectMasked() over isMasked(offset), a mask's own lookup.
+    template<class IS_MASKED>
+    static sel_t selectPositions(table_id_t tableID, const nodeID_t* nodeIDs,
+        std::span<const sel_t> positions, sel_t* selected, IS_MASKED isMasked) {
+        sel_t numSelected = 0;
+        // `selected` may be the buffer under `positions`: an entry is read before any write that
+        // can reach it, since numSelected never passes the read index.
+        for (const auto pos : positions) {
+            const auto& nodeID = nodeIDs[pos];
+            selected[numSelected] = pos;
+            numSelected += nodeID.tableID != tableID || isMasked(nodeID.offset);
+        }
+        return numSelected;
+    }
 
 private:
     offset_t maxOffset;

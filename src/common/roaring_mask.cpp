@@ -31,20 +31,6 @@ offset_vec_t Roaring32BitmapSemiMask::range(uint32_t start, uint32_t end) {
     return ans;
 }
 
-template<class IS_MASKED>
-static sel_t selectPositions(table_id_t tableID, const nodeID_t* nodeIDs,
-    std::span<const sel_t> positions, sel_t* selected, IS_MASKED isMasked) {
-    sel_t numSelected = 0;
-    // `selected` may be the buffer under `positions`: an entry is read before any write that
-    // can reach it, since numSelected never passes the read index.
-    for (const auto pos : positions) {
-        const auto& nodeID = nodeIDs[pos];
-        selected[numSelected] = pos;
-        numSelected += nodeID.tableID != tableID || isMasked(nodeID.offset);
-    }
-    return numSelected;
-}
-
 // A bulk context remembers the container of the last offset, so a run of offsets within one
 // container (65,536 offsets) skips the search for it. The casts lose nothing:
 // SemiMaskUtil::createMask picks this class for a table whose offsets fit 32 bits.

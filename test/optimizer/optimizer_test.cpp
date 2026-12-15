@@ -575,6 +575,56 @@ TEST_F(OptimizerTest, RelScanFiltersNeighboursByMask) {
     }
 }
 
+// A prepared statement keeps its physical plan, and with it the semi masks, which were created
+// for the tables as they were then.
+TEST_F(OptimizerTest, CachedPlanMasksNodesAddedAfterIt) {
+    for (auto stmt : {
+             "CREATE NODE TABLE GrowPerson(id INT64, name STRING, PRIMARY KEY(id));",
+             "CREATE NODE TABLE GrowPost(id INT64, d INT64, PRIMARY KEY(id));",
+             "CREATE REL TABLE GrowPostBy(FROM GrowPost TO GrowPerson);",
+             // These 65,535 nodes take the offsets up to 65,534. The first node added later
+             // takes the last offset of a chunk of a bitmap mask, and the others start the
+             // next chunk.
+             "UNWIND range(0, 65534) AS i CREATE (:GrowPerson {id: i, name: 'n' + cast(i AS "
+             "STRING)});",
+             "UNWIND range(0, 65534) AS i CREATE (:GrowPost {id: i, d: i % 10});",
+             "MATCH (m:GrowPost), (p:GrowPerson) WHERE m.id < 2000 AND p.id = m.id * 30 "
+             "CREATE (m)-[:GrowPostBy]->(p);",
+         }) {
+        auto result = conn->query(stmt);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    const std::string query = "MATCH (m:GrowPost)-[:GrowPostBy]->(p:GrowPerson) WHERE m.d = 0 "
+                              "RETURN count(*), sum(p.id), min(p.name)";
+    auto plan = TestRunner::getLogicalPlan(query, *conn);
+    std::vector<planner::LogicalOperator*> maskers;
+    collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::SEMI_MASKER,
+        maskers);
+    ASSERT_TRUE(std::ranges::any_of(maskers, [](planner::LogicalOperator* masker) {
+        return masker->constCast<planner::LogicalSemiMasker>().getTargetType() ==
+               planner::SemiMaskTargetType::SCAN_NODE;
+    }));
+    auto prepared = conn->prepare(query);
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    auto result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    EXPECT_EQ(TestHelper::convertResultToString(*result),
+        std::vector<std::string>{"200|5970000|n0"});
+    for (auto stmt : {
+             "UNWIND range(100000, 100004) AS i CREATE (:GrowPerson {id: i, name: 'added'});",
+             "UNWIND range(100000, 100004) AS i CREATE (:GrowPost {id: i, d: 0});",
+             "MATCH (m:GrowPost), (p:GrowPerson) WHERE m.id >= 100000 AND p.id = m.id "
+             "CREATE (m)-[:GrowPostBy]->(p);",
+         }) {
+        result = conn->query(stmt);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    EXPECT_EQ(TestHelper::convertResultToString(*result),
+        std::vector<std::string>{"205|6470010|added"});
+}
+
 // LDBC IC14's reply-to-comment leg. Joining pa's comments with pb's comments on pb before the
 // reply edge builds their cross product for every pair; the leg has to intersect instead.
 TEST_F(OptimizerTest, CorrelatedReplyLegIntersects) {

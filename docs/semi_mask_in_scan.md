@@ -86,11 +86,12 @@ class SemiMask {
 };
 ```
 
-### Implementation: Roaring Bitmaps
-Semi masks are implemented using **Roaring Bitmaps** for memory efficiency:
+### Implementations
+`SemiMaskUtil::createMask` picks the class by the size of the table:
+- `BitmapSemiMask`: For tables with ≤ 2^28 nodes. One bit per node, in 2 KB chunks that are allocated when a node of theirs is first masked, so the chunks of such a table take at most 32 MB. Every mask holds 4 KB of table pointers, and the first masked node of a range of 2^23 nodes adds 4 KB of chunk pointers. It holds any offset that fits 32 bits, so the mask of a cached plan keeps working when its table grows, at 2 KB for each further chunk it touches. Masking and lookups cost a few memory accesses, and the threads of a semi masker add to one shared mask.
 - `Roaring32BitmapSemiMask`: For tables with ≤ 2^32 nodes
 - `Roaring64BitmapSemiMask`: For larger tables
-- These provide compressed bitmap storage with fast operations
+- The two **Roaring Bitmap** classes compress the mask, at a higher cost per node. A semi masker fills one of them per thread and merges them.
 
 ## How Semi Masks Work with Hash Joins
 

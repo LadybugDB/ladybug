@@ -2,6 +2,7 @@
 #include <numeric>
 #include <vector>
 
+#include "common/bitmap_mask.h"
 #include "common/mask.h"
 #include "gtest/gtest.h"
 #include "processor/operator/semi_masker.h"
@@ -14,8 +15,8 @@ namespace {
 constexpr table_id_t TABLE = 3;
 constexpr table_id_t OTHER_TABLE = 4;
 
-// A table whose offsets fit 32 bits gets a 32-bit bitmap, a larger one a 64-bit bitmap. The
-// parameter is the table's largest offset.
+// SemiMaskUtil::createMask picks one of three mask classes by the table's largest offset, which
+// is the parameter: a bitmap, a 32-bit Roaring bitmap and a 64-bit one.
 class SemiMaskBulkTest : public testing::TestWithParam<offset_t> {
 protected:
     std::unique_ptr<SemiMask> createMask() const { return SemiMaskUtil::createMask(GetParam()); }
@@ -94,8 +95,8 @@ TEST_P(SemiMaskBulkTest, SelectMaskedKeepsNodesOfOtherTables) {
         (std::vector<sel_t>{0, 3, 4}));
 }
 
-// The masker buffers a thread's offsets per table: full batches reach the thread's mask while
-// it runs, the rest when the thread masks are merged.
+// The masker buffers a thread's offsets per table: full batches reach a mask while the thread
+// runs, the rest when the masker merges.
 TEST_P(SemiMaskBulkTest, MaskerMergesBufferedOffsetsOfEveryThread) {
     constexpr offset_t BATCH = SemiMaskerLocalState::BufferedMask::BATCH_SIZE;
     auto mask = createMask();
@@ -137,21 +138,60 @@ TEST_P(SemiMaskBulkTest, MaskerWithOneTableMergesBufferedOffsets) {
     auto mask = createMask();
     SemiMaskerSharedState sharedState{{{TABLE, {mask.get()}}}};
     auto localState = sharedState.appendLocalState();
-    const auto& localMask = *localState->masksPerTable.at(TABLE).mask;
+    // The mask the thread adds to: its own, or the one the masker's threads share.
+    const auto& target = *localState->masksPerTable.at(TABLE).mask;
     for (offset_t offset = 0; offset < BATCH; ++offset) {
-        EXPECT_EQ(localMask.getNumMaskedNodes(), 0u);
+        EXPECT_EQ(target.getNumMaskedNodes(), 0u);
         localState->maskSingleTable(3 * offset);
     }
-    // A full batch reaches the thread's mask at once.
-    EXPECT_EQ(localMask.getNumMaskedNodes(), BATCH);
+    // A full batch reaches the mask at once.
+    EXPECT_EQ(target.getNumMaskedNodes(), BATCH);
     for (offset_t offset = BATCH; offset < 2 * BATCH + 1; ++offset) {
         localState->maskSingleTable(3 * offset);
     }
-    EXPECT_EQ(localMask.getNumMaskedNodes(), 2 * BATCH);
+    EXPECT_EQ(target.getNumMaskedNodes(), 2 * BATCH);
     sharedState.mergeToGlobal();
     EXPECT_EQ(mask->getNumMaskedNodes(), 2 * BATCH + 1);
     EXPECT_TRUE(mask->isMasked(6 * BATCH));
     EXPECT_FALSE(mask->isMasked(6 * BATCH + 1));
+}
+
+// A table's masks belong to the operators that the masker filters.
+TEST_P(SemiMaskBulkTest, MaskerFillsEveryMaskOfATable) {
+    auto mask = createMask();
+    auto secondMask = createMask();
+    SemiMaskerSharedState sharedState{{{TABLE, {mask.get(), secondMask.get()}}}};
+    auto first = sharedState.appendLocalState();
+    auto second = sharedState.appendLocalState();
+    // The threads add to one bitmap, or to a Roaring bitmap each.
+    EXPECT_EQ(first->masksPerTable.at(TABLE).mask == second->masksPerTable.at(TABLE).mask,
+        BitmapSemiMask::fits(GetParam()));
+    first->maskSingleTable(3);
+    second->maskSingleTable(GetParam());
+    second->maskSingleTable(3);
+    sharedState.mergeToGlobal();
+    for (auto* filled : {mask.get(), secondMask.get()}) {
+        EXPECT_EQ(filled->getNumMaskedNodes(), 2u);
+        EXPECT_TRUE(filled->isMasked(3));
+        EXPECT_TRUE(filled->isMasked(GetParam()));
+    }
+}
+
+// A cached plan runs its masker again.
+TEST_P(SemiMaskBulkTest, MaskerDropsTheNodesOfItsPreviousRun) {
+    auto mask = createMask();
+    auto secondMask = createMask();
+    SemiMaskerSharedState sharedState{{{TABLE, {mask.get(), secondMask.get()}}}};
+    sharedState.appendLocalState()->maskSingleTable(3);
+    sharedState.mergeToGlobal();
+    sharedState.resetForReuse();
+    sharedState.appendLocalState()->maskSingleTable(70000);
+    sharedState.mergeToGlobal();
+    for (auto* filled : {mask.get(), secondMask.get()}) {
+        EXPECT_EQ(filled->getNumMaskedNodes(), 1u);
+        EXPECT_FALSE(filled->isMasked(3));
+        EXPECT_TRUE(filled->isMasked(70000));
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(MaskWidths, SemiMaskBulkTest,
