@@ -117,6 +117,13 @@ static std::vector<BoundMergeClause::SelfLoopRel> takeMatchEndNodes(
     return result;
 }
 
+// No rel connects to the copies in the pattern to create, so label pruning skips them.
+static void syncMatchEndNodeEntries(const std::vector<BoundMergeClause::SelfLoopRel>& selfLoops) {
+    for (auto& selfLoop : selfLoops) {
+        selfLoop.matchEndNode->setEntries(selfLoop.rel->getSrcNode()->getEntries());
+    }
+}
+
 std::unique_ptr<BoundUpdatingClause> Binder::bindMergeClause(const UpdatingClause& updatingClause) {
     auto& mergeClause = updatingClause.constCast<MergeClause>();
     auto patternsScope = populatePatternsScope(scope);
@@ -132,6 +139,7 @@ std::unique_ptr<BoundUpdatingClause> Binder::bindMergeClause(const UpdatingClaus
     auto distinctMark =
         expressionBinder.createVariableExpression(LogicalType::BOOL(), std::string("__distinct"));
     auto createInfos = bindInsertInfos(boundGraphPattern.queryGraphCollection, patternsScope);
+    syncMatchEndNodeEntries(matchEndNodes);
     auto boundMergeClause =
         std::make_unique<BoundMergeClause>(columnDataExprs, std::move(existenceMark),
             std::move(distinctMark), std::move(boundGraphPattern.queryGraphCollection),

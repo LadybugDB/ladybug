@@ -3,6 +3,7 @@
 #include "binder/query/updating_clause/bound_insert_clause.h"
 #include "binder/query/updating_clause/bound_merge_clause.h"
 #include "binder/query/updating_clause/bound_set_clause.h"
+#include "common/finally_wrapper.h"
 #include "planner/operator/operator_properties.h"
 #include "planner/operator/persistent/logical_merge.h"
 #include "planner/operator/scan/logical_query_primary_key_lookup.h"
@@ -115,14 +116,19 @@ void Planner::planMergeClause(const BoundUpdatingClause& updatingClause, Logical
         }
     }
     auto existenceMark = mergeClause.getExistenceMark();
-    // See BoundMergeClause::SelfLoopRel.
-    for (auto& selfLoop : mergeClause.getSelfLoopRels()) {
-        selfLoop.rel->setDstNode(selfLoop.matchEndNode);
-    }
-    planOptionalMatch(*mergeClause.getQueryGraphCollection(), predicates, existenceMark, plan,
-        nullptr /* hint */);
-    for (auto& selfLoop : mergeClause.getSelfLoopRels()) {
-        selfLoop.rel->setDstNode(selfLoop.rel->getSrcNode());
+    {
+        // See BoundMergeClause::SelfLoopRel.
+        auto& selfLoops = mergeClause.getSelfLoopRels();
+        FinallyWrapper restoreEndNodes{[&] {
+            for (auto& selfLoop : selfLoops) {
+                selfLoop.rel->setDstNode(selfLoop.rel->getSrcNode());
+            }
+        }};
+        for (auto& selfLoop : selfLoops) {
+            selfLoop.rel->setDstNode(selfLoop.matchEndNode);
+        }
+        planOptionalMatch(*mergeClause.getQueryGraphCollection(), predicates, existenceMark, plan,
+            nullptr /* hint */);
     }
     // A per-row primary-key lookup in the MERGE's pipeline would see what the MERGE of an earlier
     // row wrote.
