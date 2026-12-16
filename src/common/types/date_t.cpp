@@ -499,7 +499,8 @@ int32_t Date::getDatePart(DatePartSpecifier specifier, date_t date) {
     case DatePartSpecifier::DAY:
         return day;
     case DatePartSpecifier::DECADE:
-        return year / 10;
+        // Floor division: the decade of year -5 is -1, not 0.
+        return year / 10 - (year % 10 < 0 ? 1 : 0);
     case DatePartSpecifier::CENTURY:
         // From the PG docs:
         // "The first century starts at 0001-01-01 00:00:00 AD, although they did not know it at the
