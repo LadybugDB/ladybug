@@ -603,6 +603,7 @@ void LocalStorage::commit() {
     // LocalStorage, so committing them first guarantees internal tables are committed once in
     // Pass 2 with all final rows and a single startNodeOffset.
     std::vector<LocalTableKey> directIndexNodeKeys;
+    std::unordered_set<LocalTableKey, LocalTableKeyHash> committedNodeKeys;
     for (auto& [key, localTable] : tables) {
         if (localTable->getTableType() == TableType::NODE && localTable->getNumTotalRows() > 0 &&
             dynamic_cast_checked<const NodeTable&>(localTable->getTable())
@@ -612,11 +613,13 @@ void LocalStorage::commit() {
     }
     for (const auto& key : directIndexNodeKeys) {
         commitNodeKey(key);
+        committedNodeKeys.insert(key);
     }
     // Pass 2: Commit all remaining node tables (including internal tables populated in Pass 1).
     std::vector<LocalTableKey> remainingNodeKeys;
     for (auto& [key, localTable] : tables) {
-        if (localTable->getTableType() == TableType::NODE && localTable->getNumTotalRows() > 0) {
+        if (localTable->getTableType() == TableType::NODE && !committedNodeKeys.contains(key) &&
+            localTable->getNumTotalRows() > 0) {
             remainingNodeKeys.push_back(key);
         }
     }

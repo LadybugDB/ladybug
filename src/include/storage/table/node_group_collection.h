@@ -96,6 +96,8 @@ public:
     void clear() {
         const auto lock = nodeGroups.lock();
         nodeGroups.clear(lock);
+        numTotalRows = 0;
+        stats = TableStats{std::span{types}};
     }
 
     common::column_id_t getNumColumns() const {
