@@ -57,6 +57,7 @@ struct LBUG_API NodeTableInsertState : TableInsertState {
     common::ValueVector& nodeIDVector;
     const common::ValueVector& pkVector;
     std::vector<std::unique_ptr<Index::InsertState>> indexInsertStates;
+    std::vector<std::shared_ptr<IndexHolder>> indexHolders;
 
     NodeTableInsertState(common::ValueVector& nodeIDVector, const common::ValueVector& pkVector,
         std::vector<common::ValueVector*> propertyVectors)
@@ -69,6 +70,7 @@ struct LBUG_API NodeTableInsertState : TableInsertState {
 struct LBUG_API NodeTableUpdateState : TableUpdateState {
     common::ValueVector& nodeIDVector;
     std::vector<std::unique_ptr<Index::UpdateState>> indexUpdateState;
+    std::vector<std::shared_ptr<IndexHolder>> indexHolders;
 
     NodeTableUpdateState(common::column_id_t columnID, common::ValueVector& nodeIDVector,
         common::ValueVector& propertyVector)
@@ -117,6 +119,7 @@ public:
         common::row_idx_t numRows, common::transaction_t commitTS) const override;
     void rollbackInsert(main::ClientContext* context, common::node_group_idx_t nodeGroupIdx,
         common::row_idx_t startRow, common::row_idx_t numRows) const override;
+    void onCommittedChange() const override;
 
 private:
     NodeTable* table;
@@ -129,6 +132,7 @@ class LBUG_API NodeTable : public Table {
 public:
     NodeTable(const StorageManager* storageManager,
         const catalog::NodeTableCatalogEntry* nodeTableEntry, MemoryManager* mm);
+    ~NodeTable() override;
 
     common::row_idx_t getNumTotalRows(const transaction::Transaction* transaction) override;
 
@@ -160,6 +164,7 @@ public:
     void insert(transaction::Transaction* transaction, TableInsertState& insertState) override;
     void initUpdateState(main::ClientContext* context, TableUpdateState& updateState) const;
     void update(transaction::Transaction* transaction, TableUpdateState& updateState) override;
+    virtual bool tryUpdate(transaction::Transaction* transaction, TableUpdateState& updateState);
     bool delete_(transaction::Transaction* transaction, TableDeleteState& deleteState) override;
 
     void addColumn(transaction::Transaction* transaction, TableAddColumnState& addColumnState,
@@ -181,11 +186,8 @@ public:
         common::offset_t offset) const;
 
     // The primary-key lookup state a batch of probes shares, so the index is resolved once per
-    // batch instead of once per key. Valid only within one operator getNextTuplesInternal call:
-    // a concurrent DROP INDEX + CHECKPOINT can free the index, so never cache it longer. Even
-    // within one call the pointer is not guaranteed safe: indexes has no mutex and
-    // reclaimDroppedIndexes runs outside applyMtx, so callers keep the window short (see the
-    // chunking in QueryPrimaryKeyLookup).
+    // batch instead of once per key. `pkIndexHolder` pins the physical IndexHolder via shared_ptr
+    // so concurrent DROP INDEX + CHECKPOINT cannot free `pkIndex` mid-batch.
     struct PKLookupTarget {
         // nullptr falls back to inMemPKIndex or scanning the primary-key column.
         Index* pkIndex = nullptr;
@@ -200,6 +202,7 @@ public:
         // stays valid for the batch. Private to the thread that owns the target.
         mutable common::node_group_idx_t visibleNodeGroupIdx = common::INVALID_NODE_GROUP_IDX;
         mutable const NodeGroup* visibleNodeGroup = nullptr;
+        std::shared_ptr<IndexHolder> pkIndexHolder;
     };
     PKLookupTarget getPKLookupTarget(const transaction::Transaction* transaction) const;
     // Non-native tables (Arrow, IceDisk, and out-of-tree ones such as Lance) override this
@@ -226,16 +229,29 @@ public:
         std::vector<common::offset_t>& results) const;
 
     void addIndex(std::unique_ptr<Index> index);
+    void addIndex(transaction::Transaction* transaction, common::oid_t indexOID,
+        std::unique_ptr<Index> index);
+    void buildIndex(main::ClientContext* context, Index& index,
+        std::optional<uint64_t> queryID = std::nullopt);
     void buildIndexAndAdd(main::ClientContext* context, std::unique_ptr<Index> index,
         std::optional<uint64_t> queryID = std::nullopt);
+    void buildIndexAndAdd(main::ClientContext* context, transaction::Transaction* transaction,
+        common::oid_t indexOID, std::unique_ptr<Index> index,
+        std::optional<uint64_t> queryID = std::nullopt);
     void dropIndex(const std::string& name);
-    // Reclaim the on-disk pages of indexes dropped since the last checkpoint. Called by the
-    // storage manager at checkpoint time, mirroring reclaimDroppedTables for dropped tables.
-    void reclaimDroppedIndexes(PageAllocator& pageAllocator);
+    void dropIndex(transaction::Transaction* transaction, const std::string& name);
+    // Reclaim dropped index entries whose dropCommitTS < retentionHorizon (or all when
+    // retentionHorizon == INVALID_TRANSACTION). Physical page reclamation for registered
+    // indexes is owned by StorageManager::indexRegistry.
+    bool reclaimDroppedIndexes(PageAllocator& pageAllocator,
+        common::transaction_t retentionHorizon = common::INVALID_TRANSACTION);
+    bool reclaimDroppedIndexesInMemory(common::transaction_t retentionHorizon);
 
     common::column_id_t getPKColumnID() const { return pkColumnID; }
-    Index* tryGetPrimaryKeyIndex() const;
-    PrimaryKeyIndex* tryGetPKIndex() const;
+    Index* tryGetPrimaryKeyIndex() const { return tryGetPrimaryKeyIndex(nullptr); }
+    Index* tryGetPrimaryKeyIndex(const transaction::Transaction* transaction) const;
+    PrimaryKeyIndex* tryGetPKIndex() const { return tryGetPKIndex(nullptr); }
+    PrimaryKeyIndex* tryGetPKIndex(const transaction::Transaction* transaction) const;
     bool canUseInMemPKIndex() const;
     bool hasUsablePrimaryKeyIndex() const;
     std::shared_ptr<InMemPKHashIndex> getOrBuildInMemPKIndex(
@@ -249,9 +265,21 @@ public:
         DASSERT(index);
         return index;
     }
-    std::optional<std::reference_wrapper<IndexHolder>> getIndexHolder(const std::string& name);
-    std::optional<Index*> getIndex(const std::string& name) const;
-    std::vector<IndexHolder>& getIndexes() { return indexes; }
+    std::optional<std::reference_wrapper<IndexHolder>> getIndexHolder(const std::string& name) {
+        return getIndexHolder(nullptr, name);
+    }
+    std::optional<std::reference_wrapper<IndexHolder>> getIndexHolder(
+        const transaction::Transaction* transaction, const std::string& name);
+    std::shared_ptr<IndexHolder> getIndexHolderShared(const transaction::Transaction* transaction,
+        const std::string& name) const;
+    std::optional<Index*> getIndex(const std::string& name) const {
+        return getIndex(nullptr, name);
+    }
+    std::optional<Index*> getIndex(const transaction::Transaction* transaction,
+        const std::string& name) const;
+    std::vector<std::shared_ptr<IndexHolder>> getVisibleIndexHolders(
+        const transaction::Transaction* transaction = nullptr) const;
+    bool hasLoadedDirectInsertIndex(const transaction::Transaction* transaction = nullptr) const;
 
     common::column_id_t getNumColumns() const {
         std::shared_lock lck{schemaMtx};
@@ -348,6 +376,13 @@ private:
     // target lends its node group to the check and keeps the group of a visible row.
     bool isRowVisible(const transaction::Transaction* transaction, common::offset_t offset,
         const PKLookupTarget* target, bool missingRowIsCorruptIndex) const;
+    // Visibility check strictly against shared committed nodeGroups (never consulting
+    // LocalNodeTable and never throwing on rolled-back/truncated offsets). Used when probing
+    // shared append-only ART indexes whose entries cover committed/COPY rows only.
+    bool isCommittedRowVisible(const transaction::Transaction* transaction,
+        common::offset_t offset) const;
+    void pruneArtIndexesForCheckpoint(const transaction::Transaction* checkpointTxn,
+        common::transaction_t retentionHorizon);
     // A null target is resolved lazily, only when the lookup reaches the index.
     bool lookupPKImpl(const transaction::Transaction* transaction, const PKLookupTarget* target,
         common::ValueVector* keyVector, uint64_t vectorPos, common::offset_t& result) const;
@@ -370,12 +405,29 @@ private:
     // Appends the visible local rows whose ART-encoded key satisfies matches(const ArtKey&) until
     // results holds maxResults offsets.
     template<typename MATCHES>
+    void filterSecondaryArtCandidates(const transaction::Transaction* transaction,
+        const Index& index, std::vector<common::offset_t>& candidates, MATCHES&& matches) const;
+    template<typename MATCHES>
     void lookupUncommittedRows(const transaction::Transaction* transaction,
         LocalNodeTable& localNodeTable, const Index& index, MATCHES&& matches,
         common::idx_t maxResults, std::vector<common::offset_t>& results) const;
     void scanIndexColumns(main::ClientContext* context, IndexScanHelper& scanHelper,
         const NodeGroupCollection& nodeGroups_,
         std::optional<uint64_t> queryID = std::nullopt) const;
+
+    struct ManagedIndex {
+        common::oid_t oid = common::INVALID_OID;
+        std::shared_ptr<IndexHolder> holder;
+        common::transaction_t createdByTxnID = 0;
+        common::transaction_t createCommitTS = 0;
+        common::transaction_t droppedByTxnID = common::INVALID_TRANSACTION;
+        common::transaction_t dropCommitTS = common::INVALID_TRANSACTION;
+    };
+
+    static bool isManagedIndexVisible(const ManagedIndex& m,
+        const transaction::Transaction* transaction);
+    std::shared_ptr<IndexHolder> tryGetPrimaryKeyIndexHolder(
+        const transaction::Transaction* transaction) const;
 
 private:
     // Guards the `columns` vector: checkpoint's column vacuum swaps it and ALTER TABLE ADD grows
@@ -384,10 +436,8 @@ private:
     std::vector<std::unique_ptr<Column>> columns;
     std::unique_ptr<NodeGroupCollection> nodeGroups;
     common::column_id_t pkColumnID;
-    std::vector<IndexHolder> indexes;
-    // Indexes dropped via DROP INDEX but not yet reclaimed at checkpoint. Their pages are
-    // freed by reclaimDroppedIndexes() during checkpoint (after the dropping tx is durable).
-    std::vector<IndexHolder> droppedIndexes;
+    mutable std::shared_mutex indexesMtx;
+    std::vector<ManagedIndex> indexes;
     NodeTableVersionRecordHandler versionRecordHandler;
     mutable std::shared_mutex inMemPKIndexMtx;
     mutable std::mutex inMemPKBuildMtx;

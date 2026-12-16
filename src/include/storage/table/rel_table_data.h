@@ -38,6 +38,7 @@ public:
         common::row_idx_t numRows, common::transaction_t commitTS) const override;
     void rollbackInsert(main::ClientContext* context, common::node_group_idx_t nodeGroupIdx,
         common::row_idx_t startRow, common::row_idx_t numRows) const override;
+    void onCommittedChange() const override;
 
 private:
     RelTableData* relTableData;
@@ -52,6 +53,7 @@ public:
         common::row_idx_t numRows, common::transaction_t commitTS) const override;
     void rollbackInsert(main::ClientContext* context, common::node_group_idx_t nodeGroupIdx,
         common::row_idx_t startRow, common::row_idx_t numRows) const override;
+    void onCommittedChange() const override;
 
 private:
     RelTableData* relTableData;
@@ -67,6 +69,10 @@ public:
     bool update(transaction::Transaction* transaction, common::ValueVector& boundNodeIDVector,
         const common::ValueVector& relIDVector, common::column_id_t columnID,
         const common::ValueVector& dataVector) const;
+    bool lookup(transaction::Transaction* transaction, common::ValueVector& boundNodeIDVector,
+        const common::ValueVector& relIDVector, const std::vector<common::column_id_t>& columnIDs,
+        const std::vector<common::ValueVector*>& outputVectors,
+        common::sel_t posInOutput = 0) const;
     bool delete_(transaction::Transaction* transaction, common::ValueVector& boundNodeIDVector,
         const common::ValueVector& relIDVector,
         const std::function<void(const CSRNodeGroup&, CSRNodeGroupScanSource, common::row_idx_t)>&
@@ -76,6 +82,7 @@ public:
     bool checkIfNodeHasRels(transaction::Transaction* transaction,
         common::ValueVector* srcNodeIDVector) const;
 
+    Table& getTable() const { return table; }
     Column* getNbrIDColumn() const { return getColumn(NBR_ID_COLUMN_ID); }
     Column* getCSROffsetColumn() const { return csrHeaderColumns.offset.get(); }
     Column* getCSRLengthColumn() const { return csrHeaderColumns.length.get(); }

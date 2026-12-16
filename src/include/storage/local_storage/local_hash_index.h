@@ -3,6 +3,7 @@
 #include "common/string_utils.h"
 #include "common/type_utils.h"
 #include "storage/index/in_mem_hash_index.h"
+#include "storage/local_storage/local_index_delta.h"
 
 namespace lbug {
 namespace storage {
@@ -14,7 +15,7 @@ public:
     virtual ~BaseHashIndexLocalStorage() = default;
 };
 
-enum class HashIndexLocalLookupState : uint8_t { KEY_FOUND, KEY_DELETED, KEY_NOT_EXIST };
+using HashIndexLocalLookupState = LocalIndexLookupState;
 
 // Local storage consists of two in memory indexes. One (localInsertionIndex) is to keep track of
 // all newly inserted entries, and the other (localDeletionIndex) is to keep track of newly deleted

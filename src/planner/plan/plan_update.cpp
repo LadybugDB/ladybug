@@ -115,8 +115,15 @@ void Planner::planMergeClause(const BoundUpdatingClause& updatingClause, Logical
         }
     }
     auto existenceMark = mergeClause.getExistenceMark();
+    // See BoundMergeClause::SelfLoopRel.
+    for (auto& selfLoop : mergeClause.getSelfLoopRels()) {
+        selfLoop.rel->setDstNode(selfLoop.matchEndNode);
+    }
     planOptionalMatch(*mergeClause.getQueryGraphCollection(), predicates, existenceMark, plan,
         nullptr /* hint */);
+    for (auto& selfLoop : mergeClause.getSelfLoopRels()) {
+        selfLoop.rel->setDstNode(selfLoop.rel->getSrcNode());
+    }
     // A per-row primary-key lookup in the MERGE's pipeline would see what the MERGE of an earlier
     // row wrote.
     if (pipelineLooksUpTable(*plan.getLastOperator(), getWrittenNodeTables(mergeClause))) {
@@ -175,6 +182,9 @@ void Planner::planDeleteClause(const BoundUpdatingClause& updatingClause, Logica
     auto& deleteClause = updatingClause.constCast<BoundDeleteClause>();
     if (deleteClause.hasRelInfo()) {
         appendDelete(deleteClause.getRelInfos(), plan);
+    }
+    if (deleteClause.hasRelInfo() && deleteClause.hasNodeInfo()) {
+        appendAccumulate(plan);
     }
     if (deleteClause.hasNodeInfo()) {
         appendDelete(deleteClause.getNodeInfos(), plan);

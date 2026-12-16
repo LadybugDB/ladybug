@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <shared_mutex>
 
 #include "catalog/catalog_entry/function_catalog_entry.h"
 #include "catalog/catalog_entry/graph_catalog_entry.h"
@@ -269,7 +270,12 @@ public:
     // Drop graph entry with name.
     void dropGraph(transaction::Transaction* transaction, const std::string& name);
 
-    void incrementVersion() { version.fetch_add(1, std::memory_order_relaxed); }
+    void incrementVersion() {
+        version.fetch_add(1, std::memory_order_relaxed);
+        if (globalPlanVersionCounter != nullptr) {
+            globalPlanVersionCounter->fetch_add(1, std::memory_order_release);
+        }
+    }
     uint64_t getVersion() const { return version.load(std::memory_order_relaxed); }
     // Returns the number of catalog changes committed since the last checkpoint.
     // Use this for user-visible version numbers (e.g. CALL catalog_version()).
@@ -288,7 +294,15 @@ public:
         lastCheckpointColumnIDsVersion = columnIDsVersion.load(std::memory_order_relaxed);
     }
     // Bumped when a checkpoint renumbers column IDs: no definition changes, so version stays.
-    void incrementColumnIDsVersion() { columnIDsVersion.fetch_add(1, std::memory_order_relaxed); }
+    void incrementColumnIDsVersion() {
+        columnIDsVersion.fetch_add(1, std::memory_order_relaxed);
+        if (globalPlanVersionCounter != nullptr) {
+            globalPlanVersionCounter->fetch_add(1, std::memory_order_release);
+        }
+    }
+    void setGlobalPlanVersionCounter(std::atomic<uint64_t>* counter) {
+        globalPlanVersionCounter = counter;
+    }
     // Changes whenever a bound plan may be stale: after a catalog change or a renumbering.
     // The sum is exact, not a hash: both counters only ever increase (resetVersion touches
     // lastCheckpointVersion only), so it changes iff either counter does and equality implies
@@ -317,6 +331,9 @@ public:
     // hasGraphs is false for files written before 0.15.0, which end at internalFunctions. It has
     // no default: a caller that reads a `graphs` set from such a file parses stale bytes.
     void deserialize(common::Deserializer& deSer, bool hasGraphs);
+
+    size_t pruneObsoleteVersions(common::transaction_t horizon);
+    size_t getTotalVersionChainNodes() const;
 
     template<class TARGET>
     TARGET* ptrCast() {
@@ -374,6 +391,14 @@ private:
     std::unique_ptr<storage::StorageManager> storageManager;
     // Main catalog for function lookup (nullptr for the main catalog itself).
     Catalog* functionFallback = nullptr;
+    // Database-wide monotonic plan version counter (owned by Database; nullptr for standalone
+    // catalogs). Bumped whenever version or columnIDsVersion increments. Appended at END for ABI.
+    std::atomic<uint64_t>* globalPlanVersionCounter = nullptr;
+
+protected:
+    // Synchronizes CatalogExtension::invalidateCache() replacing `tables` against concurrent
+    // readers/writers on `tables`. Appended at END for ABI safety.
+    mutable std::shared_mutex tablesSwapMtx;
 };
 
 } // namespace catalog

@@ -90,10 +90,14 @@ struct UniqueConstraintChecker {
 
     // Build a populated ART index for a node table or rel group constraint in one scan.
     // Throws on the first duplicate when failOnDuplicate is true.
+    // When `recordEndpointDeltaConstraintOID != INVALID_OID`, uncommitted rel keys referencing
+    // uncommitted local node offsets (>= MAX_NUM_ROWS_IN_TABLE) are recorded into LocalStorage
+    // with EndpointRemapPatches instead of baking un-remapped MAX offsets into the base ART.
     static std::unique_ptr<ArtPrimaryKeyIndex> buildConstraintIndex(main::ClientContext* context,
         catalog::TableCatalogEntry* tableEntry, const std::vector<ResolvedPart>& parts,
         const std::string& constraintName, bool includeUncommitted = true,
-        bool failOnDuplicate = true, const transaction::Transaction* overrideTxn = nullptr);
+        bool failOnDuplicate = true, const transaction::Transaction* overrideTxn = nullptr,
+        common::oid_t recordEndpointDeltaConstraintOID = common::INVALID_OID);
 
     // Build any missing constraint ART indexes once at database open (after WAL replay and
     // before user transactions), reading committed storage only (for v52/v53 databases).

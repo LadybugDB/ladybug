@@ -105,16 +105,14 @@ void CreateConstraint::executeInternal(ExecutionContext* context) {
                     info.constraintName, tableEntry->getName()));
         }
     }
-    auto constraintArt =
-        storage::UniqueConstraintChecker::buildConstraintIndex(clientContext, tableEntry, parts,
-            info.constraintName, true /* includeUncommitted */, true /* failOnDuplicate */);
+    auto constraintArt = storage::UniqueConstraintChecker::buildConstraintIndex(clientContext,
+        tableEntry, parts, info.constraintName, true /* includeUncommitted */,
+        true /* failOnDuplicate */, nullptr /* overrideTxn */, constraintOID);
     auto* storageManager = storage::StorageManager::Get(*clientContext);
-    if (auto* localStorage = transaction->getLocalStorage()) {
-        localStorage->stageCreatedConstraintIndex(storageManager, constraintOID,
-            std::move(constraintArt));
-    } else {
-        storageManager->addConstraintIndex(constraintOID, std::move(constraintArt));
-    }
+    storageManager->addConstraintIndex(constraintOID, std::move(constraintArt));
+    transaction->pushRollbackCallback([storageManager, constraintOID](transaction::Transaction&) {
+        storageManager->removeConstraintIndexOnRollback(constraintOID);
+    });
     appendMessage(std::format("Constraint {} has been created.", info.constraintName),
         memoryManager);
 }
@@ -143,10 +141,11 @@ void DropConstraint::executeInternal(ExecutionContext* context) {
     catalog->dropConstraint(transaction, info.constraintName);
     auto* storageManager = storage::StorageManager::Get(*clientContext);
     if (auto* localStorage = transaction->getLocalStorage()) {
-        localStorage->stageDroppedConstraintIndex(storageManager, constraintOID);
-    } else {
-        storageManager->removeConstraintIndex(constraintOID);
+        localStorage->clearConstraintDelta(storageManager, constraintOID);
     }
+    transaction->pushCommitCallback([storageManager, constraintOID](transaction::Transaction& txn) {
+        storageManager->retireConstraintIndexByOID(constraintOID, txn.getCommitTS());
+    });
     appendMessage(std::format("Constraint {} has been dropped.", info.constraintName),
         memoryManager);
 }

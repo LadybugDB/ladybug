@@ -12,6 +12,7 @@ add_subdirectory(file_system)
 
 add_library(lbug_common
         OBJECT
+        bitmap_mask.cpp
         case_insensitive_map.cpp
         checksum.cpp
         constants.cpp

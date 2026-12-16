@@ -47,6 +47,7 @@ struct CopyPartitionerSharedState : public PartitionerSharedState {
     explicit CopyPartitionerSharedState(storage::MemoryManager& mm) : mm{mm} {}
 
     std::vector<std::unique_ptr<PartitioningBuffer>> partitioningBuffers;
+    std::atomic<common::row_idx_t> numLocalRowsInserted{0};
 
     void initialize(const common::logical_type_vec_t& columnTypes, common::idx_t numPartitioners,
         const main::ClientContext* clientContext) override;

@@ -1,6 +1,8 @@
 #include "binder/binder.h"
 
 #include "binder/bound_statement_rewriter.h"
+#include "binder/expression/expression_util.h"
+#include "binder/expression/parameter_expression.h"
 #include "catalog/catalog.h"
 #include "common/copier_config/csv_reader_config.h"
 #include "common/exception/binder.h"
@@ -113,6 +115,15 @@ std::unique_ptr<BoundStatement> Binder::bind(const Statement& statement) {
     }
     }
     BoundStatementRewriter::rewrite(*boundStatement, *clientContext);
+    for (auto& parameter : expressionBinder.getBoundParameters()) {
+        parameter->typeUntypedParts();
+    }
+    for (auto& read : expressionBinder.getUntypedFieldReads()) {
+        ExpressionUtil::typeUntypedParts(*read);
+        if (read->getDataType().getLogicalTypeID() == LogicalTypeID::ANY) {
+            read->cast(LogicalType::STRING());
+        }
+    }
     return boundStatement;
 }
 

@@ -12,6 +12,14 @@ class BoundMergeClause final : public BoundUpdatingClause {
     static constexpr common::ClauseType type_ = common::ClauseType::MERGE;
 
 public:
+    // A rel written as (a)-[e]->(a) is matched as (a)-[e]->(copy) WHERE id(a) = id(copy). The
+    // copy's ID is NULL on a row without a match, so e has the copy as its end node only while
+    // the match is planned, and a itself everywhere else.
+    struct SelfLoopRel {
+        std::shared_ptr<RelExpression> rel;
+        std::shared_ptr<NodeExpression> matchEndNode;
+    };
+
     BoundMergeClause(expression_vector columnDataExprs, std::shared_ptr<Expression> existenceMark,
         std::shared_ptr<Expression> distinctMark, QueryGraphCollection queryGraphCollection,
         std::shared_ptr<Expression> predicate, std::vector<BoundInsertInfo> insertInfos)
@@ -103,6 +111,9 @@ public:
         onCreateSetPropertyInfos.push_back(std::move(setPropertyInfo));
     }
 
+    void setSelfLoopRels(std::vector<SelfLoopRel> rels) { selfLoopRels = std::move(rels); }
+    const std::vector<SelfLoopRel>& getSelfLoopRels() const { return selfLoopRels; }
+
 private:
     bool hasInsertInfo(const std::function<bool(const BoundInsertInfo& info)>& check) const;
     std::vector<const BoundInsertInfo*> getInsertInfos(
@@ -135,6 +146,7 @@ private:
     std::vector<BoundSetPropertyInfo> onMatchSetPropertyInfos;
     // Update on create
     std::vector<BoundSetPropertyInfo> onCreateSetPropertyInfos;
+    std::vector<SelfLoopRel> selfLoopRels;
 };
 
 } // namespace binder

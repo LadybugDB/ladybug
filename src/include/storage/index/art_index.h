@@ -1,10 +1,11 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -82,10 +83,6 @@ class ArtPrimaryKeyIndex final : public Index {
 public:
     struct InsertState final : Index::InsertState {
         visible_func isVisible;
-        // Off while CREATE INDEX builds the index. A rolled-back CREATE INDEX unlinks only the
-        // catalog entry: the index stays in the table's index list, where writes keep it current,
-        // but no query reads it, so the entries from its build need no undo.
-        bool logUndo = true;
 
         explicit InsertState(visible_func isVisible) : isVisible{std::move(isVisible)} {}
     };
@@ -149,12 +146,31 @@ public:
         bool lowerInclusive, common::ValueVector* upperBoundVector, uint64_t upperBoundPos,
         bool upperInclusive, common::idx_t maxResults, std::vector<common::offset_t>& results,
         visible_func isVisible) override;
+    // Streams deduplicated visible offsets in key order in bounded pages of up to `pageSize`,
+    // invoking `consumePage(page)` for each page and stopping immediately when it returns false.
+    bool scanPrimaryKeyRangePaged(common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos,
+        bool lowerInclusive, common::ValueVector* upperBoundVector, uint64_t upperBoundPos,
+        bool upperInclusive, common::idx_t pageSize, visible_func isVisible,
+        const std::function<bool(std::vector<common::offset_t>&)>& consumePage);
     // Number of entries scanPrimaryKeyRange would visit, ignoring visibility, counted up to limit.
     uint64_t countPrimaryKeyRange(common::ValueVector* lowerBoundVector, uint64_t lowerBoundPos,
         bool lowerInclusive, common::ValueVector* upperBoundVector, uint64_t upperBoundPos,
         bool upperInclusive, uint64_t limit);
     void discardPrimaryKey(common::ValueVector* keyVector) override;
     void discardPrimaryKeyAt(common::ValueVector* keyVector, uint64_t pos) override;
+    // Removes a single (key, offset) entry without affecting other MVCC versions under the same
+    // key (used when rolling back failed COPY/INSERT PK inserts).
+    void discardPrimaryKeyOffset(common::ValueVector* keyVector, uint64_t pos,
+        common::offset_t offset);
+    // Prunes dead or superseded (key, offset) entries during checkpoint. Returns true if any entry
+    // was removed. When clearDeadFlag is true (e.g. unpinned checkpoint with no retention horizon),
+    // clears mayHaveDeadEntries after pruning.
+    bool pruneEntries(
+        const std::function<bool(const std::vector<uint8_t>&, common::offset_t)>& keepEntry,
+        bool clearDeadFlag);
+    bool hasPotentialDeadEntries() const;
+    void markMayHaveDeadEntries();
+    void clearMayHaveDeadEntries();
 
     void checkpoint(main::ClientContext*, PageAllocator&, ShadowFile&) override;
     void rollbackCheckpoint() override;
@@ -249,63 +265,27 @@ private:
     bool eraseInternal(Node& node, const std::vector<uint8_t>& key, uint64_t depth, bool& erased);
     void erase(const ArtKey& key);
     static bool eraseOffsetFromLeaf(Node& node, common::offset_t offset);
-    // [start, end) pairs, sorted and disjoint.
-    using OffsetRanges = std::vector<std::pair<common::offset_t, common::offset_t>>;
-    static void eraseOffsetRangesFromLeaf(Node& node, const OffsetRanges& ranges);
     // Calls visit(byte, child) on every child of the node and removes the children it reports
     // empty.
     template<typename F>
     void pruneChildren(Node& node, F&& visit);
     static void resetNodePayload(Node& node);
-    // Removes the offset from every leaf under the node and the nodes left empty, and returns
-    // whether the node is empty.
-    bool eraseOffsetInternal(Node& node, common::offset_t offset);
-    // The same, also setting found and appending the key of the first leaf holding the offset to
-    // reversedKey, last byte first, as the recursion unwinds. Once found, the rest of the walk
-    // tracks nothing.
-    bool eraseOffsetInternal(Node& node, common::offset_t offset, std::vector<uint8_t>& reversedKey,
-        bool& found);
-    // Removes the offset from the tree and returns the key it was stored under, if any.
-    std::optional<std::vector<uint8_t>> eraseOffsetInternal(common::offset_t offset);
     // Removes the offset from the leaf of the key only.
     bool eraseOffsetUnderKey(Node& node, const std::vector<uint8_t>& key, uint64_t depth,
         common::offset_t offset);
-    bool eraseOffsetRangesInternal(Node& node, const OffsetRanges& ranges);
-
-    // A secondary index changes in place within a transaction: SET and DELETE immediately, COPY
-    // and commit insert keys. The changes are logged so a rollback can undo them.
-    struct UndoEntry {
-        enum class Kind : uint8_t { INSERTED_RANGE, INSERTED_KEY, ERASED_KEY };
-        Kind kind;
-        std::vector<uint8_t> key;
-        common::offset_t startOffset;
-        // Exclusive; INSERTED_RANGE only.
-        common::offset_t endOffset;
-    };
-    // The transaction's commit and rollback callbacks reach the index through this. The
-    // destructor clears index, so a callback that runs after the index is gone does nothing.
-    // Lock order: logUndo holds the index mutex while it pushes a callback under the
-    // transaction's callback lock; a callback takes this mutex, then the index mutex; the
-    // destructor takes only this mutex.
-    struct UndoTarget {
-        std::mutex mutex;
-        ArtPrimaryKeyIndex* index;
-
-        explicit UndoTarget(ArtPrimaryKeyIndex* index) : index{index} {}
-    };
-    void logUndo(transaction::Transaction* transaction, UndoEntry entry);
-    void endTransaction(common::transaction_t transactionID, bool rolledBack);
-    void rollbackChanges(const std::vector<UndoEntry>& undoLog);
+    bool pruneEntriesInternal(Node& node, std::vector<uint8_t>& key,
+        const std::function<bool(const std::vector<uint8_t>&, common::offset_t)>& keepEntry,
+        bool& prunedAny);
     Node* allocateNode();
     void releaseNode(Node* node);
     void recordKindChange(Node& node, Node::Kind newKind);
     // Calls visit(byte, child) on the node's children in key order until it returns false.
     template<typename F>
     static void forEachChildInKeyOrder(const Node& node, F&& visit);
-    void collectRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
+    bool collectRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
         bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive,
-        common::idx_t maxResults, std::vector<common::offset_t>& results,
-        visible_func isVisible) const;
+        const visible_func& isVisible, std::unordered_set<common::offset_t>* seenOffsets,
+        const std::function<bool(common::offset_t)>& emit) const;
     void countRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
         bool lowerInclusive, const ArtKey* upperBound, bool upperInclusive, uint64_t limit,
         uint64_t& count) const;
@@ -337,10 +317,8 @@ private:
     uint64_t checkpointRollbackTreeSize = 0;
     bool checkpointRollbackDirty = true;
     bool hasCheckpointRollbackState = false;
+    bool mayHaveDeadEntries = false;
     mutable std::mutex mutex;
-    // One log per write transaction; several can be active at once.
-    std::unordered_map<common::transaction_t, std::vector<UndoEntry>> undoLogs;
-    std::shared_ptr<UndoTarget> undoTarget = std::make_shared<UndoTarget>(this);
 };
 
 } // namespace storage

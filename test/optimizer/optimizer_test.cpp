@@ -525,6 +525,106 @@ TEST_F(OptimizerTest, IntersectBuildSideMasksProbeScan) {
     EXPECT_EQ(getCount(*conn->query(taggedQuery)), 16);
 }
 
+// A rel scan drops the neighbours that the mask of their table does not hold. With a
+// multi-label neighbour the scan holds one mask per label.
+TEST_F(OptimizerTest, RelScanFiltersNeighboursByMask) {
+    for (auto stmt : {
+             "CREATE NODE TABLE NbrPerson(id INT64, PRIMARY KEY(id));",
+             "CREATE NODE TABLE NbrPost(id INT64, d INT64, PRIMARY KEY(id));",
+             "CREATE NODE TABLE NbrComment(id INT64, d INT64, PRIMARY KEY(id));",
+             "CREATE REL TABLE NbrPostBy(FROM NbrPost TO NbrPerson);",
+             "CREATE REL TABLE NbrCommentBy(FROM NbrComment TO NbrPerson);",
+             "UNWIND range(0, 99) AS i CREATE (:NbrPerson {id: i});",
+             "UNWIND range(0, 1999) AS i CREATE (:NbrPost {id: i, d: i % 10});",
+             "UNWIND range(0, 2999) AS i CREATE (:NbrComment {id: i, d: i % 7});",
+             "MATCH (m:NbrPost), (p:NbrPerson) WHERE p.id = m.id % 100 "
+             "CREATE (m)-[:NbrPostBy]->(p);",
+             "MATCH (m:NbrComment), (p:NbrPerson) WHERE p.id = (m.id * 7) % 100 "
+             "CREATE (m)-[:NbrCommentBy]->(p);",
+         }) {
+        auto result = conn->query(stmt);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    const std::string start = "MATCH (p:NbrPerson) WHERE p.id < 20 WITH DISTINCT p ";
+    const std::pair<std::string, std::string> cases[] = {
+        {start + "MATCH (p)<-[:NbrPostBy]-(m:NbrPost) WHERE m.d < 3 RETURN count(*), sum(m.id)",
+            "120|114720"},
+        {start + "MATCH (p)<-[:NbrPostBy|:NbrCommentBy]-(m:NbrPost:NbrComment) WHERE m.d < 3 "
+                 "RETURN count(*), sum(m.id)",
+            "373|489256"},
+    };
+    for (const auto& [query, expected] : cases) {
+        auto plan = TestRunner::getLogicalPlan(query, *conn);
+        std::vector<planner::LogicalOperator*> maskers;
+        collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::SEMI_MASKER,
+            maskers);
+        EXPECT_TRUE(std::ranges::any_of(maskers, [](planner::LogicalOperator* masker) {
+            return masker->constCast<planner::LogicalSemiMasker>().getTargetType() ==
+                   planner::SemiMaskTargetType::EXTEND_NBR_NODE;
+        })) << query;
+        for (auto enableSemiMask : {"true", "false"}) {
+            ASSERT_TRUE(
+                conn->query(std::string("CALL enable_semi_mask=") + enableSemiMask)->isSuccess());
+            auto result = conn->query(query);
+            ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+            EXPECT_EQ(TestHelper::convertResultToString(*result),
+                std::vector<std::string>{expected})
+                << query << " with enable_semi_mask=" << enableSemiMask;
+        }
+        ASSERT_TRUE(conn->query("CALL enable_semi_mask=true")->isSuccess());
+    }
+}
+
+// A prepared statement keeps its physical plan, and with it the semi masks, which were created
+// for the tables as they were then.
+TEST_F(OptimizerTest, CachedPlanMasksNodesAddedAfterIt) {
+    for (auto stmt : {
+             "CREATE NODE TABLE GrowPerson(id INT64, name STRING, PRIMARY KEY(id));",
+             "CREATE NODE TABLE GrowPost(id INT64, d INT64, PRIMARY KEY(id));",
+             "CREATE REL TABLE GrowPostBy(FROM GrowPost TO GrowPerson);",
+             // These 65,535 nodes take the offsets up to 65,534. The first node added later
+             // takes the last offset of a chunk of a bitmap mask, and the others start the
+             // next chunk.
+             "UNWIND range(0, 65534) AS i CREATE (:GrowPerson {id: i, name: 'n' + cast(i AS "
+             "STRING)});",
+             "UNWIND range(0, 65534) AS i CREATE (:GrowPost {id: i, d: i % 10});",
+             "MATCH (m:GrowPost), (p:GrowPerson) WHERE m.id < 2000 AND p.id = m.id * 30 "
+             "CREATE (m)-[:GrowPostBy]->(p);",
+         }) {
+        auto result = conn->query(stmt);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    const std::string query = "MATCH (m:GrowPost)-[:GrowPostBy]->(p:GrowPerson) WHERE m.d = 0 "
+                              "RETURN count(*), sum(p.id), min(p.name)";
+    auto plan = TestRunner::getLogicalPlan(query, *conn);
+    std::vector<planner::LogicalOperator*> maskers;
+    collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::SEMI_MASKER,
+        maskers);
+    ASSERT_TRUE(std::ranges::any_of(maskers, [](planner::LogicalOperator* masker) {
+        return masker->constCast<planner::LogicalSemiMasker>().getTargetType() ==
+               planner::SemiMaskTargetType::SCAN_NODE;
+    }));
+    auto prepared = conn->prepare(query);
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    auto result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    EXPECT_EQ(TestHelper::convertResultToString(*result),
+        std::vector<std::string>{"200|5970000|n0"});
+    for (auto stmt : {
+             "UNWIND range(100000, 100004) AS i CREATE (:GrowPerson {id: i, name: 'added'});",
+             "UNWIND range(100000, 100004) AS i CREATE (:GrowPost {id: i, d: 0});",
+             "MATCH (m:GrowPost), (p:GrowPerson) WHERE m.id >= 100000 AND p.id = m.id "
+             "CREATE (m)-[:GrowPostBy]->(p);",
+         }) {
+        result = conn->query(stmt);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    EXPECT_EQ(TestHelper::convertResultToString(*result),
+        std::vector<std::string>{"205|6470010|added"});
+}
+
 // LDBC IC14's reply-to-comment leg. Joining pa's comments with pb's comments on pb before the
 // reply edge builds their cross product for every pair; the leg has to intersect instead.
 TEST_F(OptimizerTest, CorrelatedReplyLegIntersects) {

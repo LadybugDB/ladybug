@@ -6,6 +6,7 @@
 
 #include "shadow_file.h"
 #include "storage/index/index.h"
+#include "storage/index/index_registry.h"
 #include "storage/stats/planner_stats.h"
 #include "storage/wal/wal.h"
 
@@ -109,11 +110,25 @@ public:
     std::optional<std::reference_wrapper<const IndexType>> getIndexType(
         const std::string& typeName) const;
 
+    // Unified OID-keyed physical index registry (table indexes + UNIQUE constraint ART indexes).
+    IndexRegistry& getIndexRegistry() { return indexRegistry; }
+    const IndexRegistry& getIndexRegistry() const { return indexRegistry; }
+
     // ART indexes backing UNIQUE constraints (for both node tables and rel groups), keyed by
     // ConstraintCatalogEntry OID.
     ArtPrimaryKeyIndex* getConstraintIndex(common::oid_t constraintOID) const;
+    std::shared_ptr<ArtPrimaryKeyIndex> getConstraintIndexShared(common::oid_t constraintOID) const;
     void addConstraintIndex(common::oid_t constraintOID, std::unique_ptr<ArtPrimaryKeyIndex> index);
     void removeConstraintIndex(common::oid_t constraintOID);
+    void removeConstraintIndexOnRollback(common::oid_t constraintOID);
+    void retireConstraintIndexByOID(common::oid_t constraintOID,
+        common::transaction_t dropCommitTS);
+    std::shared_ptr<ArtPrimaryKeyIndex> replaceConstraintIndex(common::oid_t constraintOID,
+        std::unique_ptr<ArtPrimaryKeyIndex> newIndex);
+    void restoreConstraintIndexOnRollback(common::oid_t constraintOID,
+        std::shared_ptr<ArtPrimaryKeyIndex> previousIndex);
+    void retireConstraintIndex(std::shared_ptr<ArtPrimaryKeyIndex> oldIndex,
+        common::transaction_t dropCommitTS);
     void deserializeConstraintIndexes(main::ClientContext* context, common::Deserializer& deSer);
 
     void serialize(const catalog::Catalog& catalog, main::ClientContext* context,
@@ -147,11 +162,10 @@ private:
         main::ClientContext* context = nullptr);
 
     void reclaimDroppedTables(const catalog::Catalog& catalog);
-    // Reclaim on-disk pages of indexes dropped via DROP INDEX since the last checkpoint.
-    void reclaimDroppedIndexes();
-    void recordDroppedConstraintIndexPagesLocked(const ArtPrimaryKeyIndex& index);
+    // Reclaim on-disk pages of indexes dropped via DROP INDEX whose dropCommitTS < horizon.
+    bool reclaimDroppedIndexes(common::transaction_t retentionHorizon);
     bool checkpointConstraintIndexes(main::ClientContext* context, const catalog::Catalog& catalog,
-        PageAllocator& pageAllocator);
+        PageAllocator& pageAllocator, common::transaction_t retentionHorizon);
     void serializeConstraintIndexes(const catalog::Catalog& catalog,
         const transaction::Transaction* transaction, common::Serializer& ser) const;
 
@@ -161,12 +175,9 @@ private:
     std::unique_ptr<storage::DatabaseHeader> databaseHeader;
     bool readOnly;
     FileHandle* dataFH;
+    // Declared before `tables` so NodeTable destructors can safely unregister from indexRegistry.
+    IndexRegistry indexRegistry;
     std::unordered_map<common::table_id_t, std::unique_ptr<Table>> tables;
-    mutable std::shared_mutex constraintIndexesMtx;
-    std::unordered_map<common::oid_t, std::unique_ptr<ArtPrimaryKeyIndex>> constraintIndexes;
-    std::vector<PageRange> droppedConstraintIndexPageRanges;
-    std::vector<common::oid_t> checkpointedConstraintIndexes;
-    bool hasConstraintIndexChanges = false;
     MemoryManager& memoryManager;
     std::unique_ptr<WAL> wal;
     std::unique_ptr<ShadowFile> shadowFile;
@@ -176,7 +187,6 @@ private:
     std::vector<IndexType> registeredIndexTypes;
     mutable std::shared_mutex plannerStatsMtx;
     std::unordered_map<common::table_id_t, PlannerTableStats> plannerStatsCache;
-    std::unordered_map<common::table_id_t, std::string> tableNameCache;
     common::VirtualFileSystem* vfs_; // non-owning, owned by Database
     std::atomic<bool> enableInMemoryHashIndex{true};
     uint64_t bmEvictCallbackID = 0;

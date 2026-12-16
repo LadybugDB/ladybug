@@ -65,6 +65,7 @@ public:
         DASSERT(prev);
         return prev.get();
     }
+    CatalogEntry* getPrevUnsafe() const { return prev.get(); }
     std::unique_ptr<CatalogEntry> movePrev() {
         if (this->prev) {
             this->prev->setNext(nullptr);

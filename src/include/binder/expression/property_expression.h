@@ -54,6 +54,8 @@ public:
     // If this property exists for given table.
     bool hasProperty(common::table_id_t tableID) const;
 
+    const common::table_id_map_t<SingleLabelPropertyInfo>& getInfos() const { return infos; }
+
     // common::column_id_t getColumnID(const catalog::TableCatalogEntry& entry) const;
     bool isSingleLabel() const { return infos.size() == 1; }
     common::table_id_t getSingleTableID() const { return infos.begin()->first; }

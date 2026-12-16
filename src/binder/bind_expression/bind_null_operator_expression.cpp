@@ -1,3 +1,4 @@
+#include "binder/expression/expression_util.h"
 #include "binder/expression/scalar_function_expression.h"
 #include "binder/expression_binder.h"
 #include "function/null/vector_null_functions.h"
@@ -24,7 +25,9 @@ std::shared_ptr<Expression> ExpressionBinder::bindNullOperatorExpression(
     std::vector<LogicalTypeID> inputTypeIDs;
     for (auto& child : children) {
         inputTypeIDs.push_back(child->getDataType().getLogicalTypeID());
-        if (child->dataType.getLogicalTypeID() == LogicalTypeID::ANY) {
+        // A field that has no type yet keeps none here: another read of it may type it.
+        if (child->dataType.getLogicalTypeID() == LogicalTypeID::ANY &&
+            !ExpressionUtil::isUntypedFieldRead(*child)) {
             childrenAfterCast.push_back(implicitCastIfNecessary(child, LogicalType::BOOL()));
         } else {
             childrenAfterCast.push_back(child);

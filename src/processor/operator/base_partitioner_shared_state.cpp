@@ -5,12 +5,13 @@
 
 namespace lbug::processor {
 void PartitionerSharedState::initialize(const common::logical_type_vec_t&,
-    common::idx_t numPartitioners, const main::ClientContext* clientContext) {
+    common::idx_t numPartitioners, const main::ClientContext*) {
     DASSERT(numPartitioners >= 1 && numPartitioners <= DIRECTIONS);
-    auto transaction = transaction::Transaction::Get(*clientContext);
-    numNodes[0] = srcNodeTable->getNumTotalRows(transaction);
+    // Partition buffers cover committed node groups only; rels referencing uncommitted local nodes
+    // (>= MAX_NUM_ROWS_IN_TABLE) are routed through LocalRelTable in Partitioner::executeInternal.
+    numNodes[0] = srcNodeTable->getNumTotalRows(&transaction::DUMMY_TRANSACTION);
     if (numPartitioners > 1) {
-        numNodes[1] = dstNodeTable->getNumTotalRows(transaction);
+        numNodes[1] = dstNodeTable->getNumTotalRows(&transaction::DUMMY_TRANSACTION);
     }
     numPartitions[0] = getNumPartitionsFromRows(numNodes[0]);
     if (numPartitioners > 1) {

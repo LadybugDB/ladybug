@@ -19,6 +19,7 @@
 #include "planner/operator/factorization/flatten_resolver.h"
 #include "planner/operator/logical_accumulate.h"
 #include "planner/operator/logical_aggregate.h"
+#include "planner/operator/logical_cross_product.h"
 #include "planner/operator/logical_distinct.h"
 #include "planner/operator/logical_flatten.h"
 #include "planner/operator/logical_hash_join.h"
@@ -2491,7 +2492,14 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
         default:
             UNREACHABLE_CODE;
         }
-        appendCrossProduct(outerPlan, innerPlan, outerPlan);
+        if (outerPlan.hasUpdate()) {
+            tryAppendAccumulate(outerPlan);
+            appendCrossProduct(outerPlan, innerPlan, outerPlan);
+            outerPlan.getLastOperator()->cast<LogicalCrossProduct>().getSIPInfoUnsafe().direction =
+                SIPDirection::PROBE_TO_BUILD;
+        } else {
+            appendCrossProduct(outerPlan, innerPlan, outerPlan);
+        }
         return;
     }
     // Plan correlated subquery
@@ -2521,7 +2529,14 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
     }
     switch (subquery->getSubqueryType()) {
     case common::SubqueryType::EXISTS: {
-        appendMarkJoin(joinConditions, expression, outerPlan, innerPlan, outerPlan);
+        if (outerPlan.hasUpdate()) {
+            tryAppendAccumulate(outerPlan);
+            appendMarkJoin(joinConditions, expression, outerPlan, innerPlan, outerPlan);
+            outerPlan.getLastOperator()->cast<LogicalHashJoin>().getSIPInfoUnsafe().direction =
+                SIPDirection::PROBE_TO_BUILD;
+        } else {
+            appendMarkJoin(joinConditions, expression, outerPlan, innerPlan, outerPlan);
+        }
     } break;
     case common::SubqueryType::COUNT: {
         expression_vector hashKeys;
@@ -2529,8 +2544,13 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
             hashKeys.push_back(joinCondition.second);
         }
         appendAggregate(hashKeys, expression_vector{subquery->getProjectionExpr()}, innerPlan);
-        appendHashJoin(joinConditions, common::JoinType::COUNT, nullptr, outerPlan, innerPlan,
-            outerPlan);
+        if (outerPlan.hasUpdate()) {
+            appendAccHashJoin(joinConditions, common::JoinType::COUNT, nullptr, outerPlan,
+                innerPlan, outerPlan);
+        } else {
+            appendHashJoin(joinConditions, common::JoinType::COUNT, nullptr, outerPlan, innerPlan,
+                outerPlan);
+        }
     } break;
     default:
         UNREACHABLE_CODE;

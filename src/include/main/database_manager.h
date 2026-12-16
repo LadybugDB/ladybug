@@ -101,6 +101,14 @@ public:
     storage::StorageManager* getDefaultGraphStorageManager() const;
 
     LBUG_API void invalidateCache();
+    void setGlobalPlanVersionCounter(std::atomic<uint64_t>* counter) {
+        globalPlanVersionCounter = counter;
+    }
+    void bumpGlobalCatalogPlanVersion() {
+        if (globalPlanVersionCounter != nullptr) {
+            globalPlanVersionCounter->fetch_add(1, std::memory_order_release);
+        }
+    }
 
     // Given a table ID, find the database that contains it and return its
     // catalog and storage manager. Returns (main catalog, main storage manager)
@@ -156,6 +164,7 @@ public:
         return &partitionStorageRegistry;
     }
     std::string defaultGraph;
+    std::atomic<uint64_t>* globalPlanVersionCounter = nullptr;
 };
 
 } // namespace main

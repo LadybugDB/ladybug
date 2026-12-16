@@ -279,12 +279,88 @@ void ProjectionPushDownOptimizer::visitMerge(LogicalOperator* op) {
     for (auto& info : merge.getOnMatchSetRelInfos()) {
         visitSetInfo(info);
     }
+    collectInternalIDsForPropertiesInUse(op->getChild(0).get());
 }
 
 void ProjectionPushDownOptimizer::visitSetProperty(LogicalOperator* op) {
     auto& set = op->constCast<LogicalSetProperty>();
     for (auto& info : set.getInfos()) {
         visitSetInfo(info);
+    }
+    collectInternalIDsForPropertiesInUse(op->getChild(0).get());
+}
+
+static void collectRelEndpointsInSubtree(const LogicalOperator* op,
+    const std::unordered_set<std::string>& varNames,
+    std::vector<std::shared_ptr<Expression>>& endpointIDs) {
+    if (op == nullptr) {
+        return;
+    }
+    switch (op->getOperatorType()) {
+    case LogicalOperatorType::EXTEND: {
+        auto rel = op->constCast<LogicalExtend>().getRel();
+        if (rel != nullptr && !rel->isEmpty() && varNames.contains(rel->getUniqueName())) {
+            endpointIDs.push_back(rel->getSrcNode()->getInternalID());
+            endpointIDs.push_back(rel->getDstNode()->getInternalID());
+        }
+    } break;
+    case LogicalOperatorType::INSERT: {
+        for (auto& info : op->constCast<LogicalInsert>().getInfos()) {
+            if (info.tableType == TableType::REL) {
+                auto& rel = info.pattern->constCast<RelExpression>();
+                if (varNames.contains(rel.getUniqueName())) {
+                    endpointIDs.push_back(rel.getSrcNode()->getInternalID());
+                    endpointIDs.push_back(rel.getDstNode()->getInternalID());
+                }
+            }
+        }
+    } break;
+    case LogicalOperatorType::MERGE: {
+        for (auto& info : op->constCast<LogicalMerge>().getInsertRelInfos()) {
+            auto& rel = info.pattern->constCast<RelExpression>();
+            if (varNames.contains(rel.getUniqueName())) {
+                endpointIDs.push_back(rel.getSrcNode()->getInternalID());
+                endpointIDs.push_back(rel.getDstNode()->getInternalID());
+            }
+        }
+    } break;
+    default:
+        break;
+    }
+    for (auto i = 0u; i < op->getNumChildren(); ++i) {
+        collectRelEndpointsInSubtree(op->getChild(i).get(), varNames, endpointIDs);
+    }
+}
+
+void ProjectionPushDownOptimizer::collectInternalIDsForPropertiesInUse(
+    const planner::LogicalOperator* childOp) {
+    const auto* schema = childOp->getSchema();
+    std::unordered_set<std::string> varNames;
+    for (auto& expr : propertiesInUse) {
+        if (expr->expressionType == ExpressionType::PROPERTY) {
+            auto& prop = expr->constCast<PropertyExpression>();
+            if (!prop.isInternalID()) {
+                varNames.insert(prop.getVariableName());
+            }
+        }
+    }
+    if (varNames.empty()) {
+        return;
+    }
+    for (auto& expr : schema->getExpressionsInScope()) {
+        if (expr->expressionType == ExpressionType::PROPERTY) {
+            auto& prop = expr->constCast<PropertyExpression>();
+            if (prop.isInternalID() && varNames.contains(prop.getVariableName())) {
+                collectExpressionsInUse(expr);
+            }
+        }
+    }
+    std::vector<std::shared_ptr<Expression>> endpointIDs;
+    collectRelEndpointsInSubtree(childOp, varNames, endpointIDs);
+    for (auto& endpointID : endpointIDs) {
+        if (schema->isExpressionInScope(*endpointID)) {
+            collectExpressionsInUse(endpointID);
+        }
     }
 }
 

@@ -88,8 +88,10 @@ public:
     void copyFrom(const CatalogEntry& other) override;
 
     std::unique_ptr<ConstraintCatalogEntry> copy() const {
-        return std::make_unique<ConstraintCatalogEntry>(getName(), tableID, tableName,
+        auto cloned = std::make_unique<ConstraintCatalogEntry>(getName(), tableID, tableName,
             isRelConstraint, propertyIDs, propertyNames, constraintType);
+        cloned->copyFrom(*this);
+        return cloned;
     }
 
 private:

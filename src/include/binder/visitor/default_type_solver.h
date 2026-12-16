@@ -17,5 +17,13 @@ private:
     void visitProjectionBody(const BoundProjectionBody& projectionBody) override;
 };
 
+// An UNWIND alias holds the untyped parts of a parameter's elements until a read types them. Gives
+// the list and the alias one type, with STRING for the parts no read typed. Runs before
+// DefaultTypeSolver, so that a projection carrying the list sees that type.
+class UnwindTypeSolver final : public BoundStatementVisitor {
+private:
+    void visitUnwind(const BoundReadingClause& readingClause) override;
+};
+
 } // namespace binder
 } // namespace lbug

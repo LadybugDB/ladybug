@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "common/copy_constructors.h"
+#include "storage/local_storage/local_index_delta.h"
 #include "storage/local_storage/local_table.h"
 #include "storage/optimistic_allocator.h"
 
@@ -50,19 +51,7 @@ struct LocalConstraintKeyHash {
     }
 };
 
-struct LocalConstraintDelta {
-    std::string constraintName;
-    std::unordered_set<std::string> insertedKeys;
-    std::unordered_set<std::string> deletedCommittedKeys;
-    std::unique_ptr<ArtPrimaryKeyIndex> bulkInsertedKeys;
-    uint64_t baseCommittedVersion = 0;
-    bool hasBaseCommittedVersion = false;
-
-    LocalConstraintDelta();
-    ~LocalConstraintDelta();
-    LocalConstraintDelta(LocalConstraintDelta&&) noexcept;
-    LocalConstraintDelta& operator=(LocalConstraintDelta&&) noexcept;
-};
+using LocalConstraintDelta = LocalByteKeyIndexDelta;
 
 // Data structures in LocalStorage are not thread-safe.
 // For now, we only support single thread insertions and updates. Once we optimize them with
@@ -98,26 +87,32 @@ public:
     void commit();
     void rollback();
 
-    // Transactional UNIQUE constraint delta & staged DDL overlay (keyed by constraint OID).
-    // Shared StorageManager::constraintIndexes is never mutated until commit.
-    ArtPrimaryKeyIndex* getEffectiveConstraintIndex(StorageManager* sm,
-        common::oid_t constraintOID) const;
-    bool constraintKeyExistsInDelta(StorageManager* sm, common::oid_t constraintOID,
-        const std::vector<uint8_t>& key, bool& deletedInTxn) const;
+    // Commit-time local-to-committed node offset remapping. NodeTable::commit records the
+    // committed startNodeOffset allocated for its LocalNodeTable; RelTable::commit and
+    // applyConstraintDeltasOnCommit remap any local node offsets (>= MAX_NUM_ROWS_IN_TABLE)
+    // referencing those newly committed nodes.
+    void recordCommittedNodeStartOffset(const std::string& ownerCatalogName,
+        common::table_id_t tableID, common::offset_t startOffset);
+    common::offset_t remapCommittedNodeOffset(const std::string& ownerCatalogName,
+        common::table_id_t tableID, common::offset_t nodeOffset) const;
+
+    // Transactional UNIQUE constraint delta overlay (keyed by constraint OID).
+    // Physical index lifecycle (CREATE/DROP/ALTER) is governed directly by CatalogSet MVCC and
+    // StorageManager's OID-keyed IndexRegistry; LocalStorage only buffers per-transaction key
+    // mutations until commit.
+    LocalIndexLookupState lookupConstraintDelta(StorageManager* sm, common::oid_t constraintOID,
+        const std::vector<uint8_t>& key) const;
     bool checkAndRecordConstraintKey(StorageManager* sm, common::oid_t constraintOID,
         const std::string& constraintName, const ArtPrimaryKeyIndex* committedIndex,
         const std::vector<uint8_t>& key, bool isBulk);
     void recordConstraintInsert(StorageManager* sm, common::oid_t constraintOID,
         const std::string& constraintName, const ArtPrimaryKeyIndex* committedIndex,
-        const std::vector<uint8_t>& key);
+        const std::vector<uint8_t>& key,
+        std::vector<LocalConstraintDelta::EndpointRemapPatch> endpointPatches = {});
     void recordConstraintDelete(StorageManager* sm, common::oid_t constraintOID,
         const std::string& constraintName, const ArtPrimaryKeyIndex* committedIndex,
         const std::vector<uint8_t>& key);
-    void stageCreatedConstraintIndex(StorageManager* sm, common::oid_t constraintOID,
-        std::unique_ptr<ArtPrimaryKeyIndex> index);
-    void stageDroppedConstraintIndex(StorageManager* sm, common::oid_t constraintOID);
-    void stageReplacedConstraintIndex(StorageManager* sm, common::oid_t constraintOID,
-        std::unique_ptr<ArtPrimaryKeyIndex> newIndex);
+    void clearConstraintDelta(StorageManager* sm, common::oid_t constraintOID);
 
 private:
     void validateConstraintDeltasBeforeCommit() const;
@@ -127,9 +122,14 @@ private:
 private:
     main::ClientContext& clientContext;
     std::unordered_map<LocalTableKey, std::unique_ptr<LocalTable>, LocalTableKeyHash> tables;
-    // Extra writer registrations for delete-only tables not present in `tables`.
-    std::unordered_set<LocalTableKey, LocalTableKeyHash> extraWriterTables;
-    // Set with the first local table or extra writer; every registered table is unregistered in
+    // Unified set of every table this transaction has registered as a writer of (covers inserts,
+    // updates, and deletes uniformly; every entry is unregistered in ~LocalStorage()).
+    std::unordered_set<LocalTableKey, LocalTableKeyHash> modifiedTables;
+    // Populated during LocalStorage::commit() by each NodeTable::commit() so RelTable::commit()
+    // and constraint delta publication can remap disjoint local node offsets to committed offsets.
+    std::unordered_map<LocalTableKey, common::offset_t, LocalTableKeyHash>
+        committedNodeStartOffsets;
+    // Set with the first registered writer; every entry in `modifiedTables` is unregistered in
     // ~LocalStorage().
     transaction::TransactionManager* transactionManager = nullptr;
 
@@ -138,14 +138,10 @@ private:
     std::vector<std::unique_ptr<OptimisticAllocator>> optimisticAllocators;
     std::unordered_map<StorageManager*, OptimisticAllocator*> allocatorsByStorageManager;
 
-    // Transactional overlay and staged DDL changes for ART-backed UNIQUE constraints.
+    // Transactional key-mutation overlay for ART-backed UNIQUE constraints.
     mutable std::mutex constraintMtx;
     std::unordered_map<LocalConstraintKey, LocalConstraintDelta, LocalConstraintKeyHash>
         constraintDeltas;
-    std::unordered_map<LocalConstraintKey, std::unique_ptr<ArtPrimaryKeyIndex>,
-        LocalConstraintKeyHash>
-        pendingConstraintIndexes;
-    std::unordered_set<LocalConstraintKey, LocalConstraintKeyHash> pendingDroppedConstraints;
 };
 
 } // namespace storage

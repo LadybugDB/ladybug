@@ -91,7 +91,6 @@ void ScanTableInfo::initScanStateVectors(TableScanState& scanState,
 
 void ScanTable::refreshNbrMasks(const common::NodeOffsetMaskMap* maskMap) {
     nbrEnabledMasks.clear();
-    nbrSingleEnabledMask = nullptr;
     if (maskMap == nullptr) {
         return;
     }
@@ -100,46 +99,29 @@ void ScanTable::refreshNbrMasks(const common::NodeOffsetMaskMap* maskMap) {
             nbrEnabledMasks.emplace_back(tableID, mask);
         }
     }
-    if (nbrEnabledMasks.size() == 1) {
-        nbrSingleEnabledMask = nbrEnabledMasks[0].second;
-    }
 }
 
 common::sel_t ScanTable::applyNbrMaskFilter(common::SelectionVector& selVector,
     common::ValueVector* nbrVector) const {
     const auto selSize = selVector.getSelSize();
-    if (nbrSingleEnabledMask == nullptr && nbrEnabledMasks.empty()) {
+    if (nbrEnabledMasks.empty()) {
         return selSize;
     }
-    auto buffer = selVector.getMutableBuffer();
-    sel_t selectedSize = 0;
-    if (nbrSingleEnabledMask != nullptr) {
-        for (auto i = 0u; i < selSize; ++i) {
-            auto pos = selVector[i];
-            buffer[selectedSize] = pos;
-            selectedSize +=
-                nbrSingleEnabledMask->isMasked(nbrVector->getValue<nodeID_t>(pos).offset);
-        }
-    } else {
-        for (auto i = 0u; i < selSize; ++i) {
-            auto pos = selVector[i];
-            auto nbrID = nbrVector->getValue<nodeID_t>(pos);
-            buffer[selectedSize] = pos;
-            auto keep = true;
-            for (auto& [tableID, mask] : nbrEnabledMasks) {
-                if (nbrID.tableID == tableID) {
-                    keep = mask->isMasked(nbrID.offset);
-                    break;
-                }
-            }
-            selectedSize += keep;
-        }
+    const auto nbrIDs = reinterpret_cast<const nodeID_t*>(nbrVector->getData());
+    const auto buffer = selVector.getMutableBuffer().data();
+    // Each mask drops the unmasked neighbours of its own table from what the masks before it
+    // kept, in one pass per mask: a neighbour node has few labels. A neighbour of a table
+    // without an enabled mask stays, which is safe: the join still compares node IDs.
+    auto positions = selVector.getSelectedPositions();
+    for (auto& [tableID, mask] : nbrEnabledMasks) {
+        const auto numSelected = mask->selectMasked(tableID, nbrIDs, positions, buffer);
+        positions = std::span<const sel_t>{buffer, numSelected};
     }
-    if (selectedSize == selSize) {
+    if (positions.size() == selSize) {
         return selSize;
     }
-    selVector.setToFiltered(selectedSize);
-    return selectedSize;
+    selVector.setToFiltered(positions.size());
+    return positions.size();
 }
 
 void ScanTable::initLocalStateInternal(ResultSet*, ExecutionContext*) {
