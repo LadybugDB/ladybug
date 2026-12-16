@@ -19,37 +19,37 @@ public:
     T__26 = 27, T__27 = 28, T__28 = 29, T__29 = 30, T__30 = 31, T__31 = 32, 
     T__32 = 33, T__33 = 34, T__34 = 35, T__35 = 36, T__36 = 37, T__37 = 38, 
     T__38 = 39, T__39 = 40, T__40 = 41, T__41 = 42, T__42 = 43, T__43 = 44, 
-    ACYCLIC = 45, ANY = 46, ADD = 47, ALL = 48, ALTER = 49, ANALYZE = 50, 
-    AND = 51, AS = 52, ASC = 53, ASCENDING = 54, ATTACH = 55, BEGIN = 56, 
-    BY = 57, CALL = 58, CASE = 59, CAST = 60, CHECKPOINT = 61, COLUMN = 62, 
-    COMMENT = 63, COMMIT = 64, COMMIT_SKIP_CHECKPOINT = 65, CONSTRAINT = 66, 
-    CONSTRAINTS = 67, CONTAINS = 68, COPY = 69, COUNT = 70, CREATE = 71, 
-    CSR = 72, CYCLE = 73, DATABASE = 74, DBTYPE = 75, DEFAULT = 76, DELETE = 77, 
-    DESC = 78, DESCENDING = 79, DETACH = 80, DISTINCT = 81, DROP = 82, ELSE = 83, 
-    END = 84, ENDS = 85, EXISTS = 86, EXPLAIN = 87, EXPORT = 88, EXTENSION = 89, 
-    FALSE = 90, FROM = 91, FORCE = 92, FOR = 93, GLOB = 94, GRAPH = 95, 
-    GROUP = 96, HASH = 97, HEADERS = 98, HINT = 99, IMPORT = 100, INDEX = 101, 
-    IF = 102, IN = 103, INCREMENT = 104, INSTALL = 105, IS = 106, JOIN = 107, 
-    KEY = 108, LIMIT = 109, LIST = 110, LOAD = 111, LOGICAL = 112, MACRO = 113, 
-    MATCH = 114, MAXVALUE = 115, MERGE = 116, MINVALUE = 117, MULTI_JOIN = 118, 
-    NO = 119, NODE = 120, NOT = 121, NONE = 122, NULL_ = 123, ON = 124, 
-    ONLY = 125, OPTIONS = 126, OPTIONAL = 127, OR = 128, ORDER = 129, PRIMARY = 130, 
-    PROFILE = 131, PROJECT = 132, RANGE = 133, READ = 134, REL = 135, RENAME = 136, 
-    REQUIRE = 137, RETURN = 138, ROLLBACK = 139, ROLLBACK_SKIP_CHECKPOINT = 140, 
-    SEQUENCE = 141, SET = 142, SHOW = 143, SORTED = 144, SHORTEST = 145, 
-    START = 146, STARTS = 147, STRUCT = 148, TABLE = 149, THEN = 150, TO = 151, 
-    TRAIL = 152, TRANSACTION = 153, TRUE = 154, TYPE = 155, UNION = 156, 
-    UNIQUE = 157, UNWIND = 158, UNINSTALL = 159, UPDATE = 160, USE = 161, 
-    WHEN = 162, WHERE = 163, WITH = 164, WRITE = 165, WSHORTEST = 166, XOR = 167, 
-    SINGLE = 168, YIELD = 169, USER = 170, PARTITION = 171, PARTITIONS = 172, 
-    PASSWORD = 173, ROLE = 174, MAP = 175, INTERVAL = 176, DECIMAL = 177, 
-    STAR = 178, L_SKIP = 179, INVALID_NOT_EQUAL = 180, COLON = 181, DOTDOT = 182, 
-    MINUS = 183, FACTORIAL = 184, StringLiteral = 185, EscapedChar = 186, 
-    DecimalInteger = 187, HexLetter = 188, HexDigit = 189, Digit = 190, 
-    NonZeroDigit = 191, NonZeroOctDigit = 192, ZeroDigit = 193, ExponentDecimalReal = 194, 
-    RegularDecimalReal = 195, UnescapedSymbolicName = 196, IdentifierStart = 197, 
-    IdentifierPart = 198, EscapedSymbolicName = 199, SP = 200, WHITESPACE = 201, 
-    CypherComment = 202, Unknown = 203
+    T__44 = 45, ACYCLIC = 46, ANY = 47, ADD = 48, ALL = 49, ALTER = 50, 
+    ANALYZE = 51, AND = 52, AS = 53, ASC = 54, ASCENDING = 55, ATTACH = 56, 
+    BEGIN = 57, BY = 58, CALL = 59, CASE = 60, CAST = 61, CHECKPOINT = 62, 
+    COLUMN = 63, COMMENT = 64, COMMIT = 65, COMMIT_SKIP_CHECKPOINT = 66, 
+    CONSTRAINT = 67, CONSTRAINTS = 68, CONTAINS = 69, COPY = 70, COUNT = 71, 
+    CREATE = 72, CSR = 73, CYCLE = 74, DATABASE = 75, DBTYPE = 76, DEFAULT = 77, 
+    DELETE = 78, DESC = 79, DESCENDING = 80, DETACH = 81, DISTINCT = 82, 
+    DROP = 83, ELSE = 84, END = 85, ENDS = 86, EXISTS = 87, EXPLAIN = 88, 
+    EXPORT = 89, EXTENSION = 90, FALSE = 91, FROM = 92, FORCE = 93, FOR = 94, 
+    GLOB = 95, GRAPH = 96, GROUP = 97, HASH = 98, HEADERS = 99, HINT = 100, 
+    IMPORT = 101, INDEX = 102, IF = 103, IN = 104, INCREMENT = 105, INSTALL = 106, 
+    IS = 107, JOIN = 108, KEY = 109, LIMIT = 110, LIST = 111, LOAD = 112, 
+    LOGICAL = 113, MACRO = 114, MATCH = 115, MAXVALUE = 116, MERGE = 117, 
+    MINVALUE = 118, MULTI_JOIN = 119, NO = 120, NODE = 121, NOT = 122, NONE = 123, 
+    NULL_ = 124, ON = 125, ONLY = 126, OPTIONS = 127, OPTIONAL = 128, OR = 129, 
+    ORDER = 130, PRIMARY = 131, PROFILE = 132, PROJECT = 133, RANGE = 134, 
+    READ = 135, REL = 136, RENAME = 137, REQUIRE = 138, RETURN = 139, ROLLBACK = 140, 
+    ROLLBACK_SKIP_CHECKPOINT = 141, SEQUENCE = 142, SET = 143, SHOW = 144, 
+    SORTED = 145, SHORTEST = 146, START = 147, STARTS = 148, STRUCT = 149, 
+    TABLE = 150, THEN = 151, TO = 152, TRAIL = 153, TRANSACTION = 154, TRUE = 155, 
+    TYPE = 156, UNION = 157, UNIQUE = 158, UNWIND = 159, UNINSTALL = 160, 
+    UPDATE = 161, USE = 162, WHEN = 163, WHERE = 164, WITH = 165, WRITE = 166, 
+    WSHORTEST = 167, XOR = 168, SINGLE = 169, YIELD = 170, USER = 171, PARTITION = 172, 
+    PARTITIONS = 173, PASSWORD = 174, ROLE = 175, MAP = 176, INTERVAL = 177, 
+    DECIMAL = 178, STAR = 179, L_SKIP = 180, INVALID_NOT_EQUAL = 181, COLON = 182, 
+    DOTDOT = 183, MINUS = 184, FACTORIAL = 185, StringLiteral = 186, EscapedChar = 187, 
+    DecimalInteger = 188, HexLetter = 189, HexDigit = 190, Digit = 191, 
+    NonZeroDigit = 192, NonZeroOctDigit = 193, ZeroDigit = 194, ExponentDecimalReal = 195, 
+    RegularDecimalReal = 196, UnescapedSymbolicName = 197, IdentifierStart = 198, 
+    IdentifierPart = 199, EscapedSymbolicName = 200, SP = 201, WHITESPACE = 202, 
+    CypherComment = 203, Unknown = 204
   };
 
   enum {
@@ -2172,6 +2172,8 @@ public:
     OC_ExpressionContext *oC_Expression();
     std::vector<antlr4::tree::TerminalNode *> SP();
     antlr4::tree::TerminalNode* SP(size_t i);
+    OC_VariableContext *oC_Variable();
+    IC_PropertiesContext *iC_Properties();
 
    
   };

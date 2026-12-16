@@ -32,6 +32,7 @@ public:
 
 private:
     std::vector<PatternElement> patternElements;
+    // Same item shapes as SetClause.
     std::vector<parsed_expr_pair> onMatchSetItems;
     std::vector<parsed_expr_pair> onCreateSetItems;
 };

@@ -14,6 +14,7 @@ public:
     inline const std::vector<parsed_expr_pair>& getSetItemsRef() const { return setItems; }
 
 private:
+    // (n.x, value) for `n.x = value`; (n, properties) for `n += properties`.
     std::vector<parsed_expr_pair> setItems;
 };
 

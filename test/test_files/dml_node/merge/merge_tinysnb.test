@@ -270,3 +270,32 @@ Binder exception: Cannot set property ID in table person because it is used as p
 21
 25
 13
+
+-CASE MergeActionSetMap
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY, title STRING, count INT64)
+---- ok
+-STATEMENT CREATE REL TABLE Cites(FROM Doc TO Doc, note STRING, weight INT64)
+---- ok
+-STATEMENT MERGE (n:Doc {filename: 'a'}) ON CREATE SET n = {title: 'created', count: 1} ON MATCH SET n = {title: 'matched'} RETURN n.title, n.count
+---- 1
+created|1
+-STATEMENT MERGE (n:Doc {filename: 'a'}) ON CREATE SET n = {title: 'created', count: 1} ON MATCH SET n = {title: 'matched'} RETURN n.title, n.count
+---- 1
+matched|1
+-STATEMENT MATCH (n:Doc) RETURN n.filename, n.title, n.count
+---- 1
+a|matched|1
+-STATEMENT CREATE (:Doc {filename: 'b'})
+---- ok
+-STATEMENT MATCH (a:Doc {filename: 'a'}), (b:Doc {filename: 'b'}) MERGE (a)-[r:Cites]->(b) ON CREATE SET r = {note: 'created', weight: 1} ON MATCH SET r = {note: 'matched'} RETURN r.note, r.weight
+---- 1
+created|1
+-STATEMENT MATCH (a:Doc {filename: 'a'}), (b:Doc {filename: 'b'}) MERGE (a)-[r:Cites]->(b) ON CREATE SET r = {note: 'created', weight: 1} ON MATCH SET r = {note: 'matched'} RETURN r.note, r.weight
+---- 1
+matched|1
+-STATEMENT MERGE (n:Doc {filename: 'a'}) ON MATCH SET n = {filename: 'b'}
+---- error
+Binder exception: Cannot set property filename in table Doc because it is used as primary key. Try delete and then insert.
+-STATEMENT MERGE (n:Doc {filename: 'a'}) ON CREATE SET n = {bogus: 1}
+---- error
+Binder exception: Cannot find property bogus for n.
