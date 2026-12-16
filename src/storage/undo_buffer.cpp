@@ -55,6 +55,7 @@ struct VectorUpdateRecord {
     idx_t vectorIdx;
     VectorUpdateInfo* vectorUpdateInfo;
     transaction_t version; // This is used during roll back.
+    const VersionRecordHandler* versionRecordHandler;
     catalog::Catalog* ownerCatalog;
 };
 
@@ -152,7 +153,7 @@ void UndoBuffer::createVectorUpdateInfo(UpdateInfo* updateInfo, const idx_t vect
     *reinterpret_cast<UndoRecordHeader*>(buffer) = recordHeader;
     buffer += sizeof(UndoRecordHeader);
     const VectorUpdateRecord vectorUpdateRecord{updateInfo, vectorIdx, vectorUpdateInfo, version,
-        versionRecordHandler->getOwnerCatalog()};
+        versionRecordHandler, versionRecordHandler->getOwnerCatalog()};
     *reinterpret_cast<VectorUpdateRecord*>(buffer) = vectorUpdateRecord;
 }
 
@@ -248,11 +249,13 @@ void UndoBuffer::commitVersionInfo(ClientContext* context, UndoRecordType record
             undoRecord.versionRecordHandler->applyFuncToChunkedGroups(
                 &ChunkedNodeGroup::commitInsert, undoRecord.nodeGroupIdx, undoRecord.startRow,
                 undoRecord.numRows, commitTS);
+            undoRecord.versionRecordHandler->onCommittedChange();
         } break;
         case UndoRecordType::DELETE_INFO: {
             undoRecord.versionRecordHandler->applyFuncToChunkedGroups(
                 &ChunkedNodeGroup::commitDelete, undoRecord.nodeGroupIdx, undoRecord.startRow,
                 undoRecord.numRows, commitTS);
+            undoRecord.versionRecordHandler->onCommittedChange();
         } break;
         default: {
             UNREACHABLE_CODE;
@@ -268,6 +271,7 @@ void UndoBuffer::commitVectorUpdateInfo(ClientContext* context, const uint8_t* r
         DASSERT(undoRecord.updateInfo);
         DASSERT(undoRecord.vectorUpdateInfo);
         undoRecord.updateInfo->commit(undoRecord.vectorIdx, undoRecord.vectorUpdateInfo, commitTS);
+        undoRecord.versionRecordHandler->onCommittedChange();
     });
 }
 

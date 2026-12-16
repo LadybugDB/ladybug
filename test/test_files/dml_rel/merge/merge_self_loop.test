@@ -1,0 +1,150 @@
+-DATASET CSV empty
+-TEST_FWD_ONLY_REL
+--
+
+-CASE MergeSelfLoop
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE Cites(FROM Doc TO Doc, note STRING);
+---- ok
+-STATEMENT CREATE (:Doc {filename: 'a'}), (:Doc {filename: 'b'}), (:Doc {filename: 'c'});
+---- ok
+-STATEMENT MATCH (a:Doc {filename: 'a'}) MERGE (a)-[r:Cites {note: 'x'}]->(a) RETURN r.note;
+---- 1
+x
+-STATEMENT MATCH (a:Doc {filename: 'a'}) MERGE (a)-[r:Cites {note: 'x'}]->(a) RETURN r.note;
+---- 1
+x
+-STATEMENT MATCH (a:Doc {filename: 'b'}) MERGE (a)<-[r:Cites]-(a) ON CREATE SET r.note = 'created' ON MATCH SET r.note = 'matched' RETURN r.note;
+---- 1
+created
+-STATEMENT MATCH (a:Doc {filename: 'b'}) MERGE (a)<-[r:Cites]-(a) ON CREATE SET r.note = 'created' ON MATCH SET r.note = 'matched' RETURN r.note;
+---- 1
+matched
+-STATEMENT MATCH (a:Doc)-[r:Cites]->(b:Doc) RETURN a.filename, b.filename, r.note;
+---- 2
+a|a|x
+b|b|matched
+
+-CASE MergeSelfLoopForEveryRow
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE Cites(FROM Doc TO Doc, note STRING);
+---- ok
+-STATEMENT CREATE (:Doc {filename: 'a'}), (:Doc {filename: 'b'}), (:Doc {filename: 'c'});
+---- ok
+-STATEMENT MATCH (a:Doc {filename: 'a'}) CREATE (a)-[:Cites {note: 'old'}]->(a);
+---- ok
+-STATEMENT MATCH (a:Doc) MERGE (a)-[r:Cites]->(a) ON CREATE SET r.note = 'new' RETURN a.filename, r.note;
+---- 3
+a|old
+b|new
+c|new
+-STATEMENT UNWIND [1, 2] AS i MATCH (a:Doc {filename: 'b'}) MERGE (a)-[r:Cites {note: 'twice'}]->(a) RETURN r.note;
+---- 2
+twice
+twice
+-STATEMENT UNWIND [1, 2] AS i MATCH (a:Doc {filename: 'c'}) MERGE (a)-[r:Cites {note: 'once'}]->(a);
+---- ok
+-STATEMENT MATCH (a:Doc)-[r:Cites]->(b:Doc) RETURN a.filename, b.filename, r.note;
+---- 5
+a|a|old
+b|b|new
+b|b|twice
+c|c|new
+c|c|once
+
+-CASE MergeSelfLoopActionsReadTheNode
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE Cites(FROM Doc TO Doc, note STRING);
+---- ok
+-STATEMENT CREATE (:Doc {filename: 'a'}), (:Doc {filename: 'b'});
+---- ok
+-STATEMENT MATCH (a:Doc {filename: 'a'}) CREATE (a)-[:Cites]->(a);
+---- ok
+-STATEMENT MATCH (a:Doc) MERGE (a)-[r:Cites]->(a) ON CREATE SET r.note = 'created on ' + a.filename ON MATCH SET r.note = 'matched on ' + a.filename RETURN r.note;
+---- 2
+matched on a
+created on b
+
+-CASE MergeSelfLoopWithItsNode
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE Cites(FROM Doc TO Doc, note STRING);
+---- ok
+-STATEMENT MERGE (a:Doc {filename: 'a'})-[r:Cites {note: 'x'}]->(a) RETURN a.filename, r.note;
+---- 1
+a|x
+-STATEMENT MERGE (a:Doc {filename: 'a'})-[r:Cites {note: 'x'}]->(a) RETURN a.filename, r.note;
+---- 1
+a|x
+-STATEMENT MATCH (a:Doc)-[r:Cites]->(b:Doc) RETURN a.filename, b.filename, r.note;
+---- 1
+a|a|x
+-STATEMENT MATCH (a:Doc) RETURN count(*);
+---- 1
+1
+
+-CASE MergeTwoSelfLoops
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE Cites(FROM Doc TO Doc, note STRING);
+---- ok
+-STATEMENT CREATE (:Doc {filename: 'a'});
+---- ok
+-STATEMENT MATCH (a:Doc {filename: 'a'}) MERGE (a)-[r:Cites]->(a)-[s:Cites {note: 's'}]->(a) RETURN r.note, s.note, end_node(r).filename, end_node(s).filename;
+---- 1
+|s|a|a
+-STATEMENT MATCH (a:Doc)-[r:Cites]->(b:Doc) RETURN a.filename, b.filename, r.note;
+---- 2
+a|a|
+a|a|s
+
+-CASE MergeSelfLoopThenReadTheRel
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE Cites(FROM Doc TO Doc, note STRING);
+---- ok
+-STATEMENT CREATE (:Doc {filename: 'a'}), (:Doc {filename: 'b'});
+---- ok
+-STATEMENT MATCH (a:Doc {filename: 'a'}) MERGE (a)-[r:Cites {note: 'x'}]->(a) RETURN start_node(r).filename, end_node(r).filename;
+---- 1
+a|a
+-STATEMENT MATCH (a:Doc {filename: 'b'}) MERGE (a)-[r:Cites {note: 'y'}]->(a) WITH a, r MATCH (a)-[s:Cites]->(d:Doc) RETURN d.filename, s.note, r.note;
+---- 1
+b|y|y
+-STATEMENT MATCH (a:Doc {filename: 'b'}) MERGE (a)-[r:Cites {note: 'y'}]->(a) SET r.note = 'z' RETURN r.note;
+---- 1
+z
+-STATEMENT MATCH (a:Doc {filename: 'a'}) MERGE (a)-[r:Cites {note: 'x'}]->(a) DELETE r;
+---- ok
+-STATEMENT MATCH (a:Doc {filename: 'a'}) MERGE (a)-[r:Cites {note: 'gone'}]->(a) DELETE r;
+---- ok
+-STATEMENT MATCH (a:Doc)-[r:Cites]->(b:Doc) RETURN a.filename, b.filename, r.note;
+---- 1
+b|b|z
+
+-CASE MergeSelfLoopOnRelBetweenTwoTables
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE Author(name STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE WrittenBy(FROM Doc TO Author);
+---- ok
+-STATEMENT CREATE (:Doc {filename: 'a'}), (:Author {name: 'b'});
+---- ok
+-STATEMENT MATCH (a) CREATE (a)-[:WrittenBy]->(a);
+---- error
+Binder exception: Cannot find a label for relationship  that connects to all of its neighbour nodes.
+-STATEMENT MATCH (a) MERGE (a)-[r:WrittenBy]->(a);
+---- error
+Binder exception: Cannot find a label for relationship r that connects to all of its neighbour nodes.
+-STATEMENT MATCH (a:Doc) MERGE (a)-[r:WrittenBy]->(a);
+---- error
+Binder exception: Cannot find a label for relationship r that connects to all of its neighbour nodes.
+-STATEMENT CREATE REL TABLE Reviews(FROM Doc TO Author, FROM Author TO Doc);
+---- ok
+-STATEMENT MATCH (a:Doc) MERGE (a)-[r:Reviews]->(a);
+---- error
+Binder exception: Cannot find a valid label in r that connects Doc and Doc.

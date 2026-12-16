@@ -31,8 +31,8 @@ std::string QueryPrimaryKeyLookupPrintInfo::toString() const {
 void QueryPrimaryKeyLookup::initGlobalStateInternal(ExecutionContext* context) {
     if (tables.size() == 1) {
         auto* table = tables[0];
-        if (table->tryGetPrimaryKeyIndex() == nullptr && table->canUseInMemPKIndex()) {
-            auto* transaction = transaction::Transaction::Get(*context->clientContext);
+        auto* transaction = transaction::Transaction::Get(*context->clientContext);
+        if (table->tryGetPrimaryKeyIndex(transaction) == nullptr && table->canUseInMemPKIndex()) {
             table->getOrBuildInMemPKIndex(transaction, context->clientContext);
         }
     }

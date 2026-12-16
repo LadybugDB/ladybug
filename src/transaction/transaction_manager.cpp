@@ -378,6 +378,12 @@ void TransactionManager::vacuumInMemoryUpdates(main::ClientContext& clientContex
     for (auto* sm : managers) {
         sm->vacuumInMemoryUpdates(horizon);
     }
+    clientContext.getDatabase()->getCatalog()->pruneObsoleteVersions(horizon);
+    if (auto* dbManager = main::DatabaseManager::Get(clientContext)) {
+        for (auto* graphCatalog : dbManager->getGraphs()) {
+            graphCatalog->pruneObsoleteVersions(horizon);
+        }
+    }
 }
 
 void TransactionManager::checkpoint(main::ClientContext& clientContext) {
@@ -433,7 +439,7 @@ bool TransactionManager::hasLocalWriterOtherThan(const std::string& ownerCatalog
 
 TransactionManager* TransactionManager::Get(const main::ClientContext& context) {
     if (context.getAttachedDatabase() != nullptr) {
-        context.getAttachedDatabase()->getTransactionManager();
+        return context.getAttachedDatabase()->getTransactionManager();
     }
     return context.getDatabase()->getTransactionManager();
 }

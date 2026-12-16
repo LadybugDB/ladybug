@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <functional>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -43,6 +45,8 @@ class OnDiskHashIndex {
 public:
     virtual ~OnDiskHashIndex() = default;
     virtual bool checkpoint(PageAllocator& pageAllocator) = 0;
+    virtual bool checkpoint(PageAllocator& pageAllocator,
+        const std::function<bool(common::offset_t)>& isDeadOffset) = 0;
     virtual bool checkpointInMemory() = 0;
     virtual bool rollbackInMemory() = 0;
     virtual void rollbackCheckpoint() = 0;
@@ -179,7 +183,11 @@ public:
     bool tryLock() override { return localStorage->tryLock(); }
     std::unique_lock<std::shared_mutex> adoptLock() override { return localStorage->adoptLock(); }
 
-    bool checkpoint(PageAllocator& pageAllocator) override;
+    bool checkpoint(PageAllocator& pageAllocator) override {
+        return checkpoint(pageAllocator, nullptr);
+    }
+    bool checkpoint(PageAllocator& pageAllocator,
+        const std::function<bool(common::offset_t)>& isDeadOffset) override;
     bool checkpointInMemory() override;
     bool rollbackInMemory() override;
     void rollbackCheckpoint() override;
@@ -239,6 +247,8 @@ private:
     }
     void deleteFromPersistentIndex(const transaction::Transaction* transaction, Key key,
         visible_func isVisible);
+    bool vacuumDeadEntries(const transaction::Transaction* transaction,
+        const std::function<bool(common::offset_t)>& isDeadOffset);
 
     entry_pos_t findMatchedEntryInSlot(const transaction::Transaction* transaction,
         const OnDiskSlotType& slot, Key key, uint8_t fingerprint,
@@ -343,6 +353,7 @@ private:
     const HashIndexHeader& indexHeaderForReadTrx;
     HashIndexHeader& indexHeaderForWriteTrx;
     MemoryManager& memoryManager;
+    bool hasVacuumChanges = false;
 };
 
 template<>
@@ -576,6 +587,15 @@ public:
     void checkpointInMemory() override;
     void checkpoint(main::ClientContext*, storage::PageAllocator& pageAllocator,
         ShadowFile&) override;
+    void checkpointWithVacuum(main::ClientContext* context, storage::PageAllocator& pageAllocator,
+        ShadowFile& shadowFile_, const std::function<bool(common::offset_t)>& isDeadOffset,
+        bool clearDeadFlagOnFinalize);
+    void markMayHaveDeadEntries() { mayHaveDeadEntries.store(true, std::memory_order_release); }
+    bool hasPotentialDeadEntries() const {
+        return mayHaveDeadEntries.load(std::memory_order_acquire);
+    }
+    void clearMayHaveDeadEntries() { mayHaveDeadEntries.store(false, std::memory_order_release); }
+    uint64_t getTotalPersistentEntries() const;
     OverflowFile* getOverflowFile() const { return overflowFile.get(); }
     const ShadowFile& getShadowFile() const { return shadowFile; }
 
@@ -633,6 +653,8 @@ private:
     // cannot leave dangling page IDs behind.
     common::page_idx_t stagedFirstHeaderPage = common::INVALID_PAGE_IDX;
     common::page_idx_t stagedOverflowHeaderPage = common::INVALID_PAGE_IDX;
+    std::atomic<bool> mayHaveDeadEntries{false};
+    bool stagedClearDeadEntries = false;
 };
 
 } // namespace storage

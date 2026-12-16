@@ -72,8 +72,9 @@ void CreateIndex::executeInternal(ExecutionContext* context) {
         }
     }
     auto* table = storageManager->getTable(info.tableID)->ptrCast<storage::NodeTable>();
-    const auto storageIndexNameExists = table->getIndex(info.indexName).has_value();
-    auto storagePKIndexExists = table->tryGetPrimaryKeyIndex() != nullptr;
+    const auto storageIndexNameExists = table->getIndex(transaction, info.indexName).has_value();
+    auto* existingPKIndex = table->tryGetPrimaryKeyIndex(transaction);
+    auto storagePKIndexExists = existingPKIndex != nullptr;
     const auto canCreatePhysicalIndex =
         !storageIndexNameExists && (!info.isPrimary || !storagePKIndexExists);
     auto indexTypeOptional = storageManager->getIndexType(info.indexType);
@@ -82,29 +83,30 @@ void CreateIndex::executeInternal(ExecutionContext* context) {
     }
     const auto& indexType = indexTypeOptional.value().get();
     if (info.isPrimary && storagePKIndexExists &&
-        table->tryGetPrimaryKeyIndex()->getIndexInfo().indexType != indexType.typeName) {
+        existingPKIndex->getIndexInfo().indexType != indexType.typeName) {
         throw BinderException(std::format(
             "Cannot create {} index because the table already has a {} primary-key index.",
-            indexType.typeName, table->tryGetPrimaryKeyIndex()->getIndexInfo().indexType));
+            indexType.typeName, existingPKIndex->getIndexInfo().indexType));
     }
+    std::unique_ptr<storage::Index> builtIndex;
     if (canCreatePhysicalIndex) {
         storage::IndexInfo indexInfo{info.indexName, indexType.typeName, info.tableID,
             {info.columnID}, {info.keyDataType}, info.isPrimary,
             indexType.definitionType == storage::IndexDefinitionType::BUILTIN};
-        std::unique_ptr<storage::Index> index;
         if (StringUtils::caseInsensitiveEquals(indexType.typeName,
                 storage::PrimaryKeyIndex::getIndexType().typeName)) {
-            index = storage::PrimaryKeyIndex::createNewIndex(std::move(indexInfo),
+            builtIndex = storage::PrimaryKeyIndex::createNewIndex(std::move(indexInfo),
                 storageManager->isInMemory(), *memoryManager,
                 *storageManager->getDataFH()->getPageManager(), &storageManager->getShadowFile());
         } else if (StringUtils::caseInsensitiveEquals(indexType.typeName,
                        storage::ArtPrimaryKeyIndex::getIndexType().typeName)) {
-            index = storage::ArtPrimaryKeyIndex::createNewIndex(std::move(indexInfo));
+            builtIndex = storage::ArtPrimaryKeyIndex::createNewIndex(std::move(indexInfo));
         } else {
             throw BinderException(
                 std::format("Index type {} is not supported by CREATE INDEX.", indexType.typeName));
         }
-        table->buildIndexAndAdd(clientContext, std::move(index), context->queryID);
+        // Build before touching catalog or table so build failures leave zero side effects.
+        table->buildIndex(clientContext, *builtIndex, context->queryID);
         storagePKIndexExists = storagePKIndexExists || info.isPrimary;
     }
     if (!storageIndexNameExists) {
@@ -112,21 +114,25 @@ void CreateIndex::executeInternal(ExecutionContext* context) {
             storage::ArtPrimaryKeyIndex::getIndexType().typeName);
         bool useCheckpointInsteadOfWAL = false;
         if (transaction->shouldLogToWAL() && isArtIndex) {
-            auto physicalIndex = table->getIndex(info.indexName);
-            DASSERT(physicalIndex.has_value());
+            auto* physicalIndex = builtIndex != nullptr ?
+                                      builtIndex.get() :
+                                      table->getIndex(transaction, info.indexName).value();
             const auto treeSize =
-                physicalIndex.value()->cast<storage::ArtPrimaryKeyIndex>().getSerializedTreeSize();
+                physicalIndex->cast<storage::ArtPrimaryKeyIndex>().getSerializedTreeSize();
             useCheckpointInsteadOfWAL = treeSize > getCreateIndexWalThreshold();
         }
-        catalog->createIndex(transaction,
+        const auto indexOID = catalog->createIndex(transaction,
             std::make_unique<IndexCatalogEntry>(indexType.typeName, info.tableID, info.indexName,
                 std::vector<property_id_t>{info.propertyID},
                 std::make_unique<BuiltinIndexAuxInfo>()),
             transaction->shouldLogToWAL() && isArtIndex && !useCheckpointInsteadOfWAL);
+        if (builtIndex != nullptr) {
+            table->addIndex(transaction, indexOID, std::move(builtIndex));
+        }
         if (useCheckpointInsteadOfWAL) {
             transaction->setForceCheckpoint();
         } else if (transaction->shouldLogToWAL() && isArtIndex) {
-            auto physicalIndex = table->getIndex(info.indexName);
+            auto physicalIndex = table->getIndex(transaction, info.indexName);
             DASSERT(physicalIndex.has_value());
             auto treeBytes =
                 physicalIndex.value()->cast<storage::ArtPrimaryKeyIndex>().serializeTreeToBytes();

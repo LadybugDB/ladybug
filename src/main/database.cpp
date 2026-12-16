@@ -1,5 +1,7 @@
 #include "main/database.h"
 
+#include "catalog/catalog.h"
+#include "catalog/catalog_entry/table_catalog_entry.h"
 #include "extension/binder_extension.h"
 #include "extension/extension_manager.h"
 #include "extension/mapper_extension.h"
@@ -279,11 +281,13 @@ void Database::initMembers(std::string_view dbPath, construct_bm_func_t initBmFu
 #endif
 
         catalog = std::make_unique<Catalog>();
+        catalog->setGlobalPlanVersionCounter(&globalCatalogPlanVersion);
         storageManager = std::make_unique<StorageManager>(databasePath, dbConfig->readOnly,
             dbConfig->enableChecksums, *memoryManager, dbConfig->enableCompression,
             dbConfig->enableDefaultHashIndex, vfs.get(), dbConfig->enableInMemoryHashIndex);
         transactionManager = std::make_unique<TransactionManager>(storageManager->getWAL());
         databaseManager = std::make_unique<DatabaseManager>();
+        databaseManager->setGlobalPlanVersionCounter(&globalCatalogPlanVersion);
 
         extensionManager = std::make_unique<extension::ExtensionManager>();
         dbLifeCycleManager = std::make_shared<DatabaseLifeCycleManager>();
@@ -443,6 +447,41 @@ void Database::validatePathInReadOnly() const {
 uint64_t Database::getNextQueryID() {
     std::unique_lock lock(queryIDGenerator.queryIDLock);
     return queryIDGenerator.queryID++;
+}
+
+catalog::TableCatalogEntry* Database::retainPartitionedScanEntry(
+    std::unique_ptr<catalog::TableCatalogEntry> entry, const void* scanFunctionIdentity) {
+    std::lock_guard lck{scanEntryCacheMtx};
+    const auto currentVersion = getGlobalCatalogPlanVersion();
+    if (scanEntryCacheVersion != currentVersion) {
+        const auto nowTS =
+            transactionManager != nullptr ? transactionManager->getLastTimestamp() : 0;
+        for (auto& [_, oldEntry] : scanEntryCache) {
+            retiredScanEntries.push_back(RetiredScanEntry{nowTS, std::move(oldEntry)});
+        }
+        scanEntryCache.clear();
+        scanEntryCacheVersion = currentVersion;
+    }
+    // Capture snapshotHorizon AFTER moving obsolete entries out of scanEntryCache under
+    // scanEntryCacheMtx so any transaction that already obtained a raw pointer from the cache
+    // is guaranteed to have startTS <= retiredAtTS (keeping retiredAtTS < horizon false until
+    // that transaction finishes). Never evict horizon-pinned entries.
+    if (!retiredScanEntries.empty()) {
+        const auto horizon = transactionManager != nullptr ? transactionManager->snapshotHorizon() :
+                                                             common::INVALID_TRANSACTION;
+        while (
+            !retiredScanEntries.empty() && (horizon == common::INVALID_TRANSACTION ||
+                                               retiredScanEntries.front().retiredAtTS < horizon)) {
+            retiredScanEntries.pop_front();
+        }
+    }
+    auto [it, inserted] = scanEntryCache.emplace(scanFunctionIdentity, std::move(entry));
+    return it->second.get();
+}
+
+size_t Database::getRetiredScanEntryCount() const {
+    std::lock_guard lck{scanEntryCacheMtx};
+    return retiredScanEntries.size();
 }
 
 } // namespace main

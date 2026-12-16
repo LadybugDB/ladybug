@@ -1,5 +1,6 @@
 add_library(lbug_storage_local_storage
         OBJECT
+        local_index_delta.cpp
         local_node_table.cpp
         local_rel_table.cpp
         local_storage.cpp)

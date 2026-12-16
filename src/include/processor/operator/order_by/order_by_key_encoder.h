@@ -86,6 +86,14 @@ public:
 
     inline void clear() { keyBlocks.clear(); }
 
+    static void getEncodingFunction(common::PhysicalTypeID physicalType, encode_function_t& func);
+
+    // Encodes the value of a flat vector as encodeKeys does, DESC flip included, into
+    // getEncodingSize(vector.dataType) bytes.
+    static void encodeFlatValue(const common::ValueVector& vector,
+        const encode_function_t& encodeFunction, bool isAscOrder, bool swapBytes,
+        uint8_t* resultPtr);
+
 private:
     template<typename type>
     static inline void encodeTemplate(const uint8_t* data, uint8_t* resultPtr, bool swapBytes) {
@@ -102,8 +110,6 @@ private:
     void flipBytesIfNecessary(uint32_t keyColIdx, uint8_t* tuplePtr, uint32_t numEntriesToEncode,
         common::LogicalType& type);
 
-    void encodeFlatVector(common::ValueVector* vector, uint8_t* tuplePtr, uint32_t keyColIdx);
-
     void encodeUnflatVector(common ::ValueVector* vector, uint8_t* tuplePtr, uint32_t encodedTuples,
         uint32_t numEntriesToEncode, uint32_t keyColIdx);
 
@@ -113,8 +119,6 @@ private:
     void encodeFTIdx(uint32_t numEntriesToEncode, uint8_t* tupleInfoPtr);
 
     void allocateMemoryIfFull();
-
-    static void getEncodingFunction(common::PhysicalTypeID physicalType, encode_function_t& func);
 
 private:
     storage::MemoryManager* memoryManager;

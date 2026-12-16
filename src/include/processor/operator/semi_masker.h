@@ -11,15 +11,70 @@ namespace processor {
 
 class BaseSemiMasker;
 
+// One thread's masks. Offsets are buffered per table and reach a mask in batches, so
+// SemiMaskerSharedState::mergeToGlobal() flushes the buffers before it reads the masks.
 struct SemiMaskerLocalState {
-    common::table_id_map_t<std::unique_ptr<common::SemiMask>> localMasksPerTable;
-    common::SemiMask* singleTableRef = nullptr;
+    struct BufferedMask {
+        // Offsets per batch. A batch only has to be long enough for runs of nearby offsets
+        // to share one SemiMask::maskMany() call, and longer ones gain nothing more; 512
+        // offsets are 4 KB.
+        static constexpr uint64_t BATCH_SIZE = 512;
 
-    void maskSingleTable(common::offset_t offset) const { singleTableRef->mask(offset); }
-    void maskMultiTable(common::nodeID_t nodeID) const {
-        DASSERT(localMasksPerTable.contains(nodeID.tableID));
-        localMasksPerTable.at(nodeID.tableID)->mask(nodeID.offset);
+        explicit BufferedMask(std::unique_ptr<common::SemiMask> ownMask)
+            : mask{ownMask.get()}, ownMask{std::move(ownMask)} {}
+        explicit BufferedMask(common::SemiMask* sharedMask) : mask{sharedMask} {}
+
+        // Allocates the buffer; add() needs it. A thread may see no node of most tables of a
+        // masker, so the buffer comes when its table does rather than with the mask.
+        void reserve() {
+            if (pending == nullptr) {
+                // Not std::make_unique, which would zero the buffer.
+                pending = std::unique_ptr<common::offset_t[]>(new common::offset_t[BATCH_SIZE]);
+            }
+        }
+        void add(common::offset_t offset) {
+            DASSERT(pending != nullptr);
+            pending[numPending++] = offset;
+            if (numPending == BATCH_SIZE) {
+                flush();
+            }
+        }
+        void flush() {
+            if (numPending == 0) {
+                return;
+            }
+            mask->maskMany(std::span{pending.get(), numPending});
+            numPending = 0;
+        }
+
+        // The thread's own mask, or one that the masker's threads share.
+        common::SemiMask* mask;
+        std::unique_ptr<common::SemiMask> ownMask;
+        std::unique_ptr<common::offset_t[]> pending;
+        uint64_t numPending = 0;
+    };
+
+    void maskSingleTable(common::offset_t offset) const { singleTableRef->add(offset); }
+    void maskMultiTable(common::nodeID_t nodeID) {
+        // Consecutive nodes are mostly of one table: look a table's mask up when it changes.
+        if (lastMask == nullptr || nodeID.tableID != lastTableID) {
+            DASSERT(masksPerTable.contains(nodeID.tableID));
+            lastMask = &masksPerTable.at(nodeID.tableID);
+            lastMask->reserve();
+            lastTableID = nodeID.tableID;
+        }
+        lastMask->add(nodeID.offset);
     }
+    void flush() {
+        for (auto& [_, mask] : masksPerTable) {
+            mask.flush();
+        }
+    }
+
+    common::table_id_map_t<BufferedMask> masksPerTable;
+    BufferedMask* singleTableRef = nullptr;
+    common::table_id_t lastTableID = common::INVALID_TABLE_ID;
+    BufferedMask* lastMask = nullptr;
 };
 
 class SemiMaskerSharedState {
@@ -32,14 +87,24 @@ public:
 
     void mergeToGlobal();
 
-    // Re-arm the state for another execution of a cached physical plan. Local states (and the
-    // masks they fill) are recreated by every worker thread via appendLocalState(); keeping
+    // Re-arm the state for another execution of a cached physical plan. Local states and the
+    // masks they fill, the shared ones included, are recreated via appendLocalState(); keeping
     // entries from a previous execution would re-merge that execution's node offsets into the
     // global masks.
-    void resetForReuse() { localInfos.clear(); }
+    void resetForReuse() {
+        localInfos.clear();
+        sharedMasks.clear();
+    }
 
 private:
+    // The mask of a table that the masker's threads all add to. The caller holds `mtx`, or is
+    // the only thread left.
+    common::SemiMask* getSharedMask(common::table_id_t tableID);
+
     common::table_id_map_t<std::vector<common::SemiMask*>> masksPerTable;
+    // A table whose mask class takes nodes from several threads at once has one mask here in
+    // place of a mask per thread.
+    common::table_id_map_t<std::unique_ptr<common::SemiMask>> sharedMasks;
     std::vector<std::shared_ptr<SemiMaskerLocalState>> localInfos;
     std::mutex mtx;
 };

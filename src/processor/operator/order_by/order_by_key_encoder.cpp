@@ -99,17 +99,21 @@ void OrderByKeyEncoder::flipBytesIfNecessary(uint32_t keyColIdx, uint8_t* tupleP
     }
 }
 
-void OrderByKeyEncoder::encodeFlatVector(ValueVector* vector, uint8_t* tuplePtr,
-    uint32_t keyColIdx) {
-    auto pos = vector->state->getSelVector()[0];
-    if (vector->isNull(pos)) {
-        for (auto j = 0u; j < getEncodingSize(vector->dataType); j++) {
-            *(tuplePtr + j) = UINT8_MAX;
-        }
+void OrderByKeyEncoder::encodeFlatValue(const ValueVector& vector,
+    const encode_function_t& encodeFunction, bool isAscOrder, bool swapBytes, uint8_t* resultPtr) {
+    auto pos = vector.state->getSelVector()[0];
+    if (vector.isNull(pos)) {
+        memset(resultPtr, UINT8_MAX, getEncodingSize(vector.dataType));
     } else {
-        *tuplePtr = 0;
-        encodeFunctions[keyColIdx](vector->getData() + pos * vector->getNumBytesPerValue(),
-            tuplePtr + 1, swapBytes);
+        *resultPtr = 0;
+        encodeFunction(vector.getData() + pos * vector.getNumBytesPerValue(), resultPtr + 1,
+            swapBytes);
+    }
+    if (!isAscOrder) {
+        auto encodingSize = getEncodingSize(vector.dataType);
+        for (auto byte = 0u; byte < encodingSize; ++byte) {
+            resultPtr[byte] = ~resultPtr[byte];
+        }
     }
 }
 
@@ -170,11 +174,12 @@ void OrderByKeyEncoder::encodeUnflatVector(ValueVector* vector, uint8_t* tuplePt
 void OrderByKeyEncoder::encodeVector(ValueVector* vector, uint8_t* tuplePtr, uint32_t encodedTuples,
     uint32_t numEntriesToEncode, uint32_t keyColIdx) {
     if (vector->state->isFlat()) {
-        encodeFlatVector(vector, tuplePtr, keyColIdx);
+        encodeFlatValue(*vector, encodeFunctions[keyColIdx], isAscOrder[keyColIdx], swapBytes,
+            tuplePtr);
     } else {
         encodeUnflatVector(vector, tuplePtr, encodedTuples, numEntriesToEncode, keyColIdx);
+        flipBytesIfNecessary(keyColIdx, tuplePtr, numEntriesToEncode, vector->dataType);
     }
-    flipBytesIfNecessary(keyColIdx, tuplePtr, numEntriesToEncode, vector->dataType);
 }
 
 void OrderByKeyEncoder::encodeFTIdx(uint32_t numEntriesToEncode, uint8_t* tupleInfoPtr) {

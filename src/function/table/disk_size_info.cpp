@@ -181,11 +181,12 @@ static std::vector<DiskSizeEntry> collectDiskSizeInfo(const ClientContext* conte
         entries.push_back(
             {"node_table", tableEntry->getName(), tablePages, tablePages * LBUG_PAGE_SIZE});
 
-        for (const auto& indexHolder : nodeTable.getIndexes()) {
-            if (!indexHolder.isLoaded()) {
+        for (const auto& indexHolder :
+            nodeTable.getVisibleIndexHolders(transaction::Transaction::Get(*context))) {
+            if (!indexHolder->isLoaded()) {
                 continue;
             }
-            const auto* index = indexHolder.getIndex();
+            const auto* index = indexHolder->getIndex();
             const auto indexInfo = index->getIndexInfo();
             for (const auto& storageEntry : index->getStorageEntries()) {
                 if (storageEntry.pageRange.startPageIdx == INVALID_PAGE_IDX ||

@@ -1,11 +1,15 @@
 #include "common/mask.h"
 
+#include "common/bitmap_mask.h"
 #include "common/roaring_mask.h"
 
 namespace lbug {
 namespace common {
 
 std::unique_ptr<SemiMask> SemiMaskUtil::createMask(offset_t maxOffset) {
+    if (BitmapSemiMask::fits(maxOffset)) {
+        return std::make_unique<BitmapSemiMask>(maxOffset);
+    }
     if (maxOffset > std::numeric_limits<uint32_t>::max()) {
         return std::make_unique<Roaring64BitmapSemiMask>(maxOffset);
     }

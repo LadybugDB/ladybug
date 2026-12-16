@@ -11,16 +11,13 @@ namespace processor {
 struct MergeInfo {
     std::vector<std::unique_ptr<evaluator::ExpressionEvaluator>> keyEvaluators;
     FactorizedTableSchema tableSchema;
-    common::executor_info executorInfo;
-    bool storeInsertedPatternIDs;
     bool suppressDuplicateCreatedOutput;
     DataPos existenceMark;
 
     MergeInfo(std::vector<std::unique_ptr<evaluator::ExpressionEvaluator>> keyEvaluators,
-        FactorizedTableSchema tableSchema, common::executor_info executorInfo,
-        bool storeInsertedPatternIDs, bool suppressDuplicateCreatedOutput, DataPos existenceMark)
+        FactorizedTableSchema tableSchema, bool suppressDuplicateCreatedOutput,
+        DataPos existenceMark)
         : keyEvaluators{std::move(keyEvaluators)}, tableSchema{std::move(tableSchema)},
-          executorInfo{std::move(executorInfo)}, storeInsertedPatternIDs{storeInsertedPatternIDs},
           suppressDuplicateCreatedOutput{suppressDuplicateCreatedOutput},
           existenceMark{existenceMark} {}
     EXPLICIT_COPY_DEFAULT_MOVE(MergeInfo);
@@ -28,7 +25,6 @@ struct MergeInfo {
 private:
     MergeInfo(const MergeInfo& other)
         : keyEvaluators{copyVector(other.keyEvaluators)}, tableSchema{other.tableSchema.copy()},
-          executorInfo{other.executorInfo}, storeInsertedPatternIDs{other.storeInsertedPatternIDs},
           suppressDuplicateCreatedOutput{other.suppressDuplicateCreatedOutput},
           existenceMark{other.existenceMark} {}
 };
@@ -77,7 +73,10 @@ public:
         std::vector<std::unique_ptr<NodeSetExecutor>> onCreateNodeSetExecutors,
         std::vector<std::unique_ptr<RelSetExecutor>> onCreateRelSetExecutors,
         std::vector<std::unique_ptr<NodeSetExecutor>> onMatchNodeSetExecutors,
-        std::vector<std::unique_ptr<RelSetExecutor>> onMatchRelSetExecutors, MergeInfo info,
+        std::vector<std::unique_ptr<RelSetExecutor>> onMatchRelSetExecutors,
+        std::vector<StoragePropertyRefreshInfo> propertyRefreshInfos,
+        std::vector<PathPropertyRefreshInfo> pathRefreshInfos,
+        std::shared_ptr<DirtyColumnTracker> dirtyColumns, MergeInfo info,
         std::unique_ptr<PhysicalOperator> child, uint32_t id,
         std::unique_ptr<OPPrintInfo> printInfo)
         : PhysicalOperator{type_, std::move(child), id, std::move(printInfo)},
@@ -86,7 +85,10 @@ public:
           onCreateNodeSetExecutors{std::move(onCreateNodeSetExecutors)},
           onCreateRelSetExecutors{std::move(onCreateRelSetExecutors)},
           onMatchNodeSetExecutors{std::move(onMatchNodeSetExecutors)},
-          onMatchRelSetExecutors{std::move(onMatchRelSetExecutors)}, info{std::move(info)} {}
+          onMatchRelSetExecutors{std::move(onMatchRelSetExecutors)},
+          propertyRefreshInfos{std::move(propertyRefreshInfos)},
+          pathRefreshInfos{std::move(pathRefreshInfos)}, dirtyColumns{std::move(dirtyColumns)},
+          info{std::move(info)} {}
 
     bool isParallel() const override { return false; }
 
@@ -98,7 +100,8 @@ public:
         return std::make_unique<Merge>(copyVector(nodeInsertExecutors),
             copyVector(relInsertExecutors), copyVector(onCreateNodeSetExecutors),
             copyVector(onCreateRelSetExecutors), copyVector(onMatchNodeSetExecutors),
-            copyVector(onMatchRelSetExecutors), info.copy(), children[0]->copy(), id,
+            copyVector(onMatchRelSetExecutors), copyVector(propertyRefreshInfos),
+            copyVector(pathRefreshInfos), dirtyColumns, info.copy(), children[0]->copy(), id,
             printInfo->copy());
     }
 
@@ -121,6 +124,9 @@ private:
     std::vector<std::unique_ptr<NodeSetExecutor>> onMatchNodeSetExecutors;
     std::vector<std::unique_ptr<RelSetExecutor>> onMatchRelSetExecutors;
 
+    std::vector<StoragePropertyRefreshInfo> propertyRefreshInfos;
+    std::vector<PathPropertyRefreshInfo> pathRefreshInfos;
+    std::shared_ptr<DirtyColumnTracker> dirtyColumns;
     MergeInfo info;
     MergeLocalState localState;
 };

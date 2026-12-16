@@ -6,8 +6,15 @@ namespace lbug {
 namespace processor {
 
 void SetNodeProperty::initLocalStateInternal(ResultSet* resultSet, ExecutionContext* context) {
+    dirtyColumns->resetForQuery(context->queryID);
     for (auto& executor : executors) {
         executor->init(resultSet, context);
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.init(*resultSet);
+    }
+    for (auto& pathRefreshInfo : pathRefreshInfos) {
+        pathRefreshInfo.init(*resultSet);
     }
 }
 
@@ -16,14 +23,30 @@ bool SetNodeProperty::getNextTuplesInternal(ExecutionContext* context) {
         return false;
     }
     for (auto& executor : executors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(context, *dirtyColumns);
+        }
+        executor->set(context, dirtyColumns.get());
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(context, *dirtyColumns);
+    }
+    for (auto& pathRefreshInfo : pathRefreshInfos) {
+        pathRefreshInfo.refresh(context, *dirtyColumns);
     }
     return true;
 }
 
 void SetRelProperty::initLocalStateInternal(ResultSet* resultSet, ExecutionContext* context) {
+    dirtyColumns->resetForQuery(context->queryID);
     for (auto& executor : executors) {
         executor->init(resultSet, context);
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.init(*resultSet);
+    }
+    for (auto& pathRefreshInfo : pathRefreshInfos) {
+        pathRefreshInfo.init(*resultSet);
     }
 }
 
@@ -32,7 +55,16 @@ bool SetRelProperty::getNextTuplesInternal(ExecutionContext* context) {
         return false;
     }
     for (auto& executor : executors) {
-        executor->set(context);
+        for (auto& refreshInfo : propertyRefreshInfos) {
+            refreshInfo.refresh(context, *dirtyColumns);
+        }
+        executor->set(context, dirtyColumns.get());
+    }
+    for (auto& refreshInfo : propertyRefreshInfos) {
+        refreshInfo.refresh(context, *dirtyColumns);
+    }
+    for (auto& pathRefreshInfo : pathRefreshInfos) {
+        pathRefreshInfo.refresh(context, *dirtyColumns);
     }
     return true;
 }

@@ -363,6 +363,9 @@ bool OnDiskGraphVertexScanState::next() {
         return false;
     }
     startScan(currentOffset, endOffsetExclusive);
+    if (tableScanState->source == TableScanSource::NONE) {
+        return false;
+    }
 
     auto startOffsetOfNextGroup =
         StorageUtils::getStartOffsetOfNodeGroup(tableScanState->nodeGroupIdx + 1);
@@ -370,13 +373,15 @@ bool OnDiskGraphVertexScanState::next() {
     auto endOffset = std::min(endOffsetExclusive,
         tableScanState->source == TableScanSource::COMMITTED ?
             startOffsetOfNextGroup :
-            startOffsetOfNextGroup +
-                transaction->getUncommittedOffset(*tableScanState->table, currentOffset));
+            transaction->getUncommittedOffset(*tableScanState->table, startOffsetOfNextGroup));
     numNodesToScan = std::min(endOffset - currentOffset, DEFAULT_VECTOR_CAPACITY);
     auto result = tableScanState->scanNext(transaction, currentOffset, numNodesToScan);
+    if (result == NODE_GROUP_SCAN_EMPTY_RESULT || result.numRows == 0) {
+        return false;
+    }
     currentOffset += result.numRows;
     compactSelectedRows();
-    return result != NODE_GROUP_SCAN_EMPTY_RESULT;
+    return true;
 }
 
 template<size_t NUM_BYTES>

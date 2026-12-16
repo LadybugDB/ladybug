@@ -28,8 +28,9 @@ static FactorizedTableSchema getFactorizedTableSchema(const binder::expression_v
 std::unique_ptr<PhysicalOperator> PlanMapper::mapMerge(const LogicalOperator* logicalOperator) {
     auto& logicalMerge = logicalOperator->constCast<LogicalMerge>();
     auto outSchema = logicalMerge.getSchema();
-    auto inSchema = logicalMerge.getChild(0)->getSchema();
-    auto prevOperator = mapOperator(logicalOperator->getChild(0).get());
+    auto childOp = logicalMerge.getChild(0).get();
+    auto inSchema = childOp->getSchema();
+    auto prevOperator = mapOperator(childOp);
     auto existenceMarkPos = getDataPos(*logicalMerge.getExistenceMark(), *inSchema);
     std::vector<NodeInsertExecutor> nodeInsertExecutors;
     for (auto& info : logicalMerge.getInsertNodeInfos()) {
@@ -48,25 +49,11 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapMerge(const LogicalOperator* lo
         onCreateRelSetExecutors.push_back(getRelSetExecutor(info, *inSchema));
     }
     std::vector<std::unique_ptr<NodeSetExecutor>> onMatchNodeSetExecutors;
-    common::executor_info executorInfo;
-    for (auto i = 0u; i < logicalMerge.getOnMatchSetNodeInfos().size(); i++) {
-        auto& info = logicalMerge.getOnMatchSetNodeInfos()[i];
-        for (auto j = 0u; j < logicalMerge.getInsertNodeInfos().size(); j++) {
-            if (*info.pattern == *logicalMerge.getInsertNodeInfos()[j].pattern) {
-                executorInfo[j].push_back(i);
-            }
-        }
+    for (auto& info : logicalMerge.getOnMatchSetNodeInfos()) {
         onMatchNodeSetExecutors.push_back(getNodeSetExecutor(info, *inSchema));
     }
     std::vector<std::unique_ptr<RelSetExecutor>> onMatchRelSetExecutors;
-    for (auto i = 0u; i < logicalMerge.getOnMatchSetRelInfos().size(); i++) {
-        auto& info = logicalMerge.getOnMatchSetRelInfos()[i];
-        for (auto j = 0u; j < logicalMerge.getInsertRelInfos().size(); j++) {
-            if (*info.pattern == *logicalMerge.getInsertRelInfos()[j].pattern) {
-                executorInfo[j + logicalMerge.getInsertNodeInfos().size()].push_back(
-                    i + logicalMerge.getOnMatchSetNodeInfos().size());
-            }
-        }
+    for (auto& info : logicalMerge.getOnMatchSetRelInfos()) {
         onMatchRelSetExecutors.push_back(getRelSetExecutor(info, *inSchema));
     }
     binder::expression_vector expressions;
@@ -102,25 +89,21 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapMerge(const LogicalOperator* lo
         keyEvaluators.push_back(expressionMapper.getEvaluator(key));
     }
 
-    auto storeInsertedPatternIDs = logicalMerge.getOnMatchSetNodeInfos().empty() &&
-                                   logicalMerge.getOnMatchSetRelInfos().empty();
     auto suppressDuplicateCreatedOutput = logicalMerge.suppressesDuplicateCreatedOutput();
     // UnwindDedupOptimizer drops repeated rows under a node MERGE only when MERGE suppresses them.
     DASSERT(
         logicalMerge.getChild(0)->getOperatorType() != LogicalOperatorType::UNWIND_DEDUPLICATE ||
         !logicalMerge.getInsertRelInfos().empty() || suppressDuplicateCreatedOutput);
-    auto numNodeIDFields = storeInsertedPatternIDs ? logicalMerge.getInsertNodeInfos().size() :
-                                                     logicalMerge.getOnMatchSetNodeInfos().size();
-    auto numRelIDFields = storeInsertedPatternIDs ? logicalMerge.getInsertRelInfos().size() :
-                                                    logicalMerge.getOnMatchSetRelInfos().size();
     MergeInfo mergeInfo{std::move(keyEvaluators),
-        getFactorizedTableSchema(logicalMerge.getKeys(), numNodeIDFields, numRelIDFields),
-        std::move(executorInfo), storeInsertedPatternIDs, suppressDuplicateCreatedOutput,
-        existenceMarkPos};
+        getFactorizedTableSchema(logicalMerge.getKeys(), logicalMerge.getInsertNodeInfos().size(),
+            logicalMerge.getInsertRelInfos().size()),
+        suppressDuplicateCreatedOutput, existenceMarkPos};
     return std::make_unique<Merge>(std::move(nodeInsertExecutors), std::move(relInsertExecutors),
         std::move(onCreateNodeSetExecutors), std::move(onCreateRelSetExecutors),
-        std::move(onMatchNodeSetExecutors), std::move(onMatchRelSetExecutors), std::move(mergeInfo),
-        std::move(prevOperator), getOperatorID(), std::move(printInfo));
+        std::move(onMatchNodeSetExecutors), std::move(onMatchRelSetExecutors),
+        getStoragePropertyRefreshInfos(logicalOperator, *inSchema),
+        getPathPropertyRefreshInfos(*inSchema), getOrCreateDirtyColumnTracker(),
+        std::move(mergeInfo), std::move(prevOperator), getOperatorID(), std::move(printInfo));
 }
 
 } // namespace processor

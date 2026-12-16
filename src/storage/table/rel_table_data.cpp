@@ -40,6 +40,10 @@ void PersistentVersionRecordHandler::rollbackInsert(main::ClientContext* context
     relTableData->rollbackGroupCollectionInsert(context, nodeGroupIdx, startRow, numRows, true);
 }
 
+void PersistentVersionRecordHandler::onCommittedChange() const {
+    relTableData->getTable().bumpCommittedChangeEpoch();
+}
+
 InMemoryVersionRecordHandler::InMemoryVersionRecordHandler(RelTableData* relTableData,
     catalog::Catalog* ownerCatalog)
     : VersionRecordHandler(ownerCatalog), relTableData(relTableData) {}
@@ -55,6 +59,10 @@ void InMemoryVersionRecordHandler::rollbackInsert(main::ClientContext* context,
     node_group_idx_t nodeGroupIdx, row_idx_t startRow, row_idx_t numRows) const {
     VersionRecordHandler::rollbackInsert(context, nodeGroupIdx, startRow, numRows);
     relTableData->rollbackGroupCollectionInsert(context, nodeGroupIdx, startRow, numRows, false);
+}
+
+void InMemoryVersionRecordHandler::onCommittedChange() const {
+    relTableData->getTable().bumpCommittedChangeEpoch();
 }
 
 RelTableData::RelTableData(FileHandle* dataFH, MemoryManager* mm, ShadowFile* shadowFile,
@@ -133,6 +141,47 @@ bool RelTableData::update(Transaction* transaction, ValueVector& boundNodeIDVect
     csrNodeGroup.update(transaction, source, rowIdx, columnID, dataVector,
         getVersionRecordHandler(source));
     return true;
+}
+
+bool RelTableData::lookup(Transaction* transaction, ValueVector& boundNodeIDVector,
+    const ValueVector& relIDVector, const std::vector<column_id_t>& columnIDs,
+    const std::vector<ValueVector*>& outputVectors, sel_t posInOutput) const {
+    DASSERT(columnIDs.size() == outputVectors.size());
+    DASSERT(boundNodeIDVector.state->getSelVector().getSelSize() == 1);
+    DASSERT(relIDVector.state->getSelVector().getSelSize() == 1);
+    const auto boundNodePos = boundNodeIDVector.state->getSelVector()[0];
+    const auto relIDPos = relIDVector.state->getSelVector()[0];
+    if (boundNodeIDVector.isNull(boundNodePos) || relIDVector.isNull(relIDPos)) {
+        return false;
+    }
+    const auto [source, rowIdx] = findMatchingRow(transaction, boundNodeIDVector, relIDVector);
+    if (rowIdx == INVALID_ROW_IDX || source == CSRNodeGroupScanSource::NONE) {
+        return false;
+    }
+    const auto boundNodeOffset = boundNodeIDVector.getValue<nodeID_t>(boundNodePos).offset;
+    const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(boundNodeOffset);
+    if (nodeGroupIdx >= getNumNodeGroups()) {
+        return false;
+    }
+    std::vector<const Column*> cols;
+    cols.reserve(columnIDs.size());
+    {
+        std::shared_lock lck{columnsMtx};
+        for (const auto columnID : columnIDs) {
+            if (columnID == INVALID_COLUMN_ID || columnID == ROW_IDX_COLUMN_ID) {
+                cols.push_back(nullptr);
+            } else {
+                DASSERT(columnID < columns.size());
+                cols.push_back(columns[columnID].get());
+            }
+        }
+    }
+    TableScanState scanState(columnIDs, std::move(cols));
+    scanState.outputVectors = outputVectors;
+    scanState.nodeGroupScanState = std::make_unique<NodeGroupScanState>(columnIDs.size());
+    const auto& csrNodeGroup = getNodeGroup(nodeGroupIdx)->cast<CSRNodeGroup>();
+    return csrNodeGroup.lookupRow(transaction, source, rowIdx, scanState,
+        *scanState.nodeGroupScanState, posInOutput);
 }
 
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.

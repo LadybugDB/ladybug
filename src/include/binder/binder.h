@@ -206,7 +206,8 @@ public:
     /*** bind query ***/
     std::unique_ptr<BoundRegularQuery> bindQuery(const parser::Statement& statement);
     NormalizedSingleQuery bindSingleQuery(const parser::SingleQuery& singleQuery);
-    NormalizedQueryPart bindQueryPart(const parser::QueryPart& queryPart);
+    NormalizedQueryPart bindQueryPart(const parser::QueryPart& queryPart,
+        bool hasSubsequentUpdate = false);
 
     /*** bind standalone call ***/
     std::unique_ptr<BoundStatement> bindStandaloneCall(const parser::Statement& statement);
@@ -276,7 +277,8 @@ public:
         const parser::ParsedExpression* columnData);
 
     /*** bind projection clause ***/
-    BoundWithClause bindWithClause(const parser::WithClause& withClause);
+    BoundWithClause bindWithClause(const parser::WithClause& withClause,
+        bool hasSubsequentUpdate = false);
     BoundReturnClause bindReturnClause(const parser::ReturnClause& returnClause);
 
     BoundProjectionList bindProjectionList(const parser::ProjectionBody& projectionBody);

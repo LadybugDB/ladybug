@@ -79,14 +79,19 @@ class SemiMask {
     virtual void maskRange(offset_t start, offset_t end) = 0;  // Mark a range
     virtual bool isMasked(offset_t offset) = 0;        // Check if masked
     virtual offset_vec_t range(uint32_t start, uint32_t end) = 0;  // Get masked offsets in range
+    // Declared last in the header, after the remaining virtual functions:
+    virtual void maskMany(std::span<const offset_t> offsets) = 0;  // Mark a batch of nodes
+    virtual sel_t selectMasked(table_id_t tableID, const nodeID_t* nodeIDs,
+        std::span<const sel_t> positions, sel_t* selected) const = 0;  // Keep a vector's masked positions
 };
 ```
 
-### Implementation: Roaring Bitmaps
-Semi masks are implemented using **Roaring Bitmaps** for memory efficiency:
+### Implementations
+`SemiMaskUtil::createMask` picks the class by the size of the table:
+- `BitmapSemiMask`: For tables with ≤ 2^28 nodes. One bit per node, in 2 KB chunks that are allocated when a node of theirs is first masked, so the chunks of such a table take at most 32 MB. Every mask holds 4 KB of table pointers, and the first masked node of a range of 2^23 nodes adds 4 KB of chunk pointers. It holds any offset that fits 32 bits, so the mask of a cached plan keeps working when its table grows, at 2 KB for each further chunk it touches. Masking and lookups cost a few memory accesses, and the threads of a semi masker add to one shared mask.
 - `Roaring32BitmapSemiMask`: For tables with ≤ 2^32 nodes
 - `Roaring64BitmapSemiMask`: For larger tables
-- These provide compressed bitmap storage with fast operations
+- The two **Roaring Bitmap** classes compress the mask, at a higher cost per node. A semi masker fills one of them per thread and merges them.
 
 ## How Semi Masks Work with Hash Joins
 

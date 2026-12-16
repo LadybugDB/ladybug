@@ -213,6 +213,8 @@ public:
                 reclaimOverflowSlots(SlotIterator(slotId, this));
             }
 
+            DASSERT(this->indexHeader.numEntries > 0);
+            this->indexHeader.numEntries--;
             return true;
         }
         return false;

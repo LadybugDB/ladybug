@@ -424,20 +424,39 @@ void RelTable::insert(Transaction* transaction, TableInsertState& insertState) {
 }
 
 void RelTable::update(Transaction* transaction, TableUpdateState& updateState) {
+    tryUpdate(transaction, updateState);
+}
+
+bool RelTable::tryUpdate(Transaction* transaction, TableUpdateState& updateState) {
     const auto& relUpdateState = updateState.cast<RelTableUpdateState>();
     DASSERT(relUpdateState.relIDVector.state->getSelVector().getSelSize() == 1);
     const auto relIDPos = relUpdateState.relIDVector.state->getSelVector()[0];
+    if (relUpdateState.relIDVector.isNull(relIDPos)) {
+        return false;
+    }
+    if (!transaction->isRecovery() && transaction->getLocalStorage() != nullptr) {
+        transaction->getLocalStorage()->registerTableWriter(*this);
+    }
+    bool updated = false;
     if (const auto relOffset = relUpdateState.relIDVector.readNodeOffset(relIDPos);
         relOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
         const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
-        DASSERT(localTable);
-        localTable->update(&DUMMY_TRANSACTION, updateState);
+        if (localTable == nullptr) {
+            return false;
+        }
+        updated = localTable->update(&DUMMY_TRANSACTION, updateState);
     } else {
         for (auto& relData : directedRelData) {
-            relData->update(transaction,
-                relUpdateState.getBoundNodeIDVector(relData->getDirection()),
-                relUpdateState.relIDVector, relUpdateState.columnID, relUpdateState.propertyVector);
+            if (relData->update(transaction,
+                    relUpdateState.getBoundNodeIDVector(relData->getDirection()),
+                    relUpdateState.relIDVector, relUpdateState.columnID,
+                    relUpdateState.propertyVector)) {
+                updated = true;
+            }
         }
+    }
+    if (!updated) {
+        return false;
     }
     if (updateState.logToWAL && transaction->shouldLogToWAL()) {
         DASSERT(transaction->isWriteTransaction());
@@ -447,6 +466,36 @@ void RelTable::update(Transaction* transaction, TableUpdateState& updateState) {
             &relUpdateState.relIDVector, &relUpdateState.propertyVector);
     }
     setHasChanges();
+    return true;
+}
+
+bool RelTable::lookup(Transaction* transaction, ValueVector& srcNodeIDVector,
+    ValueVector& dstNodeIDVector, const ValueVector& relIDVector,
+    const std::vector<column_id_t>& columnIDs, const std::vector<ValueVector*>& outputVectors,
+    sel_t posInOutput) const {
+    DASSERT(relIDVector.state->getSelVector().getSelSize() == 1);
+    const auto relIDPos = relIDVector.state->getSelVector()[0];
+    if (relIDVector.isNull(relIDPos)) {
+        return false;
+    }
+    if (const auto relOffset = relIDVector.readNodeOffset(relIDPos);
+        relOffset >= StorageConstants::MAX_NUM_ROWS_IN_TABLE) {
+        if (transaction->getLocalStorage() == nullptr) {
+            return false;
+        }
+        const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
+        if (localTable == nullptr) {
+            return false;
+        }
+        return localTable->cast<LocalRelTable>().lookup(srcNodeIDVector, dstNodeIDVector,
+            relIDVector, columnIDs, outputVectors, posInOutput);
+    }
+    DASSERT(!directedRelData.empty());
+    const auto& relData = directedRelData[0];
+    auto& boundNodeIDVector =
+        relData->getDirection() == RelDataDirection::FWD ? srcNodeIDVector : dstNodeIDVector;
+    return relData->lookup(transaction, boundNodeIDVector, relIDVector, columnIDs, outputVectors,
+        posInOutput);
 }
 
 bool RelTable::delete_(Transaction* transaction, TableDeleteState& deleteState) {
@@ -769,8 +818,7 @@ void RelTable::pushInsertInfo(const Transaction* transaction, RelDataDirection d
     getDirectedTableData(direction)->pushInsertInfo(transaction, nodeGroup, numRows_, source);
 }
 
-void RelTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntry,
-    LocalTable* localTable) {
+void RelTable::commit(main::ClientContext* context, TableCatalogEntry*, LocalTable* localTable) {
     auto& localRelTable = localTable->cast<LocalRelTable>();
     if (localRelTable.isEmpty()) {
         localTable->clear(*MemoryManager::Get(*context));
@@ -780,22 +828,20 @@ void RelTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntr
     updateRelOffsets(localRelTable);
     // For both forward and backward directions, re-org local storage into compact CSR node groups.
     auto& localNodeGroup = localRelTable.getLocalNodeGroup();
-    // Scan from local node group and write to WAL.
-    std::vector<column_id_t> columnIDsToScan;
-    for (auto i = 0u; i < localRelTable.getNumColumns(); i++) {
-        columnIDsToScan.push_back(i);
-    }
 
+    const auto numStorageCols = localRelTable.getNumColumns() - 1;
     std::vector<column_id_t> columnIDsToCommit;
-    columnIDsToCommit.push_back(0); // NBR column.
-    for (auto& property : tableEntry->getProperties()) {
-        auto columnID = tableEntry->getColumnID(property.getName());
-        columnIDsToCommit.push_back(columnID);
+    columnIDsToCommit.reserve(numStorageCols);
+    for (column_id_t colID = 0; colID < numStorageCols; ++colID) {
+        columnIDsToCommit.push_back(colID);
     }
     // commit rel table data
     auto transaction = transaction::Transaction::Get(*context);
     // After this, each list's rows are exactly its live rows, which the loop below commits.
     localRelTable.removeDeletedRows();
+    // Remap any uncommitted endpoint node offsets (>= MAX_NUM_ROWS_IN_TABLE) to the committed
+    // offsets assigned by NodeTable::commit() earlier in LocalStorage::commit().
+    remapLocalNodeOffsets(*transaction->getLocalStorage(), localRelTable);
     for (auto& relData : directedRelData) {
         const auto direction = relData->getDirection();
         const auto columnToSkip = (direction == RelDataDirection::FWD) ?
@@ -814,6 +860,19 @@ void RelTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntr
     }
 
     localRelTable.clear(*MemoryManager::Get(*context));
+    bumpCommittedChangeEpoch();
+}
+
+void RelTable::remapLocalNodeOffsets(const LocalStorage& localStorage,
+    LocalRelTable& localRelTable) const {
+    const auto& ownerCatalogName = getOwnerCatalogName();
+    localRelTable.remapNodeOffsets(
+        [&](offset_t offset) {
+            return localStorage.remapCommittedNodeOffset(ownerCatalogName, fromNodeTableID, offset);
+        },
+        [&](offset_t offset) {
+            return localStorage.remapCommittedNodeOffset(ownerCatalogName, toNodeTableID, offset);
+        });
 }
 
 void RelTable::reclaimStorage(PageAllocator& pageAllocator) const {
@@ -911,8 +970,10 @@ void RelTable::finalizeCheckpoint(main::ClientContext&) {
 
 row_idx_t RelTable::getNumTotalRows(const Transaction* transaction) {
     auto numLocalRows = 0u;
-    if (auto localTable = transaction->getLocalStorage()->getLocalTable(*this)) {
-        numLocalRows = localTable->getNumTotalRows();
+    if (transaction != nullptr && transaction->getLocalStorage() != nullptr) {
+        if (auto localTable = transaction->getLocalStorage()->getLocalTable(*this)) {
+            numLocalRows = localTable->getNumTotalRows();
+        }
     }
     return numLocalRows + nextRelOffset;
 }

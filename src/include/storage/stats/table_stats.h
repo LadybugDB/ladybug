@@ -65,6 +65,11 @@ public:
         return columnStats.back();
     }
 
+    void swapColumns(common::column_id_t lhs, common::column_id_t rhs) {
+        DASSERT(lhs < columnStats.size() && rhs < columnStats.size());
+        std::swap(columnStats[lhs], columnStats[rhs]);
+    }
+
     void serialize(common::Serializer& serializer) const;
     TableStats deserialize(common::Deserializer& deserializer);
 

@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/constants.h"
 #include "common/types/types.h"
 
 namespace lbug {
@@ -98,6 +99,8 @@ public:
     explicit Transaction(TransactionType transactionType) noexcept;
     Transaction(TransactionType transactionType, common::transaction_t ID,
         common::transaction_t startTS) noexcept;
+    Transaction(TransactionType transactionType, common::transaction_t ID,
+        common::transaction_t startTS, main::ClientContext* clientContext) noexcept;
 
     ~Transaction();
 
@@ -137,19 +140,17 @@ public:
     storage::RelRowLookupCache* getRelRowLookupCache();
     bool isUnCommitted(const storage::Table& table, common::offset_t nodeOffset) const;
     bool isUnCommitted(common::table_id_t tableID, common::offset_t nodeOffset) const;
-    common::row_idx_t getLocalRowIdx(const storage::Table& table,
-        common::offset_t nodeOffset) const {
-        return nodeOffset - getMinUncommittedNodeOffset(table);
+    common::row_idx_t getLocalRowIdx(const storage::Table&, common::offset_t nodeOffset) const {
+        return nodeOffset - common::StorageConstants::MAX_NUM_ROWS_IN_TABLE;
     }
-    common::row_idx_t getLocalRowIdx(common::table_id_t tableID,
-        common::offset_t nodeOffset) const {
-        return nodeOffset - getMinUncommittedNodeOffset(tableID);
+    common::row_idx_t getLocalRowIdx(common::table_id_t, common::offset_t nodeOffset) const {
+        return nodeOffset - common::StorageConstants::MAX_NUM_ROWS_IN_TABLE;
     }
     std::optional<common::row_idx_t> tryGetLocalRowIdx(const storage::Table& table,
         common::offset_t nodeOffset) const;
-    common::offset_t getUncommittedOffset(const storage::Table& table,
+    common::offset_t getUncommittedOffset(const storage::Table&,
         common::row_idx_t localRowIdx) const {
-        return getMinUncommittedNodeOffset(table) + localRowIdx;
+        return common::StorageConstants::MAX_NUM_ROWS_IN_TABLE + localRowIdx;
     }
 
     main::ClientContext* getClientContext() const { return clientContext; }

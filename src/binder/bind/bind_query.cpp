@@ -63,8 +63,17 @@ std::unique_ptr<BoundRegularQuery> Binder::bindQuery(const Statement& statement)
 
 NormalizedSingleQuery Binder::bindSingleQuery(const SingleQuery& singleQuery) {
     auto normalizedSingleQuery = NormalizedSingleQuery();
-    for (auto i = 0u; i < singleQuery.getNumQueryParts(); ++i) {
-        normalizedSingleQuery.appendQueryPart(bindQueryPart(*singleQuery.getQueryPart(i)));
+    const auto numParts = singleQuery.getNumQueryParts();
+    std::vector<bool> hasSubsequentUpdate(numParts, false);
+    bool seenUpdateAfter = singleQuery.getNumUpdatingClauses() > 0;
+    for (auto i = numParts; i > 0; --i) {
+        hasSubsequentUpdate[i - 1] = seenUpdateAfter;
+        seenUpdateAfter =
+            seenUpdateAfter || singleQuery.getQueryPart(i - 1)->getNumUpdatingClauses() > 0;
+    }
+    for (auto i = 0u; i < numParts; ++i) {
+        normalizedSingleQuery.appendQueryPart(
+            bindQueryPart(*singleQuery.getQueryPart(i), hasSubsequentUpdate[i]));
     }
     auto lastQueryPart = NormalizedQueryPart();
     for (auto i = 0u; i < singleQuery.getNumReadingClauses(); i++) {
@@ -86,7 +95,7 @@ NormalizedSingleQuery Binder::bindSingleQuery(const SingleQuery& singleQuery) {
     return normalizedSingleQuery;
 }
 
-NormalizedQueryPart Binder::bindQueryPart(const QueryPart& queryPart) {
+NormalizedQueryPart Binder::bindQueryPart(const QueryPart& queryPart, bool hasSubsequentUpdate) {
     auto normalizedQueryPart = NormalizedQueryPart();
     for (auto i = 0u; i < queryPart.getNumReadingClauses(); i++) {
         normalizedQueryPart.addReadingClause(bindReadingClause(*queryPart.getReadingClause(i)));
@@ -94,7 +103,7 @@ NormalizedQueryPart Binder::bindQueryPart(const QueryPart& queryPart) {
     for (auto i = 0u; i < queryPart.getNumUpdatingClauses(); ++i) {
         normalizedQueryPart.addUpdatingClause(bindUpdatingClause(*queryPart.getUpdatingClause(i)));
     }
-    auto boundWithClause = bindWithClause(*queryPart.getWithClause());
+    auto boundWithClause = bindWithClause(*queryPart.getWithClause(), hasSubsequentUpdate);
     normalizedQueryPart.setProjectionBody(boundWithClause.getProjectionBody()->copy());
     if (boundWithClause.hasWhereExpression()) {
         normalizedQueryPart.setProjectionBodyPredicate(boundWithClause.getWhereExpression());

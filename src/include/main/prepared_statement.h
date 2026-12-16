@@ -69,11 +69,14 @@ struct CachedPreparedStatement {
     // re-execution and never populate or serve the physical-plan cache, since a cached
     // plan would keep serving the first execution's frozen values.
     bool hasBakedParameters = false;
-    // Catalog::getPlanVersion() the logical plan was bound against. If the catalog changed
-    // (e.g. ALTER TABLE ADD) or a checkpoint renumbered column IDs since prepare, the cached
-    // logical/physical plan is stale and must be rebound (see
-    // https://github.com/LadybugDB/ladybug/issues/1158).
+    // Database::getGlobalCatalogPlanVersion() the logical plan was bound against. Covers main,
+    // named-graph, and attached-DB DDL commits as well as checkpoint column renumberings (see
+    // https://github.com/LadybugDB/ladybug/issues/1158 and #1883).
     uint64_t planVersion = 0;
+    // Active graph and attached-DB identity when the logical plan was bound. Switching graphs
+    // (USE GRAPH) or default attached DB invalidates the cached logical/physical plan.
+    std::string activeGraphName;
+    std::string activeAttachedDBName;
     // Catalog versions advance at commit. A plan bound after transaction-local DDL (including
     // dynamic LIST partition creation) must also be rebound after later writes or rollback.
     bool hasUncommittedCatalogChanges = false;

@@ -8,6 +8,7 @@
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "common/cast.h"
+#include "common/exception/catalog.h"
 #include "common/exception/message.h"
 #include "common/exception/runtime.h"
 #include "common/task_system/progress_bar.h"
@@ -24,6 +25,7 @@
 #include "storage/unique_constraint_checker.h"
 #include "storage/wal/local_wal.h"
 #include "transaction/transaction.h"
+#include "transaction/transaction_context.h"
 #include "transaction/transaction_manager.h"
 #include <format>
 
@@ -50,6 +52,25 @@ bool isSecondaryArtIndex(const Index& index) {
 // conflict check, because a rollback restores it from its undo log.
 bool updatesAfterTableWrite(const Index& index) {
     return index.getIndexInfo().indexType == "HNSW" || isSecondaryArtIndex(index);
+}
+
+// Indexes with needCommitInsert() == false (e.g. FTSIndex) normally run insert() directly during
+// NodeTable::insert(), where newly inserted rows carry disjoint uncommitted offsets
+// (>= MAX_NUM_ROWS_IN_TABLE). In auto-commit and WAL recovery no query can observe the index before
+// commit, so deferring insert() to NodeTable::commit() lets the index see only final committed
+// offsets. In manual transactions we still run insert() eagerly so in-transaction queries see the
+// uncommitted row, then delete the temporary local-offset entry and re-insert at the committed
+// offset during NodeTable::commit().
+bool shouldDeferDirectInsertIndex(const Transaction* transaction) {
+    if (transaction == nullptr) {
+        return false;
+    }
+    if (transaction->isRecovery()) {
+        return true;
+    }
+    auto* context = transaction->getClientContext();
+    return context != nullptr &&
+           transaction::TransactionContext::Get(*context)->isAutoTransaction();
 }
 } // namespace
 
@@ -84,6 +105,10 @@ void NodeTableVersionRecordHandler::rollbackInsert(main::ClientContext* context,
                 table->getStorageManager(), *table->getNodeGroupNoLock(nodeGroupIdx));
         }
     }
+}
+
+void NodeTableVersionRecordHandler::onCommittedChange() const {
+    table->bumpCommittedChangeEpoch();
 }
 
 NodeGroupScanResult NodeTableScanState::scanNext(Transaction* transaction, offset_t startOffset,
@@ -123,12 +148,64 @@ std::unique_ptr<NodeTableScanState> IndexScanHelper::initScanState(const Transac
 
 namespace {
 
+struct UncommittedDirectIndexCommitter final : IndexScanHelper {
+    UncommittedDirectIndexCommitter(row_idx_t startNodeOffset, row_idx_t localStartOffset,
+        bool deleteLocalFirst, NodeTable* table, Index* index, visible_func isVisible)
+        : IndexScanHelper(table, index), startNodeOffset(startNodeOffset),
+          localStartOffset(localStartOffset), deleteLocalFirst(deleteLocalFirst),
+          nodeIDVector(LogicalType::INTERNAL_ID()), localNodeIDVector(LogicalType::INTERNAL_ID()),
+          isVisible(std::move(isVisible)) {}
+
+    std::unique_ptr<NodeTableScanState> initScanState(const Transaction* transaction,
+        DataChunk& dataChunk) override {
+        auto scanState = IndexScanHelper::initScanState(transaction, dataChunk);
+        nodeIDVector.setState(dataChunk.state);
+        localNodeIDVector.setState(dataChunk.state);
+        scanState->source = TableScanSource::UNCOMMITTED;
+        return scanState;
+    }
+
+    bool processScanOutput(main::ClientContext* context, NodeGroupScanResult scanResult,
+        const std::vector<ValueVector*>& scannedVectors) override {
+        if (scanResult == NODE_GROUP_SCAN_EMPTY_RESULT) {
+            return false;
+        }
+        auto* transaction = transaction::Transaction::Get(*context);
+        for (auto i = 0u; i < scanResult.numRows; i++) {
+            nodeIDVector.setValue(i, nodeID_t{startNodeOffset + i, table->getTableID()});
+            localNodeIDVector.setValue(i, nodeID_t{localStartOffset + i, table->getTableID()});
+        }
+        if (deleteLocalFirst) {
+            if (!deleteState) {
+                deleteState =
+                    index->initDeleteState(transaction, MemoryManager::Get(*context), isVisible);
+            }
+            index->delete_(transaction, localNodeIDVector, *deleteState);
+        }
+        if (!insertState) {
+            insertState = index->initInsertState(context, isVisible);
+        }
+        index->insert(transaction, nodeIDVector, scannedVectors, *insertState);
+        startNodeOffset += scanResult.numRows;
+        localStartOffset += scanResult.numRows;
+        return true;
+    }
+
+    row_idx_t startNodeOffset;
+    row_idx_t localStartOffset;
+    bool deleteLocalFirst;
+    ValueVector nodeIDVector;
+    ValueVector localNodeIDVector;
+    visible_func isVisible;
+    std::unique_ptr<Index::InsertState> insertState;
+    std::unique_ptr<Index::DeleteState> deleteState;
+};
+
 struct UncommittedIndexInserter final : IndexScanHelper {
     UncommittedIndexInserter(row_idx_t startNodeOffset, NodeTable* table, Index* index,
-        const LocalNodeTable& localNodeTable, visible_func isVisible)
+        visible_func isVisible)
         : IndexScanHelper(table, index), startNodeOffset(startNodeOffset),
-          localNodeTable(localNodeTable), nodeIDVector(LogicalType::INTERNAL_ID()),
-          isVisible(std::move(isVisible)) {}
+          nodeIDVector(LogicalType::INTERNAL_ID()), isVisible(std::move(isVisible)) {}
 
     std::unique_ptr<NodeTableScanState> initScanState(const Transaction* transaction,
         DataChunk& dataChunk) override;
@@ -137,7 +214,6 @@ struct UncommittedIndexInserter final : IndexScanHelper {
         const std::vector<ValueVector*>& scannedVectors) override;
 
     row_idx_t startNodeOffset;
-    const LocalNodeTable& localNodeTable;
     ValueVector nodeIDVector;
     visible_func isVisible;
     std::unique_ptr<Index::InsertState> insertState;
@@ -184,9 +260,6 @@ std::unique_ptr<NodeTableScanState> UncommittedIndexInserter::initScanState(
     auto scanState = IndexScanHelper::initScanState(transaction, dataChunk);
     nodeIDVector.setState(dataChunk.state);
     scanState->source = TableScanSource::UNCOMMITTED;
-    for (auto& columnID : scanState->columnIDs) {
-        columnID = localNodeTable.getLocalColumnID(columnID);
-    }
     return scanState;
 }
 
@@ -227,9 +300,6 @@ bool CommittedIndexInserter::processScanOutput(main::ClientContext* context,
     }
     if (!insertState) {
         insertState = index->initInsertState(context, isVisible);
-        if (isSecondaryArtIndex(*index)) {
-            insertState->cast<ArtPrimaryKeyIndex::InsertState>().logUndo = false;
-        }
     }
     index->commitInsert(transaction::Transaction::Get(*context), nodeIDVector, {scannedVectors},
         *insertState);
@@ -264,14 +334,16 @@ bool RollbackPKDeleter::processScanOutput(main::ClientContext* context,
         }
         offset_t indexedOffset = INVALID_OFFSET;
         const auto found = index->lookupPrimaryKey(transaction, &scannedVector, pos, indexedOffset,
-            [](offset_t) { return true; });
+            [start = startNodeOffset, endOffset](
+                offset_t offset) { return offset >= start && offset < endOffset; });
         if (!found) {
             continue;
         }
-        if (indexedOffset < startNodeOffset || indexedOffset >= endOffset) {
-            continue;
+        if (auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(index)) {
+            artIndex->discardPrimaryKeyOffset(&scannedVector, pos, indexedOffset);
+        } else {
+            index->discardPrimaryKeyAt(&scannedVector, pos);
         }
-        index->discardPrimaryKeyAt(&scannedVector, pos);
     }
     return true;
 }
@@ -339,8 +411,12 @@ NodeTable::NodeTable(const StorageManager* storageManager,
         hashIndexType.constraintType == IndexConstraintType::PRIMARY,
         hashIndexType.definitionType == IndexDefinitionType::BUILTIN};
     if (storageManager->defaultHashIndexEnabled()) {
-        indexes.push_back(IndexHolder{PrimaryKeyIndex::createNewIndex(indexInfo,
-            storageManager->isInMemory(), *mm, pageAllocator, shadowFile)});
+        auto holder = std::make_shared<IndexHolder>(PrimaryKeyIndex::createNewIndex(indexInfo,
+            storageManager->isInMemory(), *mm, pageAllocator, shadowFile));
+        auto& registry = const_cast<StorageManager*>(storageManager)->getIndexRegistry();
+        const auto syntheticOID = registry.allocateSyntheticTableIndexOID();
+        registry.registerTableIndex(syntheticOID, holder);
+        indexes.push_back(ManagedIndex{syntheticOID, std::move(holder)});
     }
     // A checkpoint pinned by a reader can retain dropped column slots. Empty tables have
     // no chunk metadata to restore their types from, so use an unused INT64 slot there.
@@ -356,6 +432,40 @@ NodeTable::NodeTable(const StorageManager* storageManager,
     nodeGroups = std::make_unique<NodeGroupCollection>(*mm, columnTypes, enableCompression,
         storageManager->getDataFH() ? ResidencyState::ON_DISK : ResidencyState::IN_MEMORY,
         &versionRecordHandler);
+}
+
+NodeTable::~NodeTable() {
+    if (storageManager != nullptr) {
+        auto& registry = const_cast<StorageManager*>(storageManager)->getIndexRegistry();
+        std::unique_lock lck{indexesMtx};
+        for (const auto& managed : indexes) {
+            if (managed.dropCommitTS == INVALID_TRANSACTION && managed.oid != INVALID_OID) {
+                registry.removeTableIndex(managed.oid);
+            }
+        }
+    }
+}
+
+static bool isLatestCommittedView(const Transaction* txn) {
+    return txn == nullptr || txn->isDummy() ||
+           (txn->getType() == TransactionType::CHECKPOINT &&
+               txn->getStartTS() == Transaction::DUMMY_START_TIMESTAMP);
+}
+
+bool NodeTable::isManagedIndexVisible(const ManagedIndex& m, const Transaction* transaction) {
+    if (isLatestCommittedView(transaction)) {
+        return m.createCommitTS != INVALID_TRANSACTION && m.dropCommitTS == INVALID_TRANSACTION;
+    }
+    const bool createdVisible =
+        (m.createdByTxnID != 0 && m.createdByTxnID == transaction->getID()) ||
+        (m.createCommitTS != INVALID_TRANSACTION && m.createCommitTS <= transaction->getStartTS());
+    if (!createdVisible) {
+        return false;
+    }
+    const bool droppedVisible =
+        (m.droppedByTxnID != INVALID_TRANSACTION && m.droppedByTxnID == transaction->getID()) ||
+        (m.dropCommitTS != INVALID_TRANSACTION && m.dropCommitTS <= transaction->getStartTS());
+    return !droppedVisible;
 }
 
 row_idx_t NodeTable::getNumTotalRows(const Transaction* transaction) {
@@ -391,8 +501,9 @@ void NodeTable::initScanState(Transaction* transaction, TableScanState& scanStat
         DASSERT(nodeGroup);
     } break;
     case TableScanSource::NONE: {
-        // DO NOTHING.
-    } break;
+        nodeScanState.nodeGroup = nullptr;
+        return;
+    }
     default: {
         UNREACHABLE_CODE;
     }
@@ -403,11 +514,25 @@ void NodeTable::initScanState(Transaction* transaction, TableScanState& scanStat
 void NodeTable::initScanState(Transaction* transaction, TableScanState& scanState,
     [[maybe_unused]] table_id_t tableID, offset_t startOffset) const {
     if (const auto localRowIdx = transaction->tryGetLocalRowIdx(*this, startOffset)) {
-        scanState.source = TableScanSource::UNCOMMITTED;
-        scanState.nodeGroupIdx = StorageUtils::getNodeGroupIdx(*localRowIdx);
+        const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(*localRowIdx);
+        const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
+        if (localTable == nullptr ||
+            nodeGroupIdx >= localTable->cast<LocalNodeTable>().getNumNodeGroups()) {
+            scanState.source = TableScanSource::NONE;
+            scanState.nodeGroupIdx = INVALID_NODE_GROUP_IDX;
+        } else {
+            scanState.source = TableScanSource::UNCOMMITTED;
+            scanState.nodeGroupIdx = nodeGroupIdx;
+        }
     } else {
-        scanState.source = TableScanSource::COMMITTED;
-        scanState.nodeGroupIdx = StorageUtils::getNodeGroupIdx(startOffset);
+        const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(startOffset);
+        if (nodeGroupIdx >= nodeGroups->getNumNodeGroups()) {
+            scanState.source = TableScanSource::NONE;
+            scanState.nodeGroupIdx = INVALID_NODE_GROUP_IDX;
+        } else {
+            scanState.source = TableScanSource::COMMITTED;
+            scanState.nodeGroupIdx = nodeGroupIdx;
+        }
     }
     initScanState(transaction, scanState);
 }
@@ -516,9 +641,11 @@ void NodeTable::validatePkNotExists(const Transaction* transaction, ValueVector*
 
 void NodeTable::initInsertState(main::ClientContext* context, TableInsertState& insertState) {
     auto& nodeInsertState = insertState.cast<NodeTableInsertState>();
-    nodeInsertState.indexInsertStates.resize(indexes.size());
-    for (auto i = 0u; i < indexes.size(); i++) {
-        auto& indexHolder = indexes[i];
+    auto* transaction = transaction::Transaction::Get(*context);
+    nodeInsertState.indexHolders = getVisibleIndexHolders(transaction);
+    nodeInsertState.indexInsertStates.resize(nodeInsertState.indexHolders.size());
+    for (auto i = 0u; i < nodeInsertState.indexHolders.size(); i++) {
+        auto& indexHolder = *nodeInsertState.indexHolders[i];
         // Skip unloaded (orphaned) index holders — e.g. after a WAL-replayed DROP INDEX that
         // could not reach the storage layer, the holder survives without its index object.
         // Dereferencing it here would segfault on the next insert; see insert().
@@ -548,9 +675,9 @@ void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) 
     // Checked before anything changes, so that both errors leave no local state behind.
     const auto& localNodeTable = localTable->cast<LocalNodeTable>();
     localNodeTable.checkPropertyVectors(nodeInsertState.propertyVectors);
-    for (const auto& indexHolder : indexes) {
-        if (indexHolder.isLoaded()) {
-            localNodeTable.checkColumns(indexHolder.getIndex()->getIndexInfo().columnIDs);
+    for (const auto& indexHolder : nodeInsertState.indexHolders) {
+        if (indexHolder->isLoaded()) {
+            localNodeTable.checkColumns(indexHolder->getIndex()->getIndexInfo().columnIDs);
         }
     }
     validatePkNotExists(transaction, const_cast<ValueVector*>(&nodeInsertState.pkVector));
@@ -558,18 +685,22 @@ void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) 
     UniqueConstraintChecker::recordInsert(transaction->getClientContext(), this,
         nodeInsertState.propertyVectors, nullptr, nullptr);
     // The local table appended the property vectors as its columns, in order.
-    for (auto i = 0u; i < indexes.size(); i++) {
+    const bool deferDirectInsert = shouldDeferDirectInsertIndex(transaction);
+    for (auto i = 0u; i < nodeInsertState.indexHolders.size(); i++) {
         // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
         // and index->insert() would segfault. Such a holder has no catalog entry, so no
         // index maintenance is expected.
-        if (!indexes[i].isLoaded()) {
+        if (!nodeInsertState.indexHolders[i]->isLoaded()) {
             continue;
         }
-        auto index = indexes[i].getIndex();
+        auto index = nodeInsertState.indexHolders[i]->getIndex();
+        if (deferDirectInsert && !index->needCommitInsert()) {
+            continue;
+        }
         std::vector<ValueVector*> indexedPropertyVectors;
         for (const auto columnID : index->getIndexInfo().columnIDs) {
             indexedPropertyVectors.push_back(
-                insertState.propertyVectors[localNodeTable.getLocalColumnID(columnID)]);
+                insertState.propertyVectors[localNodeTable.getPropertyVectorIdx(columnID)]);
         }
         index->insert(transaction, nodeInsertState.nodeIDVector, indexedPropertyVectors,
             *nodeInsertState.indexInsertStates[i]);
@@ -586,9 +717,11 @@ void NodeTable::insert(Transaction* transaction, TableInsertState& insertState) 
 
 void NodeTable::initUpdateState(main::ClientContext* context, TableUpdateState& updateState) const {
     auto& nodeUpdateState = updateState.cast<NodeTableUpdateState>();
-    nodeUpdateState.indexUpdateState.resize(indexes.size());
-    for (auto i = 0u; i < indexes.size(); i++) {
-        auto& indexHolder = indexes[i];
+    auto* transaction = transaction::Transaction::Get(*context);
+    nodeUpdateState.indexHolders = getVisibleIndexHolders(transaction);
+    nodeUpdateState.indexUpdateState.resize(nodeUpdateState.indexHolders.size());
+    for (auto i = 0u; i < nodeUpdateState.indexHolders.size(); i++) {
+        auto& indexHolder = *nodeUpdateState.indexHolders[i];
         // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
         // and index->isPrimary() would segfault.
         if (!indexHolder.isLoaded()) {
@@ -689,6 +822,10 @@ bool NodeTable::isNoOpUpdate(Transaction* transaction, offset_t nodeOffset, colu
 }
 
 void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) {
+    tryUpdate(transaction, updateState);
+}
+
+bool NodeTable::tryUpdate(Transaction* transaction, TableUpdateState& updateState) {
     // NOTE: We assume all inputs are flattened now. This is to simplify the implementation.
     // We should optimize this to take unflattened input later.
     auto& nodeUpdateState = updateState.constCast<NodeTableUpdateState>();
@@ -696,12 +833,15 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
             nodeUpdateState.propertyVector.state->getSelVector().getSelSize() == 1);
     const auto pos = nodeUpdateState.nodeIDVector.state->getSelVector()[0];
     if (nodeUpdateState.nodeIDVector.isNull(pos)) {
-        return;
+        return false;
     }
     if (nodeUpdateState.columnID == pkColumnID) {
         throw RuntimeException("Cannot update pk.");
     }
     const auto nodeOffset = nodeUpdateState.nodeIDVector.readNodeOffset(pos);
+    if (!isVisible(transaction, nodeOffset)) {
+        return false;
+    }
     // Skip no-op updates on committed rows (direct self-assignment, computed equal values,
     // literal/parameter equal values, MERGE ON MATCH SET, etc.) so unchanged properties do not
     // dirty UpdateInfo, log WAL records, or trigger checkpoint segment rewrites (see #1751).
@@ -709,20 +849,25 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
         transaction->getType() != TransactionType::DUMMY &&
         isNoOpUpdate(transaction, nodeOffset, nodeUpdateState.columnID,
             nodeUpdateState.propertyVector)) {
-        return;
+        return true;
+    }
+    if (!transaction->isRecovery() && transaction->getLocalStorage() != nullptr) {
+        transaction->getLocalStorage()->registerTableWriter(*this);
     }
     // A secondary ART index takes the transaction's own rows only at commit; lookups read them
     // from the local table until then.
     const auto skipArt = transaction->isUnCommitted(*this, nodeOffset);
+    const bool skipDeferredDirectIndex = skipArt && shouldDeferDirectInsertIndex(transaction);
     // Indexes that need to read the OLD value from the node table (e.g. FTS re-tokenizing the
     // document being deleted) must be updated before the row is written.
-    for (auto i = 0u; i < indexes.size(); i++) {
+    for (auto i = 0u; i < nodeUpdateState.indexHolders.size(); i++) {
         // Skip unloaded (orphaned) index holders; see initUpdateState().
-        if (!indexes[i].isLoaded()) {
+        if (!nodeUpdateState.indexHolders[i]->isLoaded()) {
             continue;
         }
-        auto index = indexes[i].getIndex();
-        if (!nodeUpdateState.needToUpdateIndex(i) || updatesAfterTableWrite(*index)) {
+        auto index = nodeUpdateState.indexHolders[i]->getIndex();
+        if (!nodeUpdateState.needToUpdateIndex(i) || updatesAfterTableWrite(*index) ||
+            (skipDeferredDirectIndex && !index->needCommitInsert())) {
             continue;
         }
         index->update(transaction, nodeUpdateState.nodeIDVector, nodeUpdateState.propertyVector,
@@ -742,12 +887,12 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
             ->update(transaction, rowIdxInGroup, nodeUpdateState.columnID,
                 nodeUpdateState.propertyVector, &versionRecordHandler);
     }
-    for (auto i = 0u; i < indexes.size(); i++) {
+    for (auto i = 0u; i < nodeUpdateState.indexHolders.size(); i++) {
         // Skip unloaded (orphaned) index holders; see initUpdateState().
-        if (!indexes[i].isLoaded()) {
+        if (!nodeUpdateState.indexHolders[i]->isLoaded()) {
             continue;
         }
-        auto index = indexes[i].getIndex();
+        auto index = nodeUpdateState.indexHolders[i]->getIndex();
         if (!nodeUpdateState.needToUpdateIndex(i) || !updatesAfterTableWrite(*index) ||
             (skipArt && isSecondaryArtIndex(*index))) {
             continue;
@@ -762,6 +907,7 @@ void NodeTable::update(Transaction* transaction, TableUpdateState& updateState) 
             &nodeUpdateState.propertyVector);
     }
     setHasChanges();
+    return true;
 }
 
 bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState) {
@@ -782,17 +928,24 @@ bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState)
             transaction->getClientContext(), this, nodeOffset, nodeDeleteState.constraintHelper);
     }
     const auto skipArt = transaction->isUnCommitted(*this, nodeOffset);
+    const bool skipDeferredDirectIndex = skipArt && shouldDeferDirectInsertIndex(transaction);
+    const auto visibleHolders = getVisibleIndexHolders(transaction);
     // Secondary ART indexes change after the table write, as in update().
     auto deleteFromIndexes = [&](bool secondaryArt) {
-        for (auto& index : indexes) {
+        for (const auto& indexHolder : visibleHolders) {
             // Skip unloaded (orphaned) index holders; getIndex() would return a null pointer
             // and delete_() would segfault. See insert().
-            if (!index.isLoaded() || isSecondaryArtIndex(*index.getIndex()) != secondaryArt) {
+            if (!indexHolder->isLoaded() ||
+                isSecondaryArtIndex(*indexHolder->getIndex()) != secondaryArt) {
                 continue;
             }
-            auto indexDeleteState = index.getIndex()->initDeleteState(transaction, memoryManager,
-                getVisibleFunc(transaction));
-            index.getIndex()->delete_(transaction, nodeDeleteState.nodeIDVector, *indexDeleteState);
+            if (skipDeferredDirectIndex && !indexHolder->needCommitInsert()) {
+                continue;
+            }
+            auto indexDeleteState = indexHolder->getIndex()->initDeleteState(transaction,
+                memoryManager, getVisibleFunc(transaction));
+            indexHolder->getIndex()->delete_(transaction, nodeDeleteState.nodeIDVector,
+                *indexDeleteState);
         }
     };
     deleteFromIndexes(false);
@@ -813,6 +966,11 @@ bool NodeTable::delete_(Transaction* transaction, TableDeleteState& deleteState)
         deleteFromIndexes(true);
     }
     if (isDeleted) {
+        if (!transaction->isUnCommitted(*this, nodeOffset)) {
+            if (auto* pkIndex = tryGetPKIndex(transaction)) {
+                pkIndex->markMayHaveDeadEntries();
+            }
+        }
         UniqueConstraintChecker::commitPreparedDelete(transaction->getClientContext(),
             std::move(pendingConstraintDelete));
         setHasChanges();
@@ -831,9 +989,21 @@ void NodeTable::addColumn(Transaction* transaction, TableAddColumnState& addColu
     auto& definition = addColumnState.propertyDefinition;
     auto column = ColumnFactory::createColumn(definition.getName(), definition.getType().copy(),
         pageAllocator.getDataFH(), memoryManager, shadowFile, enableCompression);
+    column_id_t newColID = INVALID_COLUMN_ID;
     {
         std::unique_lock schemaLck{schemaMtx};
+        newColID = static_cast<column_id_t>(columns.size());
         columns.push_back(std::move(column));
+    }
+    nodeGroups->addColumn(addColumnState, &pageAllocator);
+    if (addColumnState.columnID < newColID) {
+        // A prior rolled-back ADD left an inactive storage column at addColumnState.columnID
+        // that no committed transaction can reference. Move the freshly populated column into
+        // that catalog slot on both committed and local storage so catalog ID == storage slot
+        // everywhere (reads, updates, stats, commits, and checkpoints).
+        nodeGroups->swapColumns(addColumnState.columnID, newColID);
+        std::unique_lock schemaLck{schemaMtx};
+        std::swap(columns[addColumnState.columnID], columns[newColID]);
     }
     LocalTable* localTable = nullptr;
     if (transaction->getLocalStorage()) {
@@ -842,7 +1012,6 @@ void NodeTable::addColumn(Transaction* transaction, TableAddColumnState& addColu
     if (localTable) {
         localTable->addColumn(addColumnState);
     }
-    nodeGroups->addColumn(addColumnState, &pageAllocator);
     setHasChanges();
 }
 
@@ -874,18 +1043,15 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
     const auto startNodeOffset = nodeGroups->getNumTotalRows();
     auto& localNodeTable = localTable->cast<LocalNodeTable>();
 
-    std::vector<column_id_t> columnIDsToCommit;
-    for (auto& property : tableEntry->getProperties()) {
-        auto columnID = tableEntry->getColumnID(property.getName());
-        columnIDsToCommit.push_back(columnID);
-    }
-
     auto transaction = transaction::Transaction::Get(*context);
+    transaction->getLocalStorage()->recordCommittedNodeStartOffset(getOwnerCatalogName(), tableID,
+        startNodeOffset);
     // 1. Append all tuples from local storage to nodeGroups regardless of deleted or not.
     // Note: We cannot simply remove all deleted tuples in local node table, as they may have
     // connected local rels. Directly removing them will cause shift of committed node offset,
     // leading to an inconsistent result with connected rels.
-    nodeGroups->append(transaction, columnIDsToCommit, localNodeTable.getNodeGroups());
+    nodeGroups->append(transaction, localNodeTable.getStorageColumnIDs(),
+        localNodeTable.getNodeGroups());
     // 2. Set deleted flag for tuples that are deleted in local storage.
     row_idx_t numLocalRows = 0u;
     for (auto localNodeGroupIdx = 0u; localNodeGroupIdx < localNodeTable.getNumNodeGroups();
@@ -914,7 +1080,9 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
     }
 
     // 3. Scan index columns for newly inserted tuples.
-    for (auto& index : indexes) {
+    const auto visibleHolders = getVisibleIndexHolders(transaction);
+    for (const auto& indexHolder : visibleHolders) {
+        auto& index = *indexHolder;
         // Check isLoaded BEFORE needCommitInsert(): the latter dereferences the index object,
         // which is null for an unloaded (orphan) holder — e.g. after a WAL-replayed DROP INDEX
         // that removed only the catalog entry — and would segfault during commit/recovery.
@@ -939,10 +1107,15 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
             continue;
         }
         if (!index.needCommitInsert()) {
+            const bool deleteLocalFirst = !shouldDeferDirectInsertIndex(transaction);
+            UncommittedDirectIndexCommitter directCommitter{startNodeOffset,
+                localNodeTable.getStartOffset(), deleteLocalFirst, this, index.getIndex(),
+                getVisibleFunc(transaction)};
+            scanIndexColumns(context, directCommitter, localNodeTable.getNodeGroups());
             continue;
         }
         UncommittedIndexInserter indexInserter{startNodeOffset, this, index.getIndex(),
-            localNodeTable, getVisibleFunc(transaction)};
+            getVisibleFunc(transaction)};
         // We need to scan from local storage here because some tuples in local node groups might
         // have been deleted.
         scanIndexColumns(context, indexInserter, localNodeTable.getNodeGroups());
@@ -988,6 +1161,7 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
 
     // 5. Clear local table.
     localTable->clear(*MemoryManager::Get(*context));
+    bumpCommittedChangeEpoch();
 }
 
 visible_func NodeTable::getVisibleFunc(const Transaction* transaction) const {
@@ -1009,8 +1183,26 @@ bool NodeTable::checkpoint(main::ClientContext* context, TableCatalogEntry* tabl
     // retained versions and update chains are then unobservable garbage and this is the
     // only reclamation pass. While readers are open the old retention still covers them
     // (the horizon never moves backward across overlapping checkpoints), so the skip stands.
+    const auto liveIndexHolders = getVisibleIndexHolders(nullptr);
+    const bool hasArtDeadEntries =
+        std::any_of(liveIndexHolders.begin(), liveIndexHolders.end(), [](const auto& idx) {
+            if (!idx->isLoaded()) {
+                return false;
+            }
+            const auto* art = dynamic_cast<const ArtPrimaryKeyIndex*>(idx->getIndex());
+            return art != nullptr && art->hasPotentialDeadEntries();
+        });
+    const bool hasPKDeadEntries =
+        std::any_of(liveIndexHolders.begin(), liveIndexHolders.end(), [](const auto& idx) {
+            if (!idx->isLoaded()) {
+                return false;
+            }
+            const auto* pkIdx = dynamic_cast<const PrimaryKeyIndex*>(idx->getIndex());
+            return pkIdx != nullptr && pkIdx->hasPotentialDeadEntries();
+        });
     if (!needsColumnCompaction && effectiveEpoch <= lastCheckpointedEpoch &&
-        (retentionHorizon != INVALID_TRANSACTION || !nodeGroups->hasRetainedHorizon())) {
+        (retentionHorizon != INVALID_TRANSACTION ||
+            (!nodeGroups->hasRetainedHorizon() && !hasArtDeadEntries && !hasPKDeadEntries))) {
         return false;
     }
     // Build column IDs and raw pointers for checkpoint WITHOUT moving columns yet.
@@ -1044,16 +1236,55 @@ bool NodeTable::checkpoint(main::ClientContext* context, TableCatalogEntry* tabl
         }
     }
 
+    const auto* checkpointTxn =
+        snapshotTxn != nullptr ? snapshotTxn : &DUMMY_CHECKPOINT_TRANSACTION;
+    pruneArtIndexesForCheckpoint(checkpointTxn, retentionHorizon);
+
     NodeGroupCheckpointState state{columnIDs, std::move(checkpointColumnPtrs), pageAllocator,
         memoryManager, snapshotTxn};
     state.retentionHorizon = retentionHorizon;
     nodeGroups->checkpoint(*memoryManager, state);
     invalidateInMemPKIndex();
-    for (auto& index : indexes) {
-        // TODO: The hash index checkpoint currently operates on live index state rather than
-        // a snapshotTxn view. This is a pre-existing limitation; threading snapshotTxn through
-        // the full hash-index infrastructure is deferred to a follow-up.
-        index.checkpoint(context, pageAllocator, *shadowFile);
+    for (const auto& indexHolder : liveIndexHolders) {
+        if (indexHolder->isLoaded()) {
+            if (auto* pkIndex = dynamic_cast<PrimaryKeyIndex*>(indexHolder->getIndex());
+                pkIndex != nullptr && pkIndex->hasPotentialDeadEntries()) {
+                bool retainedForHorizon = false;
+                auto isDeadPKOffset = [&](offset_t offset) -> bool {
+                    if (offset == INVALID_OFFSET) {
+                        return true;
+                    }
+                    const auto [nodeGroupIdx, rowIdxInGroup] =
+                        StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
+                    auto* nodeGroup =
+                        nodeGroups->getNodeGroup(nodeGroupIdx, true /*mayOutOfBound*/);
+                    if (nodeGroup == nullptr || rowIdxInGroup >= nodeGroup->getNumRows()) {
+                        return true;
+                    }
+                    if (nodeGroup->isVisible(checkpointTxn, rowIdxInGroup)) {
+                        return false;
+                    }
+                    if (retentionHorizon == INVALID_TRANSACTION) {
+                        return true;
+                    }
+                    const auto deleteTS = nodeGroup->getDeleteCommitTS(rowIdxInGroup);
+                    if (deleteTS != INVALID_TRANSACTION && deleteTS >= retentionHorizon) {
+                        retainedForHorizon = true;
+                        return false;
+                    }
+                    return true;
+                };
+                pkIndex->checkpointWithVacuum(context, pageAllocator, *shadowFile, isDeadPKOffset,
+                    retentionHorizon == INVALID_TRANSACTION);
+                if (!retainedForHorizon && retentionHorizon != INVALID_TRANSACTION) {
+                    // All dead entries observed were strictly below retentionHorizon; clear flag
+                    // on finalize via re-marking only when retainedForHorizon is true.
+                    pkIndex->clearMayHaveDeadEntries();
+                }
+                continue;
+            }
+        }
+        indexHolder->checkpoint(context, pageAllocator, *shadowFile);
     }
     // Checkpoint succeeded. Discard rolled-back additions, and vacuum dropped columns
     // and update catalog IDs only when no reader needs the old layout.
@@ -1076,10 +1307,11 @@ bool NodeTable::checkpoint(main::ClientContext* context, TableCatalogEntry* tabl
 
 void NodeTable::rollbackPKIndexInsert(main::ClientContext* context, row_idx_t startRow,
     row_idx_t numRows_, node_group_idx_t nodeGroupIdx_) {
-    auto* pkIndex = tryGetPrimaryKeyIndex();
-    if (!pkIndex) {
+    auto pkHolder = tryGetPrimaryKeyIndexHolder(transaction::Transaction::Get(*context));
+    if (!pkHolder || !pkHolder->isLoaded()) {
         return;
     }
+    auto* pkIndex = pkHolder->getIndex();
     const row_idx_t startNodeOffset =
         startRow + StorageUtils::getStartOffsetOfNodeGroup(nodeGroupIdx_);
 
@@ -1091,14 +1323,109 @@ void NodeTable::rollbackPKIndexInsert(main::ClientContext* context, row_idx_t st
 bool NodeTable::rollbackGroupCollectionInsert(node_group_idx_t nodeGroupIdx, row_idx_t startRow,
     row_idx_t numRows) {
     auto res = nodeGroups->rollbackInsert(nodeGroupIdx, startRow, numRows);
+    std::vector<std::shared_ptr<IndexHolder>> holders;
+    {
+        std::shared_lock lck{indexesMtx};
+        holders.reserve(indexes.size());
+        for (const auto& managed : indexes) {
+            if (managed.dropCommitTS == INVALID_TRANSACTION && managed.holder != nullptr) {
+                holders.push_back(managed.holder);
+            }
+        }
+    }
+    for (const auto& indexHolder : holders) {
+        if (!indexHolder->isLoaded()) {
+            continue;
+        }
+        if (auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(indexHolder->getIndex())) {
+            artIndex->markMayHaveDeadEntries();
+        }
+    }
     invalidateInMemPKIndex();
     return res;
 }
 
+void NodeTable::pruneArtIndexesForCheckpoint(const Transaction* checkpointTxn,
+    transaction_t retentionHorizon) {
+    const auto liveIndexHolders = getVisibleIndexHolders(nullptr);
+    for (const auto& indexHolder : liveIndexHolders) {
+        if (!indexHolder->isLoaded()) {
+            continue;
+        }
+        auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(indexHolder->getIndex());
+        if (artIndex == nullptr || !artIndex->hasPotentialDeadEntries() ||
+            artIndex->getIndexInfo().columnIDs.empty()) {
+            continue;
+        }
+        const auto columnID = artIndex->getIndexInfo().columnIDs[0];
+        const auto isPrimary = artIndex->isPrimary();
+        auto dataChunk = constructDataChunkForColumns({columnID});
+        auto& valVec = dataChunk.getValueVectorMutable(0);
+        dataChunk.state->getSelVectorUnsafe().setToUnfiltered(1);
+        ValueVector nodeIDVec(LogicalType::INTERNAL_ID(), memoryManager);
+        nodeIDVec.setState(dataChunk.state);
+        std::vector<ValueVector*> outVectors = {&valVec};
+        NodeTableScanState scanState(&nodeIDVec, std::move(outVectors), dataChunk.state);
+        scanState.setToTable(checkpointTxn, this, {columnID}, {});
+        scanState.source = TableScanSource::COMMITTED;
+        std::unordered_map<node_group_idx_t, bool> groupRetainedUpdates;
+        bool retainedForHorizon = false;
+        artIndex->pruneEntries(
+            [&](const std::vector<uint8_t>& keyBytes, offset_t offset) -> bool {
+                if (offset == INVALID_OFFSET) {
+                    return false;
+                }
+                const auto [nodeGroupIdx, rowIdxInGroup] =
+                    StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
+                auto* nodeGroup = nodeGroups->getNodeGroup(nodeGroupIdx, true /*mayOutOfBound*/);
+                if (nodeGroup == nullptr || rowIdxInGroup >= nodeGroup->getNumRows()) {
+                    return false;
+                }
+                if (!nodeGroup->isVisible(checkpointTxn, rowIdxInGroup)) {
+                    if (retentionHorizon == INVALID_TRANSACTION) {
+                        return false;
+                    }
+                    const auto deleteTS = nodeGroup->getDeleteCommitTS(rowIdxInGroup);
+                    if (deleteTS != INVALID_TRANSACTION && deleteTS >= retentionHorizon) {
+                        retainedForHorizon = true;
+                        return true;
+                    }
+                    return false;
+                }
+                if (!isPrimary && retentionHorizon != INVALID_TRANSACTION) {
+                    auto [it, inserted] = groupRetainedUpdates.emplace(nodeGroupIdx, false);
+                    if (inserted) {
+                        it->second =
+                            nodeGroup->hasRetainedUpdatesForColumn(columnID, retentionHorizon);
+                    }
+                    if (it->second) {
+                        retainedForHorizon = true;
+                        return true;
+                    }
+                }
+                valVec.resetAuxiliaryBuffer();
+                nodeIDVec.setValue<nodeID_t>(0, {offset, tableID});
+                if (scanState.nodeGroupIdx != nodeGroupIdx || scanState.nodeGroup != nodeGroup) {
+                    scanState.nodeGroupIdx = nodeGroupIdx;
+                    scanState.initState(const_cast<Transaction*>(checkpointTxn), nodeGroup);
+                }
+                if (!lookup<true>(checkpointTxn, scanState) || valVec.isNull(0)) {
+                    return false;
+                }
+                return ArtKey::encode(&valVec, 0).getBytes() == keyBytes;
+            },
+            false /* clearDeadFlag */);
+        if (!retainedForHorizon) {
+            artIndex->clearMayHaveDeadEntries();
+        }
+    }
+}
+
 void NodeTable::rollbackCheckpoint() {
     restoreCheckpointedEpoch();
-    for (auto& index : indexes) {
-        index.rollbackCheckpoint();
+    const auto liveIndexHolders = getVisibleIndexHolders(nullptr);
+    for (const auto& indexHolder : liveIndexHolders) {
+        indexHolder->rollbackCheckpoint();
     }
 }
 
@@ -1108,16 +1435,60 @@ void NodeTable::finalizeCheckpoint(main::ClientContext& context) {
     // HNSW/FTS indexes) define Index::finalize for their own explicit flows with a live
     // transaction; invoking it here post-commit crashes (no active transaction), and main
     // never calls it from the checkpoint path.
-    if (auto* pkIndex = tryGetPKIndex()) {
-        pkIndex->finalize(&context);
+    auto pkHolder = tryGetPrimaryKeyIndexHolder(nullptr);
+    if (pkHolder && pkHolder->isLoaded() &&
+        pkHolder->getIndex()->getIndexInfo().indexType == PrimaryKeyIndex::TYPE_NAME) {
+        pkHolder->getIndex()->cast<PrimaryKeyIndex>().finalize(&context);
     }
 }
 
-void NodeTable::reclaimDroppedIndexes(PageAllocator& pageAllocator) {
-    for (const auto& index : droppedIndexes) {
-        index.reclaimStorage(pageAllocator);
+bool NodeTable::reclaimDroppedIndexes(PageAllocator& pageAllocator,
+    transaction_t retentionHorizon) {
+    std::vector<ManagedIndex> toReclaim;
+    {
+        std::unique_lock lck{indexesMtx};
+        std::vector<ManagedIndex> remaining;
+        remaining.reserve(indexes.size());
+        for (auto& managed : indexes) {
+            if (managed.dropCommitTS != INVALID_TRANSACTION &&
+                (retentionHorizon == INVALID_TRANSACTION ||
+                    managed.dropCommitTS < retentionHorizon)) {
+                toReclaim.push_back(std::move(managed));
+            } else {
+                remaining.push_back(std::move(managed));
+            }
+        }
+        indexes = std::move(remaining);
     }
-    droppedIndexes.clear();
+    if (storageManager == nullptr) {
+        // When there is no owning StorageManager/IndexRegistry, reclaim storage directly.
+        for (const auto& managed : toReclaim) {
+            if (managed.holder != nullptr) {
+                managed.holder->reclaimStorage(pageAllocator);
+            }
+        }
+    }
+    return !toReclaim.empty();
+}
+
+bool NodeTable::reclaimDroppedIndexesInMemory(transaction_t retentionHorizon) {
+    std::vector<ManagedIndex> toReclaim;
+    {
+        std::unique_lock lck{indexesMtx};
+        std::vector<ManagedIndex> remaining;
+        remaining.reserve(indexes.size());
+        for (auto& managed : indexes) {
+            if (managed.dropCommitTS != INVALID_TRANSACTION &&
+                (retentionHorizon == INVALID_TRANSACTION ||
+                    managed.dropCommitTS < retentionHorizon)) {
+                toReclaim.push_back(std::move(managed));
+            } else {
+                remaining.push_back(std::move(managed));
+            }
+        }
+        indexes = std::move(remaining);
+    }
+    return !toReclaim.empty();
 }
 
 bool NodeTable::vacuumInMemoryUpdates(transaction_t horizon) {
@@ -1126,21 +1497,38 @@ bool NodeTable::vacuumInMemoryUpdates(transaction_t horizon) {
 
 void NodeTable::reclaimStorage(PageAllocator& pageAllocator) const {
     nodeGroups->reclaimStorage(pageAllocator);
-    for (const auto& index : indexes) {
-        index.reclaimStorage(pageAllocator);
+    std::vector<ManagedIndex> snapshot;
+    {
+        std::shared_lock lck{indexesMtx};
+        snapshot = indexes;
     }
-    // Also reclaim any indexes that were dropped (but not yet checkpointed) before the table
-    // itself was dropped.
-    for (const auto& index : droppedIndexes) {
-        index.reclaimStorage(pageAllocator);
+    auto* registry = storageManager != nullptr ?
+                         &const_cast<StorageManager*>(storageManager)->getIndexRegistry() :
+                         nullptr;
+    for (const auto& managed : snapshot) {
+        if (managed.holder == nullptr) {
+            continue;
+        }
+        // Already-retired indexes (dropCommitTS != INVALID_TRANSACTION) are owned by
+        // StorageManager::indexRegistry::retiredTableIndexes to avoid double-freeing pages.
+        if (managed.dropCommitTS == INVALID_TRANSACTION) {
+            if (registry != nullptr && managed.oid != INVALID_OID) {
+                registry->removeTableIndex(managed.oid);
+            }
+            managed.holder->reclaimStorage(pageAllocator);
+        } else if (registry == nullptr) {
+            managed.holder->reclaimStorage(pageAllocator);
+        }
     }
 }
 
 TableStats NodeTable::getStats(const Transaction* transaction) const {
     auto stats = nodeGroups->getStats();
-    if (const auto localTable = transaction->getLocalStorage()->getLocalTable(*this)) {
-        const auto& localNodeTable = localTable->cast<LocalNodeTable>();
-        stats.merge(localNodeTable.getColumnIDs(), localNodeTable.getStats());
+    if (transaction != nullptr && transaction->getLocalStorage() != nullptr) {
+        if (const auto localTable = transaction->getLocalStorage()->getLocalTable(*this)) {
+            const auto& localNodeTable = localTable->cast<LocalNodeTable>();
+            stats.merge(localNodeTable.getStorageColumnIDs(), localNodeTable.getStats());
+        }
     }
     return stats;
 }
@@ -1197,6 +1585,16 @@ bool NodeTable::isVisibleNoLock(const Transaction* transaction, offset_t offset)
         true /* missingRowIsCorruptIndex */);
 }
 
+bool NodeTable::isCommittedRowVisible(const Transaction* transaction, offset_t offset) const {
+    if (offset == INVALID_OFFSET) {
+        return false;
+    }
+    const auto [nodeGroupIdx, offsetInGroup] =
+        StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
+    const auto visibility = nodeGroups->getRowVisibility(transaction, nodeGroupIdx, offsetInGroup);
+    return visibility.rowExists && visibility.visibleNodeGroup != nullptr;
+}
+
 bool NodeTable::isRowVisible(const Transaction* transaction, offset_t offset,
     const PKLookupTarget* target, bool missingRowIsCorruptIndex) const {
     if (missingRowIsCorruptIndex && offset == INVALID_OFFSET) {
@@ -1205,7 +1603,9 @@ bool NodeTable::isRowVisible(const Transaction* transaction, offset_t offset,
     }
     if (transaction && transaction->isUnCommitted(*this, offset)) {
         const auto localTable = transaction->getLocalStorage()->getLocalTable(*this);
-        DASSERT(localTable);
+        if (localTable == nullptr) {
+            return false;
+        }
         return localTable->cast<LocalNodeTable>().isVisible(transaction, offset);
     }
     auto [nodeGroupIdx, offsetInGroup] = StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
@@ -1241,10 +1641,15 @@ bool NodeTable::isRowVisible(const Transaction* transaction, offset_t offset,
     return true;
 }
 
-PrimaryKeyIndex* NodeTable::tryGetPKIndex() const {
+PrimaryKeyIndex* NodeTable::tryGetPKIndex(const Transaction* transaction) const {
     // Called once per lookup batch (and per probe outside QueryPrimaryKeyLookup), so it must not
     // copy index metadata or build temporary strings.
-    for (auto& indexHolder : indexes) {
+    std::shared_lock lck{indexesMtx};
+    for (const auto& managed : indexes) {
+        if (!isManagedIndexVisible(managed, transaction) || managed.holder == nullptr) {
+            continue;
+        }
+        auto& indexHolder = *managed.holder;
         if (!StringUtils::caseInsensitiveEquals(indexHolder.getName(),
                 PrimaryKeyIndex::DEFAULT_NAME)) {
             continue;
@@ -1260,11 +1665,12 @@ PrimaryKeyIndex* NodeTable::tryGetPKIndex() const {
         }
         return &index->cast<PrimaryKeyIndex>();
     }
-    for (auto& indexHolder : indexes) {
-        if (!indexHolder.isLoaded()) {
+    for (const auto& managed : indexes) {
+        if (!isManagedIndexVisible(managed, transaction) || managed.holder == nullptr ||
+            !managed.holder->isLoaded()) {
             continue;
         }
-        auto* loadedIndex = indexHolder.getIndex();
+        auto* loadedIndex = managed.holder->getIndex();
         if (loadedIndex->isPrimary() &&
             loadedIndex->getIndexInfo().indexType == PrimaryKeyIndex::TYPE_NAME) {
             return &loadedIndex->cast<PrimaryKeyIndex>();
@@ -1273,20 +1679,54 @@ PrimaryKeyIndex* NodeTable::tryGetPKIndex() const {
     return nullptr;
 }
 
-Index* NodeTable::tryGetPrimaryKeyIndex() const {
-    if (auto* pkIndex = tryGetPKIndex()) {
-        return pkIndex;
-    }
-    for (auto& indexHolder : indexes) {
-        if (!indexHolder.isLoaded()) {
+std::shared_ptr<IndexHolder> NodeTable::tryGetPrimaryKeyIndexHolder(
+    const Transaction* transaction) const {
+    std::shared_lock lck{indexesMtx};
+    for (const auto& managed : indexes) {
+        if (!isManagedIndexVisible(managed, transaction) || managed.holder == nullptr) {
             continue;
         }
-        auto* loadedIndex = indexHolder.getIndex();
-        if (loadedIndex->isPrimary()) {
-            return loadedIndex;
+        auto& indexHolder = *managed.holder;
+        if (!StringUtils::caseInsensitiveEquals(indexHolder.getName(),
+                PrimaryKeyIndex::DEFAULT_NAME)) {
+            continue;
+        }
+        if (!indexHolder.isLoaded()) {
+            throw RuntimeException(std::format(
+                "Index {} is not loaded yet. Please load the index before accessing it.",
+                PrimaryKeyIndex::DEFAULT_NAME));
+        }
+        if (indexHolder.getIndex()->getIndexInfo().indexType == PrimaryKeyIndex::TYPE_NAME) {
+            return managed.holder;
+        }
+        break;
+    }
+    for (const auto& managed : indexes) {
+        if (!isManagedIndexVisible(managed, transaction) || managed.holder == nullptr ||
+            !managed.holder->isLoaded()) {
+            continue;
+        }
+        auto* loadedIndex = managed.holder->getIndex();
+        if (loadedIndex->isPrimary() &&
+            loadedIndex->getIndexInfo().indexType == PrimaryKeyIndex::TYPE_NAME) {
+            return managed.holder;
+        }
+    }
+    for (const auto& managed : indexes) {
+        if (!isManagedIndexVisible(managed, transaction) || managed.holder == nullptr ||
+            !managed.holder->isLoaded()) {
+            continue;
+        }
+        if (managed.holder->getIndex()->isPrimary()) {
+            return managed.holder;
         }
     }
     return nullptr;
+}
+
+Index* NodeTable::tryGetPrimaryKeyIndex(const Transaction* transaction) const {
+    auto holder = tryGetPrimaryKeyIndexHolder(transaction);
+    return holder != nullptr && holder->isLoaded() ? holder->getIndex() : nullptr;
 }
 
 bool NodeTable::canUseInMemPKIndex() const {
@@ -1429,19 +1869,15 @@ std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transa
 NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(
     const transaction::Transaction* transaction) const {
     PKLookupTarget target;
-    if (auto* hashIndex = tryGetPKIndex()) {
-        target.pkIndex = hashIndex;
-        if (transaction->getType() != transaction::TransactionType::CHECKPOINT) {
-            target.pairedReadShadowFile = &hashIndex->getShadowFile();
+    if (auto holder = tryGetPrimaryKeyIndexHolder(transaction); holder && holder->isLoaded()) {
+        auto* pkIdx = holder->getIndex();
+        target.pkIndex = pkIdx;
+        target.pkIndexHolder = std::move(holder);
+        if (pkIdx->getIndexInfo().indexType == PrimaryKeyIndex::TYPE_NAME &&
+            transaction->getType() != transaction::TransactionType::CHECKPOINT) {
+            target.pairedReadShadowFile = &pkIdx->cast<PrimaryKeyIndex>().getShadowFile();
         }
         return target;
-    }
-    // No HASH primary-key index: fall back to any other loaded primary index (e.g. ART).
-    for (auto& indexHolder : indexes) {
-        if (indexHolder.isLoaded() && indexHolder.getIndex()->isPrimary()) {
-            target.pkIndex = indexHolder.getIndex();
-            return target;
-        }
     }
     if (canUseInMemPKIndex()) {
         target.inMemPKIndex = getOrBuildInMemPKIndex(transaction);
@@ -1573,33 +2009,33 @@ bool NodeTable::lookupPKRange(const Transaction* transaction, ValueVector* lower
     uint64_t lowerBoundPos, bool lowerInclusive, ValueVector* upperBoundVector,
     uint64_t upperBoundPos, bool upperInclusive, idx_t maxResults,
     std::vector<offset_t>& results) const {
-    auto* pkIndex = tryGetPrimaryKeyIndex();
-    return pkIndex != nullptr &&
-           lookupRange(transaction, *pkIndex, lowerBoundVector, lowerBoundPos, lowerInclusive,
-               upperBoundVector, upperBoundPos, upperInclusive, maxResults, results);
+    auto pkHolder = tryGetPrimaryKeyIndexHolder(transaction);
+    return pkHolder != nullptr && pkHolder->isLoaded() &&
+           lookupRange(transaction, *pkHolder->getIndex(), lowerBoundVector, lowerBoundPos,
+               lowerInclusive, upperBoundVector, upperBoundPos, upperInclusive, maxResults,
+               results);
 }
 
 bool NodeTable::lookupIndexRange(const Transaction* transaction, const std::string& indexName,
     ValueVector* lowerBoundVector, uint64_t lowerBoundPos, bool lowerInclusive,
     ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive, idx_t maxResults,
     std::vector<offset_t>& results) const {
-    auto index = getIndex(indexName);
-    return index.has_value() &&
-           lookupRange(transaction, *index.value(), lowerBoundVector, lowerBoundPos, lowerInclusive,
-               upperBoundVector, upperBoundPos, upperInclusive, maxResults, results);
+    auto holder = getIndexHolderShared(transaction, indexName);
+    if (!holder) {
+        return false;
+    }
+    if (!holder->isLoaded()) {
+        throw RuntimeException(std::format(
+            "Index {} is not loaded yet. Please load the index before accessing it.", indexName));
+    }
+    return lookupRange(transaction, *holder->getIndex(), lowerBoundVector, lowerBoundPos,
+        lowerInclusive, upperBoundVector, upperBoundPos, upperInclusive, maxResults, results);
 }
 
 bool NodeTable::lookupRange(const Transaction* transaction, Index& index,
     ValueVector* lowerBoundVector, uint64_t lowerBoundPos, bool lowerInclusive,
     ValueVector* upperBoundVector, uint64_t upperBoundPos, bool upperInclusive, idx_t maxResults,
     std::vector<offset_t>& results) const {
-    index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
-        upperBoundPos, upperInclusive, maxResults, results,
-        [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
-    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, index);
-    if (localNodeTable == nullptr) {
-        return !results.empty();
-    }
     // As in the index, a NULL bound, which encodes empty, matches nothing.
     std::optional<ArtKey> lowerBound, upperBound;
     if (lowerBoundVector != nullptr) {
@@ -1614,6 +2050,49 @@ bool NodeTable::lookupRange(const Transaction* transaction, Index& index,
             return !results.empty();
         }
     }
+    if (results.size() < maxResults) {
+        if (!index.isPrimary()) {
+            auto matchesBounds = [&](const ArtKey& rowKey) {
+                return isWithinBounds(rowKey, lowerBound, lowerInclusive, upperBound,
+                    upperInclusive);
+            };
+            if (auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(&index)) {
+                const auto remaining = maxResults - results.size();
+                const auto pageSize =
+                    std::min<idx_t>(DEFAULT_VECTOR_CAPACITY, std::max<idx_t>(remaining, 64));
+                artIndex->scanPrimaryKeyRangePaged(
+                    lowerBoundVector, lowerBoundPos, lowerInclusive, upperBoundVector,
+                    upperBoundPos, upperInclusive, pageSize,
+                    [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); },
+                    [&](std::vector<offset_t>& page) {
+                        filterSecondaryArtCandidates(transaction, index, page, matchesBounds);
+                        const auto need = maxResults - results.size();
+                        const auto toAppend = std::min<idx_t>(page.size(), need);
+                        results.insert(results.end(), page.begin(), page.begin() + toAppend);
+                        return results.size() < maxResults;
+                    });
+            } else {
+                std::vector<offset_t> candidates;
+                index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive,
+                    upperBoundVector, upperBoundPos, upperInclusive,
+                    std::numeric_limits<idx_t>::max(), candidates,
+                    [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); });
+                filterSecondaryArtCandidates(transaction, index, candidates, matchesBounds);
+                const auto remaining = maxResults - results.size();
+                const auto toAppend = std::min<idx_t>(candidates.size(), remaining);
+                results.insert(results.end(), candidates.begin(), candidates.begin() + toAppend);
+            }
+        } else {
+            index.scanPrimaryKeyRange(lowerBoundVector, lowerBoundPos, lowerInclusive,
+                upperBoundVector, upperBoundPos, upperInclusive, maxResults - results.size(),
+                results,
+                [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); });
+        }
+    }
+    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, index);
+    if (localNodeTable == nullptr) {
+        return !results.empty();
+    }
     lookupUncommittedRows(
         transaction, *localNodeTable, index,
         [&](const ArtKey& key) {
@@ -1625,29 +2104,104 @@ bool NodeTable::lookupRange(const Transaction* transaction, Index& index,
 
 bool NodeTable::lookupIndex(const Transaction* transaction, const std::string& indexName,
     ValueVector* keyVector, uint64_t keyPos, std::vector<offset_t>& results) const {
-    auto index = getIndex(indexName);
-    if (!index.has_value()) {
+    auto holder = getIndexHolderShared(transaction, indexName);
+    if (!holder) {
         return false;
     }
-    index.value()->lookupAll(transaction, keyVector, keyPos, results,
-        [&](offset_t offset) { return isVisibleNoLock(transaction, offset); });
-    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, *index.value());
-    if (localNodeTable == nullptr) {
-        return !results.empty();
+    if (!holder->isLoaded()) {
+        throw RuntimeException(std::format(
+            "Index {} is not loaded yet. Please load the index before accessing it.", indexName));
     }
+    auto* index = holder->getIndex();
     const auto key = ArtKey::encode(keyVector, keyPos);
     // NULL encodes empty and matches nothing.
     if (key.empty()) {
         return !results.empty();
     }
     const auto otherZero = ArtKey::encodeOtherZero(keyVector, keyPos);
+    std::vector<offset_t> candidates;
+    index->lookupAll(transaction, keyVector, keyPos, candidates,
+        [&](offset_t offset) { return isCommittedRowVisible(transaction, offset); });
+    if (!index->isPrimary()) {
+        filterSecondaryArtCandidates(transaction, *index, candidates, [&](const ArtKey& rowKey) {
+            return rowKey.getBytes() == key.getBytes() ||
+                   (!otherZero.empty() && rowKey.getBytes() == otherZero.getBytes());
+        });
+    }
+    results.insert(results.end(), candidates.begin(), candidates.end());
+    auto* localNodeTable = getUncommittedRowsForArtIndex(transaction, *index);
+    if (localNodeTable == nullptr) {
+        return !results.empty();
+    }
     lookupUncommittedRows(
-        transaction, *localNodeTable, *index.value(),
+        transaction, *localNodeTable, *index,
         [&](const ArtKey& rowKey) {
-            return rowKey.getBytes() == key.getBytes() || rowKey.getBytes() == otherZero.getBytes();
+            return rowKey.getBytes() == key.getBytes() ||
+                   (!otherZero.empty() && rowKey.getBytes() == otherZero.getBytes());
         },
         std::numeric_limits<idx_t>::max(), results);
     return !results.empty();
+}
+
+template<typename MATCHES>
+void NodeTable::filterSecondaryArtCandidates(const Transaction* transaction, const Index& index,
+    std::vector<offset_t>& candidates, MATCHES&& matches) const {
+    if (candidates.empty()) {
+        return;
+    }
+    const auto columnID = index.getIndexInfo().columnIDs[0];
+    auto dataChunk = constructDataChunkForColumns({columnID});
+    auto& valVec = dataChunk.getValueVectorMutable(0);
+    ValueVector nodeIDVec(LogicalType::INTERNAL_ID(), memoryManager);
+    nodeIDVec.setState(dataChunk.state);
+    std::vector<ValueVector*> outVectors = {&valVec};
+    NodeTableScanState scanState(&nodeIDVec, std::move(outVectors), dataChunk.state);
+    scanState.setToTable(transaction, const_cast<NodeTable*>(this), {columnID}, {});
+    std::vector<offset_t> verified;
+    verified.reserve(candidates.size());
+    for (idx_t base = 0; base < candidates.size(); base += DEFAULT_VECTOR_CAPACITY) {
+        const auto batchSize = std::min<idx_t>(DEFAULT_VECTOR_CAPACITY, candidates.size() - base);
+        valVec.resetAuxiliaryBuffer();
+        auto& selVector = dataChunk.state->getSelVectorUnsafe();
+        selVector.setToUnfiltered(batchSize);
+        for (idx_t i = 0; i < batchSize; ++i) {
+            nodeIDVec.setValue<nodeID_t>(i, {candidates[base + i], tableID});
+        }
+        // Candidates came from the shared ART index, so read strictly from committed nodeGroups
+        // rather than LocalNodeTable.
+        sel_t runStart = 0;
+        bool hasRun = false;
+        auto flushRun = [&](sel_t runEnd) {
+            if (hasRun && runStart < runEnd) {
+                scanState.nodeGroup->lookupRange(transaction, scanState, runStart, runEnd);
+            }
+            hasRun = false;
+        };
+        for (sel_t i = 0; i < batchSize; ++i) {
+            const auto offset = candidates[base + i];
+            const auto [nodeGroupIdx, rowIdxInGroup] =
+                StorageUtils::getNodeGroupIdxAndOffsetInChunk(offset);
+            if (scanState.source != TableScanSource::COMMITTED ||
+                scanState.nodeGroupIdx != nodeGroupIdx) {
+                flushRun(i);
+                scanState.source = TableScanSource::COMMITTED;
+                scanState.nodeGroupIdx = nodeGroupIdx;
+                initScanState(const_cast<Transaction*>(transaction), scanState);
+            }
+            if (!hasRun) {
+                runStart = i;
+                hasRun = true;
+            }
+            scanState.rowIdxVector->setValue<row_idx_t>(i, rowIdxInGroup);
+        }
+        flushRun(batchSize);
+        for (idx_t i = 0; i < batchSize; ++i) {
+            if (!valVec.isNull(i) && matches(ArtKey::encode(&valVec, i))) {
+                verified.push_back(candidates[base + i]);
+            }
+        }
+    }
+    candidates = std::move(verified);
 }
 
 LocalNodeTable* NodeTable::getUncommittedRowsForArtIndex(const Transaction* transaction,
@@ -1669,22 +2223,16 @@ void NodeTable::lookupUncommittedRows(const Transaction* transaction,
     }
     // An ART index covers one column; CREATE ART INDEX rejects more.
     const auto columnID = index.getIndexInfo().columnIDs[0];
-    // Local node groups hold the live columns in order, so a dropped column before the indexed
-    // one shifts it; map the storage column to its local position.
-    const auto& localColumnIDs = localNodeTable.getColumnIDs();
-    const auto localColumn = std::find(localColumnIDs.begin(), localColumnIDs.end(), columnID);
-    if (localColumn == localColumnIDs.end()) {
+    if (columnID >= localNodeTable.getNumColumns()) {
         return;
     }
-    const auto localColumnID =
-        static_cast<column_id_t>(std::distance(localColumnIDs.begin(), localColumn));
     auto& localNodeGroups = localNodeTable.getNodeGroups();
     auto dataChunk = constructDataChunkForColumns({columnID});
     std::vector<ValueVector*> outVectors = {&dataChunk.getValueVectorMutable(0)};
     auto scanState =
         std::make_unique<NodeTableScanState>(nullptr, std::move(outVectors), dataChunk.state);
     scanState->source = TableScanSource::UNCOMMITTED;
-    scanState->setToTable(transaction, const_cast<NodeTable*>(this), {localColumnID}, {});
+    scanState->setToTable(transaction, const_cast<NodeTable*>(this), {columnID}, {});
     for (node_group_idx_t nodeGroupIdx = 0; nodeGroupIdx < localNodeGroups.getNumNodeGroups();
          ++nodeGroupIdx) {
         auto* nodeGroup = localNodeGroups.getNodeGroupNoLock(nodeGroupIdx);
@@ -1811,87 +2359,257 @@ void NodeTable::scanIndexColumns(main::ClientContext* context, IndexScanHelper& 
 }
 
 void NodeTable::addIndex(std::unique_ptr<Index> index) {
-    // If a holder with the same name already exists (including an unloaded orphan left by a
-    // torn DROP INDEX whose catalog entry is gone), remove it before adding the new one so a
-    // rebuild in place succeeds. Previously this called getIndex(), which throws
-    // "Index ... not loaded yet" for an unloaded holder and made CREATE_FTS_INDEX fail on
-    // the cross-set residue state.
-    for (auto it = indexes.begin(); it != indexes.end(); ++it) {
-        if (StringUtils::caseInsensitiveEquals(it->getName(), index->getName())) {
-            if (it->isLoaded()) {
-                throw RuntimeException("Index with name " + index->getName() + " already exists.");
+    addIndex(nullptr, INVALID_OID, std::move(index));
+}
+
+void NodeTable::addIndex(Transaction* transaction, oid_t indexOID, std::unique_ptr<Index> index) {
+    auto* registry = storageManager != nullptr ?
+                         &const_cast<StorageManager*>(storageManager)->getIndexRegistry() :
+                         nullptr;
+    const auto effectiveOID =
+        indexOID != INVALID_OID ?
+            indexOID :
+            (registry != nullptr ? registry->allocateSyntheticTableIndexOID() : INVALID_OID);
+    auto holder = std::make_shared<IndexHolder>(std::move(index));
+    const auto indexName = holder->getName();
+    const bool isTransactional = transaction != nullptr && !isLatestCommittedView(transaction);
+    {
+        std::unique_lock lck{indexesMtx};
+        // If a visible holder with the same name already exists (including an unloaded orphan
+        // left by a torn DROP INDEX whose catalog entry is gone), reject loaded duplicates and
+        // retire unloaded orphans before adding the new one.
+        for (auto& managed : indexes) {
+            if (!isManagedIndexVisible(managed, transaction) || managed.holder == nullptr) {
+                continue;
             }
-            droppedIndexes.push_back(std::move(*it));
-            indexes.erase(it);
-            break;
+            if (StringUtils::caseInsensitiveEquals(managed.holder->getName(), indexName)) {
+                if (managed.holder->isLoaded()) {
+                    throw RuntimeException("Index with name " + indexName + " already exists.");
+                }
+                managed.dropCommitTS = 0;
+                managed.droppedByTxnID = INVALID_TRANSACTION;
+                if (registry != nullptr) {
+                    registry->retireTableIndex(managed.oid, managed.holder, 0);
+                }
+                break;
+            }
         }
+        ManagedIndex managed;
+        managed.oid = effectiveOID;
+        managed.holder = holder;
+        if (isTransactional) {
+            managed.createdByTxnID = transaction->getID();
+            managed.createCommitTS = INVALID_TRANSACTION;
+        } else {
+            managed.createdByTxnID = 0;
+            managed.createCommitTS = 0;
+        }
+        indexes.push_back(std::move(managed));
     }
-    indexes.push_back(IndexHolder{std::move(index)});
+    if (registry != nullptr && effectiveOID != INVALID_OID) {
+        registry->registerTableIndex(effectiveOID, holder);
+    }
+    if (isTransactional) {
+        transaction->pushRollbackCallback([this, holder, effectiveOID, registry](Transaction&) {
+            {
+                std::unique_lock lck{indexesMtx};
+                std::erase_if(indexes,
+                    [&](const ManagedIndex& m) { return m.holder.get() == holder.get(); });
+            }
+            if (registry != nullptr && effectiveOID != INVALID_OID) {
+                registry->removeTableIndex(effectiveOID);
+            }
+            invalidateInMemPKIndex();
+        });
+        transaction->pushCommitCallback([this, holder](Transaction& txn) {
+            const auto commitTS = txn.getCommitTS();
+            {
+                std::unique_lock lck{indexesMtx};
+                for (auto& m : indexes) {
+                    if (m.holder.get() == holder.get()) {
+                        m.createdByTxnID = 0;
+                        m.createCommitTS = commitTS;
+                        break;
+                    }
+                }
+            }
+            invalidateInMemPKIndex(commitTS);
+        });
+    }
     invalidateInMemPKIndex();
     setHasChanges();
+}
+
+void NodeTable::buildIndex(main::ClientContext* context, Index& index,
+    std::optional<uint64_t> queryID) {
+    CommittedIndexInserter indexInserter{this, &index,
+        getVisibleFunc(transaction::Transaction::Get(*context))};
+    scanIndexColumns(context, indexInserter, *nodeGroups, queryID);
 }
 
 void NodeTable::buildIndexAndAdd(main::ClientContext* context, std::unique_ptr<Index> index,
     std::optional<uint64_t> queryID) {
-    if (getIndex(index->getName()).has_value()) {
+    buildIndexAndAdd(context, nullptr, INVALID_OID, std::move(index), queryID);
+}
+
+void NodeTable::buildIndexAndAdd(main::ClientContext* context, Transaction* transaction,
+    oid_t indexOID, std::unique_ptr<Index> index, std::optional<uint64_t> queryID) {
+    if (getIndex(transaction, index->getName()).has_value()) {
         throw RuntimeException("Index with name " + index->getName() + " already exists.");
     }
-    CommittedIndexInserter indexInserter{this, index.get(),
-        getVisibleFunc(transaction::Transaction::Get(*context))};
-    scanIndexColumns(context, indexInserter, *nodeGroups, queryID);
-    indexes.push_back(IndexHolder{std::move(index)});
+    buildIndex(context, *index, queryID);
+    addIndex(transaction, indexOID, std::move(index));
+}
+
+void NodeTable::dropIndex(const std::string& name) {
+    dropIndex(nullptr, name);
+}
+
+void NodeTable::dropIndex(Transaction* transaction, const std::string& name) {
+    auto* registry = storageManager != nullptr ?
+                         &const_cast<StorageManager*>(storageManager)->getIndexRegistry() :
+                         nullptr;
+    const bool isTransactional = transaction != nullptr && !isLatestCommittedView(transaction);
+    std::shared_ptr<IndexHolder> droppedHolder;
+    oid_t droppedOID = INVALID_OID;
+    {
+        std::unique_lock lck{indexesMtx};
+        for (auto& managed : indexes) {
+            if (!isManagedIndexVisible(managed, transaction) || managed.holder == nullptr) {
+                continue;
+            }
+            if (!StringUtils::caseInsensitiveEquals(managed.holder->getName(), name)) {
+                continue;
+            }
+            if (isTransactional) {
+                if (managed.droppedByTxnID != INVALID_TRANSACTION &&
+                    managed.droppedByTxnID != transaction->getID()) {
+                    throw CatalogException(std::format(
+                        "Write-write conflict on dropping index {} on table {}.", name, tableName));
+                }
+                managed.droppedByTxnID = transaction->getID();
+                droppedHolder = managed.holder;
+                droppedOID = managed.oid;
+            } else {
+                managed.dropCommitTS = 0;
+                managed.droppedByTxnID = INVALID_TRANSACTION;
+                droppedHolder = managed.holder;
+                droppedOID = managed.oid;
+                if (registry != nullptr) {
+                    registry->retireTableIndex(droppedOID, droppedHolder, 0);
+                }
+            }
+            break;
+        }
+    }
+    if (!droppedHolder) {
+        return;
+    }
+    if (isTransactional) {
+        transaction->pushRollbackCallback([this, droppedHolder](Transaction&) {
+            {
+                std::unique_lock lck{indexesMtx};
+                for (auto& m : indexes) {
+                    if (m.holder.get() == droppedHolder.get()) {
+                        m.droppedByTxnID = INVALID_TRANSACTION;
+                        break;
+                    }
+                }
+            }
+            invalidateInMemPKIndex();
+        });
+        transaction->pushCommitCallback(
+            [this, droppedHolder, droppedOID, registry](Transaction& txn) {
+                const auto commitTS = txn.getCommitTS();
+                {
+                    std::unique_lock lck{indexesMtx};
+                    for (auto& m : indexes) {
+                        if (m.holder.get() == droppedHolder.get()) {
+                            m.droppedByTxnID = INVALID_TRANSACTION;
+                            m.dropCommitTS = commitTS;
+                            break;
+                        }
+                    }
+                }
+                if (registry != nullptr) {
+                    registry->retireTableIndex(droppedOID, droppedHolder, commitTS);
+                }
+                invalidateInMemPKIndex(commitTS);
+            });
+    }
     invalidateInMemPKIndex();
     setHasChanges();
 }
 
-void NodeTable::dropIndex(const std::string& name) {
-    for (auto it = indexes.begin(); it != indexes.end(); ++it) {
-        if (StringUtils::caseInsensitiveEquals(it->getName(), name)) {
-            // Also allow dropping an unloaded (orphan) holder — e.g. after a WAL-replayed
-            // DROP INDEX that removed only the catalog entry. Previously the DASSERTs here
-            // (and getIndex() above) failed on such a holder, blocking DROP INDEX with
-            // "Index ... not loaded yet" and trapping the cross-set residue state.
-            // Retain the holder so its page range is known; the pages are reclaimed at the
-            // next checkpoint (reclaimDroppedIndexes), not here, since freeing them within the
-            // dropping transaction would be unsafe on rollback. Unloaded holders reclaim any
-            // persisted ownedPageRanges — see IndexHolder::reclaimStorage.
-            droppedIndexes.push_back(std::move(*it));
-            indexes.erase(it);
-            invalidateInMemPKIndex();
-            setHasChanges();
-            return;
-        }
-    }
-}
-
 std::optional<std::reference_wrapper<IndexHolder>> NodeTable::getIndexHolder(
-    const std::string& name) {
-    for (auto& index : indexes) {
-        if (StringUtils::caseInsensitiveEquals(index.getName(), name)) {
-            return index;
+    const Transaction* transaction, const std::string& name) {
+    std::shared_lock lck{indexesMtx};
+    for (auto& managed : indexes) {
+        if (!isManagedIndexVisible(managed, transaction) || managed.holder == nullptr) {
+            continue;
+        }
+        if (StringUtils::caseInsensitiveEquals(managed.holder->getName(), name)) {
+            return *managed.holder;
         }
     }
     return std::nullopt;
 }
 
-std::optional<Index*> NodeTable::getIndex(const std::string& name) const {
-    for (auto& index : indexes) {
-        if (StringUtils::caseInsensitiveEquals(index.getName(), name)) {
-            if (index.isLoaded()) {
-                return index.getIndex();
-            }
-            throw RuntimeException(std::format(
-                "Index {} is not loaded yet. Please load the index before accessing it.", name));
+std::shared_ptr<IndexHolder> NodeTable::getIndexHolderShared(const Transaction* transaction,
+    const std::string& name) const {
+    std::shared_lock lck{indexesMtx};
+    for (const auto& managed : indexes) {
+        if (!isManagedIndexVisible(managed, transaction) || managed.holder == nullptr) {
+            continue;
+        }
+        if (StringUtils::caseInsensitiveEquals(managed.holder->getName(), name)) {
+            return managed.holder;
         }
     }
-    return std::nullopt;
+    return nullptr;
+}
+
+std::optional<Index*> NodeTable::getIndex(const Transaction* transaction,
+    const std::string& name) const {
+    auto holder = getIndexHolderShared(transaction, name);
+    if (!holder) {
+        return std::nullopt;
+    }
+    if (holder->isLoaded()) {
+        return holder->getIndex();
+    }
+    throw RuntimeException(std::format(
+        "Index {} is not loaded yet. Please load the index before accessing it.", name));
+}
+
+std::vector<std::shared_ptr<IndexHolder>> NodeTable::getVisibleIndexHolders(
+    const Transaction* transaction) const {
+    std::shared_lock lck{indexesMtx};
+    std::vector<std::shared_ptr<IndexHolder>> result;
+    result.reserve(indexes.size());
+    for (const auto& managed : indexes) {
+        if (isManagedIndexVisible(managed, transaction) && managed.holder != nullptr) {
+            result.push_back(managed.holder);
+        }
+    }
+    return result;
+}
+
+bool NodeTable::hasLoadedDirectInsertIndex(const Transaction* transaction) const {
+    for (const auto& indexHolder : getVisibleIndexHolders(transaction)) {
+        if (indexHolder->isLoaded() && !indexHolder->needCommitInsert()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void NodeTable::serialize(Serializer& serializer) const {
     nodeGroups->serialize(serializer);
-    serializer.write<uint64_t>(indexes.size());
-    for (auto i = 0u; i < indexes.size(); ++i) {
-        indexes[i].serialize(serializer);
+    const auto liveIndexHolders = getVisibleIndexHolders(nullptr);
+    serializer.write<uint64_t>(liveIndexHolders.size());
+    for (const auto& holder : liveIndexHolders) {
+        holder->serialize(serializer);
     }
 }
 
@@ -1962,13 +2680,31 @@ void NodeTable::deserialize(main::ClientContext* context, StorageManager* storag
         }
         ownedPageRangesList.push_back(std::move(ownedRanges));
     }
-    indexes.clear();
-    indexes.reserve(indexInfos.size());
-    for (auto i = 0u; i < indexInfos.size(); ++i) {
-        indexes.push_back(IndexHolder(indexInfos[i], std::move(storageInfoBuffers[i]),
-            storageInfoBufferSizes[i], std::move(ownedPageRangesList[i])));
-        if (indexInfos[i].isBuiltin) {
-            indexes[i].load(context, storageManager);
+    auto* registry = storageManager != nullptr ? &storageManager->getIndexRegistry() : nullptr;
+    {
+        std::unique_lock lck{indexesMtx};
+        if (registry != nullptr) {
+            for (const auto& existing : indexes) {
+                if (existing.dropCommitTS == INVALID_TRANSACTION && existing.oid != INVALID_OID) {
+                    registry->removeTableIndex(existing.oid);
+                }
+            }
+        }
+        indexes.clear();
+        indexes.reserve(indexInfos.size());
+        for (auto i = 0u; i < indexInfos.size(); ++i) {
+            auto holder =
+                std::make_shared<IndexHolder>(indexInfos[i], std::move(storageInfoBuffers[i]),
+                    storageInfoBufferSizes[i], std::move(ownedPageRangesList[i]));
+            if (indexInfos[i].isBuiltin) {
+                holder->load(context, storageManager);
+            }
+            const auto syntheticOID =
+                registry != nullptr ? registry->allocateSyntheticTableIndexOID() : INVALID_OID;
+            if (registry != nullptr && syntheticOID != INVALID_OID) {
+                registry->registerTableIndex(syntheticOID, holder);
+            }
+            indexes.push_back(ManagedIndex{syntheticOID, std::move(holder)});
         }
     }
 }

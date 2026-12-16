@@ -1,5 +1,6 @@
 #include "processor/operator/semi_masker.h"
 
+#include "common/bitmap_mask.h"
 #include "common/constants.h"
 #include "common/roaring_mask.h"
 #include "processor/execution_context.h"
@@ -10,29 +11,59 @@ using namespace lbug::storage;
 namespace lbug {
 namespace processor {
 
+// A BitmapSemiMask takes nodes from several threads at once, so the masker fills one per table
+// and hands its bits to the table's masks when it merges. SemiMaskUtil::createMask picks the
+// class by the same test, which the casts to it rely on.
+static bool isSharedByThreads(const SemiMask* mask) {
+    return BitmapSemiMask::fits(mask->getMaxOffset());
+}
+
+SemiMask* SemiMaskerSharedState::getSharedMask(table_id_t tableID) {
+    auto& mask = sharedMasks[tableID];
+    if (mask == nullptr) {
+        mask = SemiMaskUtil::createMask(masksPerTable.at(tableID).front()->getMaxOffset());
+    }
+    return mask.get();
+}
+
 SemiMaskerLocalState* SemiMaskerSharedState::appendLocalState() {
     auto localInfo = std::make_unique<SemiMaskerLocalState>();
     bool isSingle = masksPerTable.size() == 1;
+    std::unique_lock lock{mtx};
     for (const auto& [tableID, vector] : masksPerTable) {
         auto& mask = vector.front();
-        auto newOne = SemiMaskUtil::createMask(mask->getMaxOffset());
+        auto it = isSharedByThreads(mask) ?
+                      localInfo->masksPerTable.try_emplace(tableID, getSharedMask(tableID)).first :
+                      localInfo->masksPerTable
+                          .try_emplace(tableID, SemiMaskUtil::createMask(mask->getMaxOffset()))
+                          .first;
         if (isSingle) {
-            localInfo->singleTableRef = newOne.get();
+            localInfo->singleTableRef = &it->second;
+            it->second.reserve();
         }
-        localInfo->localMasksPerTable.insert({tableID, std::move(newOne)});
     }
-    std::unique_lock lock{mtx};
     localInfos.push_back(std::move(localInfo));
     return localInfos[localInfos.size() - 1].get();
 }
 
 void SemiMaskerSharedState::mergeToGlobal() {
+    // The masker's finalize calls this once every thread has stopped adding to its local state.
+    for (const auto& localInfo : localInfos) {
+        localInfo->flush();
+    }
     for (const auto& [tableID, globalVector] : masksPerTable) {
+        if (isSharedByThreads(globalVector.front())) {
+            const auto sharedMask = static_cast<BitmapSemiMask*>(getSharedMask(tableID));
+            for (const auto& item : globalVector) {
+                static_cast<BitmapSemiMask*>(item)->shareBitsOf(*sharedMask);
+            }
+            continue;
+        }
         if (globalVector.front()->getMaxOffset() > std::numeric_limits<uint32_t>::max()) {
             std::vector<roaring::Roaring64Map*> masks;
             for (const auto& localInfo : localInfos) {
-                const auto& mask = localInfo->localMasksPerTable.at(tableID);
-                auto mask64 = static_cast<Roaring64BitmapSemiMask*>(mask.get());
+                const auto mask = localInfo->masksPerTable.at(tableID).mask;
+                auto mask64 = static_cast<Roaring64BitmapSemiMask*>(mask);
                 if (!mask64->roaring->isEmpty()) {
                     masks.push_back(mask64->roaring.get());
                 }
@@ -46,18 +77,29 @@ void SemiMaskerSharedState::mergeToGlobal() {
             }
         } else {
             std::vector<roaring::Roaring*> masks;
+            std::vector<roaring::Roaring64Map*> overflowMasks;
             for (const auto& localInfo : localInfos) {
-                const auto& mask = localInfo->localMasksPerTable.at(tableID);
-                auto mask32 = static_cast<Roaring32BitmapSemiMask*>(mask.get());
+                const auto mask = localInfo->masksPerTable.at(tableID).mask;
+                auto mask32 = static_cast<Roaring32BitmapSemiMask*>(mask);
                 if (!mask32->roaring->isEmpty()) {
                     masks.push_back(mask32->roaring.get());
+                }
+                if (mask32->overflowRoaring != nullptr && !mask32->overflowRoaring->isEmpty()) {
+                    overflowMasks.push_back(mask32->overflowRoaring.get());
                 }
             }
             auto mergedMask = std::make_shared<roaring::Roaring>(roaring::Roaring::fastunion(
                 masks.size(), const_cast<const roaring::Roaring**>(masks.data())));
+            std::shared_ptr<roaring::Roaring64Map> mergedOverflow;
+            if (!overflowMasks.empty()) {
+                mergedOverflow = std::make_shared<roaring::Roaring64Map>(
+                    roaring::Roaring64Map::fastunion(overflowMasks.size(),
+                        const_cast<const roaring::Roaring64Map**>(overflowMasks.data())));
+            }
             for (const auto& item : globalVector) {
                 auto mask32 = static_cast<Roaring32BitmapSemiMask*>(item);
                 mask32->roaring = mergedMask;
+                mask32->overflowRoaring = mergedOverflow;
             }
         }
     }
