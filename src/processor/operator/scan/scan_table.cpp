@@ -114,6 +114,9 @@ common::sel_t ScanTable::applyNbrMaskFilter(common::SelectionVector& selVector,
     // without an enabled mask stays, which is safe: the join still compares node IDs.
     auto positions = selVector.getSelectedPositions();
     for (auto& [tableID, mask] : nbrEnabledMasks) {
+        if (positions.empty()) {
+            break;
+        }
         const auto numSelected = mask->selectMasked(tableID, nbrIDs, positions, buffer);
         positions = std::span<const sel_t>{buffer, static_cast<size_t>(numSelected)};
     }
