@@ -115,7 +115,7 @@ common::sel_t ScanTable::applyNbrMaskFilter(common::SelectionVector& selVector,
     auto positions = selVector.getSelectedPositions();
     for (auto& [tableID, mask] : nbrEnabledMasks) {
         const auto numSelected = mask->selectMasked(tableID, nbrIDs, positions, buffer);
-        positions = std::span<const sel_t>{buffer, numSelected};
+        positions = std::span<const sel_t>{buffer, static_cast<size_t>(numSelected)};
     }
     if (positions.size() == selSize) {
         return selSize;
