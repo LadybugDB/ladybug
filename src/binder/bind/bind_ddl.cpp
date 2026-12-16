@@ -341,6 +341,32 @@ static DDLTargetCatalog resolveDDLTargetCatalog(main::ClientContext* clientConte
     return {"", rawTableName, Catalog::Get(*clientContext), nullptr};
 }
 
+static bool isCatalogOwningEndpointDatabase(main::DatabaseManager* dbManager,
+    const std::string& dbName) {
+    if (dbName.empty() || !dbManager->hasAttachedDatabase(dbName)) {
+        return false;
+    }
+    auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+    return attachedDB->getDBType() == ATTACHED_LBUG_DB_TYPE || attachedDB->ownsCatalog();
+}
+
+static bool areRelEndpointDatabasesCompatible(main::ClientContext* clientContext,
+    const DDLTargetCatalog& target, const std::string& srcDbName, const std::string& dstDbName) {
+    // Both endpoints must always resolve to the same database namespace.
+    if (!StringUtils::caseInsensitiveEquals(srcDbName, dstDbName)) {
+        return false;
+    }
+    if (!target.dbName.empty()) {
+        return StringUtils::caseInsensitiveEquals(srcDbName, target.dbName) &&
+               StringUtils::caseInsensitiveEquals(dstDbName, target.dbName);
+    }
+    // A local (main) target may host foreign-shadow rel tables backed by a legacy non-catalog
+    // owning attachment, but never endpoints from a catalog-owning attached database.
+    auto* dbManager = main::DatabaseManager::Get(*clientContext);
+    return !isCatalogOwningEndpointDatabase(dbManager, srcDbName) &&
+           !isCatalogOwningEndpointDatabase(dbManager, dstDbName);
+}
+
 BoundCreateTableInfo Binder::bindCreateNodeTableInfo(const CreateTableInfo* info) {
     auto target = resolveDDLTargetCatalog(clientContext, info->tableName);
     auto propertyDefinitions = bindPropertyDefinitions(info->propertyDefinitions, target.tableName);
@@ -497,9 +523,7 @@ BoundCreateTableInfo Binder::bindCreateRelTableGroupInfo(const CreateTableInfo* 
         validateNodeTableType(srcEntry);
         auto [dstEntry, dstDbName] = bindNodeTableEntry(qualifyEndpoint(dstTableName));
         validateNodeTableType(dstEntry);
-        if (!target.dbName.empty() &&
-            (!StringUtils::caseInsensitiveEquals(srcDbName, target.dbName) ||
-                !StringUtils::caseInsensitiveEquals(dstDbName, target.dbName))) {
+        if (!areRelEndpointDatabasesCompatible(clientContext, target, srcDbName, dstDbName)) {
             throw BinderException(std::format(
                 "Cannot create relationship table '{}' in database '{}' with endpoints in "
                 "different databases ('{}', '{}').",
@@ -1259,9 +1283,7 @@ std::unique_ptr<BoundStatement> Binder::bindAlterFromToConnection(
     };
     auto [srcTableEntry, srcDbName] = bindNodeTableEntry(qualifyEndpoint(extraInfo->srcTableName));
     auto [dstTableEntry, dstDbName] = bindNodeTableEntry(qualifyEndpoint(extraInfo->dstTableName));
-    if (!target.dbName.empty() &&
-        (!StringUtils::caseInsensitiveEquals(srcDbName, target.dbName) ||
-            !StringUtils::caseInsensitiveEquals(dstDbName, target.dbName))) {
+    if (!areRelEndpointDatabasesCompatible(clientContext, target, srcDbName, dstDbName)) {
         throw BinderException(
             std::format("Cannot alter relationship table '{}' in database '{}' with endpoints in "
                         "different databases ('{}', '{}').",
