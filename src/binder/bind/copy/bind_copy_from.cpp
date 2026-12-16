@@ -80,9 +80,13 @@ static CopyTargetCatalog resolveCopyTargetCatalog(main::ClientContext* clientCon
     auto dotPos = rawTableName.find('.');
     if (dotPos != std::string::npos) {
         auto dbName = rawTableName.substr(0, dotPos);
-        auto tableName = rawTableName.substr(dotPos + 1);
-        auto* attachedDB = dbManager->getAttachedDatabase(dbName);
-        return {std::move(dbName), std::move(tableName), attachedDB->getCatalog(), attachedDB};
+        if (dbManager->hasAttachedDatabase(dbName)) {
+            auto tableName = rawTableName.substr(dotPos + 1);
+            auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+            return {std::move(dbName), std::move(tableName), attachedDB->getCatalog(), attachedDB};
+        }
+        // No attached database with that prefix: fall through and treat the full name as an
+        // unqualified table name (backtick-quoted identifiers may contain dots, e.g. `a.b`).
     }
     if (auto* defaultGraphCatalog = dbManager->getDefaultGraphCatalog();
         defaultGraphCatalog != nullptr) {
