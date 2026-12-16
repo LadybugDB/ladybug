@@ -22,14 +22,17 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_DIR="${LBUG_TARGET_DIR:-$PROJECT_DIR/lib}"
 
-OS="$(uname -s)"
+# LBUG_OS / LBUG_ARCH let callers building for another platform (e.g. a Rust
+# build script cross-compiling) select that platform's archive. Unset, the
+# build host's `uname` decides.
+OS="${LBUG_OS:-$(uname -s)}"
 ARCH="${LBUG_ARCH:-$(uname -m)}"
 
 case "$OS" in
   Darwin)
     if [ "$ARCH" = "x86_64" ]; then
       MACOS_ARCHIVE_ARCH="x86_64"
-    elif [ "$ARCH" = "arm64" ]; then
+    elif [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then
       MACOS_ARCHIVE_ARCH="arm64"
     else
       echo "Unsupported macOS architecture: $ARCH" >&2
@@ -64,7 +67,7 @@ case "$OS" in
       LIB_NAME="liblbug.so"
     fi
     ;;
-  MINGW*|MSYS*|CYGWIN*)
+  Windows|MINGW*|MSYS*|CYGWIN*)
     if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "AMD64" ] || [ "$ARCH" = "amd64" ]; then
       WINDOWS_ARCHIVE_ARCH="x86_64"
     elif [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ] || [ "$ARCH" = "ARM64" ]; then
