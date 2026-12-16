@@ -115,6 +115,9 @@ static bool hasFixedSizeEncoding(PhysicalTypeID typeID) {
 }
 
 bool TopKKeyHeap::canUse(const std::vector<LogicalType>& keyTypes, uint64_t skip, uint64_t limit) {
+    if (keyTypes.empty()) {
+        return false;
+    }
     // The heap's memory is not tracked by the MemoryManager.
     constexpr uint64_t maxCapacity = OrderByConfig::MIN_SIZE_TO_REDUCE;
     if (limit > maxCapacity || skip > maxCapacity - limit || skip + limit == 0) {
@@ -206,8 +209,6 @@ void TopKBuffer::appendThroughKeyHeap(const std::vector<common::ValueVector*>& k
         // The heap let in every row that can be among the best SKIP + LIMIT, the first
         // SKIP + LIMIT rows included, so the reduce finds the true K-th row.
         DASSERT(sortState->getNumTuples() >= skip + limit);
-        useKeyHeap = false;
-        keyHeap.reset();
         reduceToTopK();
     }
 }
@@ -225,6 +226,8 @@ void TopKBuffer::reduce() {
 }
 
 void TopKBuffer::reduceToTopK() {
+    // From here on the boundary value filters the rows.
+    releaseKeyHeap();
     initVectors();
     sortState->finalize();
     auto newSortState = std::make_unique<TopKSortState>();

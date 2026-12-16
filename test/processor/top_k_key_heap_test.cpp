@@ -119,6 +119,7 @@ TEST(TopKKeyHeapTest, OnlyFixedSizeKeysAndSmallLimits) {
     EXPECT_TRUE(TopKKeyHeap::canUse(fixed, 0 /* skip */, 20 /* limit */));
     EXPECT_FALSE(TopKKeyHeap::canUse(withString, 0, 20));
     EXPECT_FALSE(TopKKeyHeap::canUse(fixed, 0, 0));
+    EXPECT_FALSE(TopKKeyHeap::canUse({} /* keyTypes */, 0, 20));
     constexpr auto maxCapacity = OrderByConfig::MIN_SIZE_TO_REDUCE;
     EXPECT_TRUE(TopKKeyHeap::canUse(fixed, maxCapacity - 20, 20));
     EXPECT_FALSE(TopKKeyHeap::canUse(fixed, maxCapacity - 20, 21));
