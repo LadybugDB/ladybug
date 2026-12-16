@@ -14,6 +14,11 @@ class ClientContext;
 
 namespace transaction {
 
+// WIN32 defines DELETE as a macro (0x00010000L) in winnt.h, which would break
+// compilation of the enum below. Push/pop to keep the fix local.
+#pragma push_macro("DELETE")
+#undef DELETE
+
 enum class DatabaseModificationType : uint8_t {
     NONE = 0,
     INSERT = 1,
@@ -25,6 +30,8 @@ enum class DatabaseModificationType : uint8_t {
     DROP_TABLE = 7,
     ALTER_TABLE = 8,
 };
+
+#pragma pop_macro("DELETE")
 
 class StorageTransactionManager;
 
