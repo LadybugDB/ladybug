@@ -38,6 +38,8 @@ struct RegexpExtract : BaseRegexpOperation {
 
         if (!regex.Match(regex::StringPiece(input), 0, input.length(), RE2::UNANCHORED,
                 targetSubMatches.data(), submatchCount)) {
+            // The result slot may still hold an earlier row's value, so write the empty string.
+            copyToLbugString("", result, resultValueVector);
             return;
         }
 
