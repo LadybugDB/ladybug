@@ -1,0 +1,38 @@
+-DATASET CSV empty
+
+--
+
+-CASE TopKKeepsListsOfDifferentLengths
+-STATEMENT CREATE NODE TABLE N(i INT64 PRIMARY KEY)
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM N TO N)
+---- ok
+-STATEMENT CREATE REL TABLE F(FROM N TO N)
+---- ok
+-STATEMENT COPY N FROM (UNWIND range(0, 39) AS i RETURN i)
+---- ok
+-STATEMENT COPY E FROM (UNWIND range(0, 39) AS i UNWIND range(1, 4) AS j WITH i, j WHERE j <= i % 5 RETURN i, j)
+---- ok
+-STATEMENT COPY F FROM (UNWIND range(0, 39) AS i UNWIND range(1, 4) AS j WITH i, j WHERE j <= (i + 2) % 4 + 1 RETURN i, j + 10)
+---- ok
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:F]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 1000 RETURN count(*), count(DISTINCT ai * 10000 + x * 100 + y), sum(x), sum(y)
+---- 1
+200|200|400|2400
+-STATEMENT CALL threads=1
+---- ok
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:F]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 1000 RETURN count(*), count(DISTINCT ai * 10000 + x * 100 + y), sum(x), sum(y)
+---- 1
+200|200|400|2400
+
+-CASE TopKKeepsListsSplitByTheScan
+-STATEMENT CREATE NODE TABLE N(i INT64 PRIMARY KEY)
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM N TO N)
+---- ok
+-STATEMENT COPY N FROM (UNWIND range(0, 199) AS i RETURN i)
+---- ok
+-STATEMENT COPY E FROM (UNWIND range(0, 199) AS i UNWIND range(1, 69) AS j WITH i, j WHERE j <= i % 70 RETURN i, j)
+---- ok
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 1000000 RETURN count(*), count(DISTINCT ai * 10000 + x * 100 + y)
+---- 1
+294000|294000
