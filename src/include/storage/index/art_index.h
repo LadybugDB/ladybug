@@ -203,7 +203,7 @@ private:
         std::vector<uint8_t> prefix;
         Kind kind = Kind::NODE4;
         uint16_t count = 0;
-        SmallChildren small;
+        SmallChildren smallChildren;
         std::unique_ptr<Node48Children> node48;
         std::unique_ptr<Node256Children> node256;
 
