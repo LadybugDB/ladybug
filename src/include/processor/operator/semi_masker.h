@@ -43,7 +43,7 @@ struct SemiMaskerLocalState {
             if (numPending == 0) {
                 return;
             }
-            mask->maskMany(std::span{pending.get(), numPending});
+            mask->maskMany(std::span{pending.get(), static_cast<size_t>(numPending)});
             numPending = 0;
         }
 
