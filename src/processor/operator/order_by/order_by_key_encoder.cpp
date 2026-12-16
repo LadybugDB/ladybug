@@ -103,12 +103,12 @@ void OrderByKeyEncoder::encodeFlatValue(const ValueVector& vector,
     const encode_function_t& encodeFunction, bool isAscOrder, bool swapBytes, uint8_t* resultPtr) {
     auto pos = vector.state->getSelVector()[0];
     if (vector.isNull(pos)) {
-        memset(resultPtr, UINT8_MAX, getEncodingSize(vector.dataType));
-    } else {
-        *resultPtr = 0;
-        encodeFunction(vector.getData() + pos * vector.getNumBytesPerValue(), resultPtr + 1,
-            swapBytes);
+        // All bits set, flipped in descending order.
+        memset(resultPtr, isAscOrder ? UINT8_MAX : 0, getEncodingSize(vector.dataType));
+        return;
     }
+    *resultPtr = 0;
+    encodeFunction(vector.getData() + pos * vector.getNumBytesPerValue(), resultPtr + 1, swapBytes);
     if (!isAscOrder) {
         auto encodingSize = getEncodingSize(vector.dataType);
         for (auto byte = 0u; byte < encodingSize; ++byte) {

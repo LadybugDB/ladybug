@@ -113,8 +113,10 @@ public:
 
     void reduce();
 
-    // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
-    inline void finalize() { sortState->finalize(); }
+    void finalize() {
+        releaseKeyHeap();
+        sortState->finalize();
+    }
 
     void merge(TopKBuffer* other);
 
@@ -142,6 +144,11 @@ private:
     uint64_t getReduceThreshold() const;
 
     void reduceToTopK();
+
+    void releaseKeyHeap() {
+        useKeyHeap = false;
+        keyHeap.reset();
+    }
 
     void setBoundaryValue();
 
