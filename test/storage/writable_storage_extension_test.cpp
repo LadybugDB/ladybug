@@ -1828,6 +1828,30 @@ TEST_F(WritableStorageExtensionTest, AlterAddFromToRejectsCrossDatabaseEndpoints
     EXPECT_NE(err.find("different databases"), std::string::npos);
 }
 
+TEST_F(WritableStorageExtensionTest, LocalTargetRelEndpointsRejectCatalogOwningDatabases) {
+    exec(*conn1, "ATTACH 'store_local_cross' AS ext (DBTYPE mockgraph)");
+    exec(*conn1, "ATTACH 'store_local_cross_other' AS ext2 (DBTYPE mockgraph)");
+    exec(*conn1, "CREATE NODE TABLE ext.Person (id INT64 PRIMARY KEY)");
+    exec(*conn1, "CREATE NODE TABLE ext2.Person (id INT64 PRIMARY KEY)");
+    exec(*conn1, "CREATE NODE TABLE LocalPerson (id INT64 PRIMARY KEY)");
+
+    // A local target cannot use endpoints from catalog-owning attached databases.
+    auto createErr =
+        execExpectError(*conn1, "CREATE REL TABLE LocalKnows (FROM ext.Person TO ext2.Person)");
+    EXPECT_NE(createErr.find("different databases"), std::string::npos);
+    auto sameDbCreateErr =
+        execExpectError(*conn1, "CREATE REL TABLE LocalKnows2 (FROM ext.Person TO ext.Person)");
+    EXPECT_NE(sameDbCreateErr.find("different databases"), std::string::npos);
+
+    // Local+local endpoints remain valid.
+    exec(*conn1, "CREATE REL TABLE LocalKnows (FROM LocalPerson TO LocalPerson)");
+
+    // ALTER on a local target rejects catalog-owning attached endpoints as well.
+    auto alterErr =
+        execExpectError(*conn1, "ALTER TABLE LocalKnows ADD FROM ext.Person TO LocalPerson");
+    EXPECT_NE(alterErr.find("different databases"), std::string::npos);
+}
+
 TEST_F(WritableStorageExtensionTest, LazyBeginRYWSnapshotIsolationRollbackAndConflict) {
     exec(*conn1, "ATTACH 'store_txn' AS ext (DBTYPE mockgraph)");
     auto store = extInfo->getOrCreateStore("store_txn");
