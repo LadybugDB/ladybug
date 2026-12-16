@@ -138,3 +138,59 @@ Overflow exception: Value -11676096000000000 * 1000 is not within INT64 range.
 -STATEMENT RETURN CAST('9999-01-01 00:00:00' AS UNION(ns TIMESTAMP_NS));
 ---- error
 Conversion exception: Could not convert to union type UNION(ns TIMESTAMP_NS): 9999-01-01 00:00:00.
+
+-CASE timestamp_offset_string
+-LOG OffsetAppliedBeforeRangeCheck
+-STATEMENT RETURN CAST('294247-01-10 05:00:54.775807+01' AS TIMESTAMP_TZ), CAST('294247-01-11 01:30:54.775807+21:30' AS TIMESTAMP_TZ), CAST('294247-01-12 04:00:54.775807+48' AS TIMESTAMP_TZ);
+---- 1
+294247-01-10 04:00:54.775807+00|294247-01-10 04:00:54.775807+00|294247-01-10 04:00:54.775807+00
+-STATEMENT RETURN CAST('294247-01-10 05:00:54.775+01' AS TIMESTAMP_MS), CAST('294247-01-10 05:00:54+01' AS TIMESTAMP_SEC);
+---- 1
+294247-01-10 04:00:54.775|294247-01-10 04:00:54
+-STATEMENT WITH CAST('294247-01-10 05:00:54.775807+01' AS UNION(t TIMESTAMP, s STRING)) AS u RETURN u, union_tag(u);
+---- 1
+294247-01-10 04:00:54.775807|t
+-LOG OffsetPastTheRangeIsAConversionError
+-STATEMENT RETURN CAST('294247-01-10 04:00:54.775807-01' AS TIMESTAMP_TZ);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_TZ. Given: "294247-01-10 04:00:54.775807-01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN CAST('294247-01-08 04:00:54.775808-48' AS TIMESTAMP_TZ);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_TZ. Given: "294247-01-08 04:00:54.775808-48". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN CAST('294247-01-10 06:00:54.775807+01' AS TIMESTAMP_TZ);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_TZ. Given: "294247-01-10 06:00:54.775807+01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN CAST('294247-01-10 04:00:54.775807-01' AS TIMESTAMP_SEC);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_SEC. Given: "294247-01-10 04:00:54.775807-01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN CAST('294247-01-10 04:00:54.775807-01' AS TIMESTAMP_MS);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_MS. Given: "294247-01-10 04:00:54.775807-01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT WITH CAST('294247-01-10 04:00:54.775807-01' AS UNION(t TIMESTAMP, s STRING)) AS u RETURN u, union_tag(u);
+---- 1
+294247-01-10 04:00:54.775807-01|s
+-LOG NoOffsetPastTheRangeStaysAnOverflowError
+-STATEMENT RETURN CAST('294247-01-10 04:00:54.775808' AS TIMESTAMP_TZ);
+---- error
+Overflow exception: Timestamp value is out of range
+-LOG TimestampNsOutOfRange
+-STATEMENT RETURN CAST('294247-01-10 04:00:54.775807-01' AS TIMESTAMP_NS);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "294247-01-10 04:00:54.775807-01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT RETURN CAST('294247-01-10 05:00:54.775807+01' AS TIMESTAMP_NS);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "294247-01-10 05:00:54.775807+01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-STATEMENT WITH CAST('294247-01-10 04:00:54.775807-01' AS UNION(ns TIMESTAMP_NS, s STRING)) AS u RETURN u, union_tag(u);
+---- 1
+294247-01-10 04:00:54.775807-01|s
+-STATEMENT WITH CAST('294247-01-10 05:00:54.775807+01' AS UNION(ns TIMESTAMP_NS, s STRING)) AS u RETURN u, union_tag(u);
+---- 1
+294247-01-10 05:00:54.775807+01|s
+-LOG TrailingCharactersAreAConversionError
+-STATEMENT RETURN CAST('294247-01-10 05:00:54.775807 x' AS TIMESTAMP_TZ);
+---- error
+Conversion exception: Error occurred during parsing TIMESTAMP_TZ. Given: "294247-01-10 05:00:54.775807 x". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+-LOG OffsetInsideTheRange
+-STATEMENT RETURN CAST('294247-01-10 03:00:54.775807-01' AS TIMESTAMP_TZ), CAST('2020-03-01 00:30:00+01' AS TIMESTAMP_TZ), CAST('2020-02-29 23:30:00-01' AS TIMESTAMP_TZ), CAST('1970-01-01 00:00:00+05:30' AS TIMESTAMP_TZ);
+---- 1
+294247-01-10 04:00:54.775807+00|2020-02-29 23:30:00+00|2020-03-01 00:30:00+00|1969-12-31 18:30:00+00
