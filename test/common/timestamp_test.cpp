@@ -159,3 +159,18 @@ TEST(TimestampTests, FromEpochSecondsOverflow) {
     // In-range control: 253370764800 sec is 9999-01-01 00:00:00 in microseconds.
     EXPECT_EQ(Timestamp::fromEpochSeconds(253370764800).value, 253370764800000000);
 }
+
+TEST(TimestampTests, CoarserUnitBeforeEpochRoundsDown) {
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(-1).value, -1);
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(-1000).value, -1);
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(-1001).value, -2);
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(1999).value, 1);
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(INT64_MIN).value, -9223372036854776);
+    EXPECT_EQ(Timestamp::getDate(Timestamp::fromEpochNanoSeconds(-1)).days, -1);
+    EXPECT_EQ(Timestamp::getEpochMilliSeconds(timestamp_t{-1}), -1);
+    EXPECT_EQ(Timestamp::getEpochMilliSeconds(timestamp_t{-1001}), -2);
+    EXPECT_EQ(Timestamp::getEpochMilliSeconds(timestamp_t{1999}), 1);
+    EXPECT_EQ(Timestamp::getEpochSeconds(timestamp_t{-1}), -1);
+    EXPECT_EQ(Timestamp::getEpochSeconds(timestamp_t{-1000001}), -2);
+    EXPECT_EQ(Timestamp::getEpochSeconds(timestamp_t{1999999}), 1);
+}

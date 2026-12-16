@@ -394,8 +394,14 @@ timestamp_t Timestamp::fromEpochSeconds(int64_t sec) {
 }
 // LCOV_EXCL_STOP
 
+// Rounds toward negative infinity for a positive divisor, so that a value before the epoch does
+// not move past it.
+static int64_t floorDiv(int64_t value, int64_t divisor) {
+    return value / divisor - (value % divisor < 0 ? 1 : 0);
+}
+
 timestamp_t Timestamp::fromEpochNanoSeconds(int64_t ns) {
-    return fromEpochMicroSeconds(ns / 1000);
+    return fromEpochMicroSeconds(floorDiv(ns, Interval::NANOS_PER_MICRO));
 }
 
 int32_t Timestamp::getTimestampPart(DatePartSpecifier specifier, timestamp_t timestamp) {
@@ -452,11 +458,11 @@ int64_t Timestamp::getEpochNanoSeconds(const timestamp_t& timestamp) {
 }
 
 int64_t Timestamp::getEpochMilliSeconds(const timestamp_t& timestamp) {
-    return timestamp.value / Interval::MICROS_PER_MSEC;
+    return floorDiv(timestamp.value, Interval::MICROS_PER_MSEC);
 }
 
 int64_t Timestamp::getEpochSeconds(const timestamp_t& timestamp) {
-    return timestamp.value / Interval::MICROS_PER_SEC;
+    return floorDiv(timestamp.value, Interval::MICROS_PER_SEC);
 }
 
 timestamp_t Timestamp::getCurrentTimestamp() {
