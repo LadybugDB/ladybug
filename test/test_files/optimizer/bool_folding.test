@@ -147,3 +147,51 @@
 -STATEMENT MATCH (n:W) WHERE false RETURN count(*);
 ---- 1
 0
+
+-CASE ContradictoryExistsAcrossWith
+-STATEMENT CREATE NODE TABLE N(id INT64, value INT64, bucket INT64, flag BOOL, members INT64[], PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM N TO N, eid INT64, value INT64);
+---- ok
+-STATEMENT CREATE (:N {id: 3191, value: 17, bucket: 7, flag: false, members: []}), (:N {id: 3192, value: 53, bucket: 0, flag: false, members: []}), (:N {id: 3213, value: 13, bucket: 5, flag: false, members: []});
+---- ok
+-STATEMENT MATCH (a:N {id: 3191}), (b:N {id: 3192}) CREATE (a)-[:R {eid: 2812, value: 0}]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id: 3191}), (b:N {id: 3213}) CREATE (a)-[:R {eid: 2823, value: 0}]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id: 3213}), (b:N {id: 3191}) CREATE (a)-[:R {eid: 2824, value: 0}]->(b);
+---- ok
+# Issue #1923 reproduction query: contradictory EXISTS / NOT EXISTS across WITH clauses.
+-STATEMENT MATCH p0=(n0:N {id:3191})-[:R*1..16]-(n1:N) UNWIND range(0,1) AS s0 WITH n0, n1, s0 WHERE NOT EXISTS { MATCH (n0)-[:R]->(sq:N) } WITH n0, n1, s0 WHERE EXISTS { MATCH (n0)-[:R]->(sq:N) } WITH DISTINCT n1, n0, s0 WITH n1, n0, s0 WHERE EXISTS { MATCH (n0)-[:R]->(sq:N) } MATCH (n0)-[:R]->(n2:N) WHERE n2.id >= 3192 RETURN count(*) AS result;
+---- 1
+0
+# Non-aggregate RETURN and grouped aggregate over contradictory EXISTS.
+-STATEMENT MATCH (n0:N) WITH n0 WHERE NOT EXISTS { MATCH (n0)-[:R]->(sq:N) } WITH n0 WHERE EXISTS { MATCH (x:N)<-[:R]-(n0) } RETURN n0.id;
+---- 0
+-STATEMENT MATCH (n0:N) WITH n0 WHERE EXISTS { MATCH (n0)-[:R]->(sq:N) } WITH n0 AS m0 WHERE NOT EXISTS { MATCH (m0)-[:R]->(x:N) } RETURN m0.id, count(*);
+---- 0
+# Shadowing WITH n1 AS n0 binds a different node and must NOT be treated as contradictory.
+-STATEMENT MATCH (n0:N), (n1:N) WITH n0, n1 WHERE NOT EXISTS { MATCH (n0)-[:R]->(sq:N) } WITH n1 AS n0 WHERE EXISTS { MATCH (n0)-[:R]->(sq:N) } RETURN count(*);
+---- 1
+2
+# Ungrouped aggregate and OPTIONAL MATCH clear prior guarantees.
+-STATEMENT MATCH (n:N) WHERE NOT EXISTS { MATCH (a:N) } WITH count(*) AS c WHERE EXISTS { MATCH (a:N) } RETURN c;
+---- 1
+0
+-STATEMENT OPTIONAL MATCH (n:N) WHERE NOT EXISTS { MATCH (a:N) } WITH n WHERE EXISTS { MATCH (a:N) } RETURN count(*);
+---- 1
+1
+# Projected correlated EXISTS where correlated node is dropped vs uncorrelated EXISTS.
+-STATEMENT MATCH (n0:N), (n1:N) WITH n0, n1, EXISTS { MATCH (n0)-[:R]->(sq:N) } AS e WITH n1, e WHERE NOT e WITH n1, e WHERE EXISTS { MATCH (a:N)-[:R]->(b:N) } RETURN count(*);
+---- 1
+3
+# Write between NOT EXISTS and EXISTS invalidates the prior guarantee.
+-STATEMENT MATCH (n0:N {id: 3192}) WHERE NOT EXISTS { MATCH (n0)-[:R]->(sq:N) } CREATE (n0)-[:R {eid: 9999, value: 1}]->(:N {id: 4000, value: 1, bucket: 0, flag: false, members: []}) WITH n0 WHERE EXISTS { MATCH (n0)-[:R]->(sq:N) } RETURN n0.id;
+---- 1
+3192
+# Write before contradictory EXISTS must still execute and persist.
+-STATEMENT CREATE (n0:N {id: 4001, value: 2, bucket: 0, flag: false, members: []}) WITH n0 WHERE NOT EXISTS { MATCH (n0)-[:R]->(sq:N) } WITH n0 WHERE EXISTS { MATCH (n0)-[:R]->(sq:N) } RETURN n0.id;
+---- 0
+-STATEMENT MATCH (n:N {id: 4001}) RETURN n.id;
+---- 1
+4001
