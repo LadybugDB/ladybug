@@ -1,5 +1,7 @@
 #include "optimizer/factorization_rewriter.h"
 
+#include "binder/expression/expression_util.h"
+#include "binder/expression/literal_expression.h"
 #include "binder/expression_visitor.h"
 #include "planner/operator/extend/logical_extend.h"
 #include "planner/operator/factorization/flatten_resolver.h"
@@ -11,6 +13,7 @@
 #include "planner/operator/logical_hash_join.h"
 #include "planner/operator/logical_intersect.h"
 #include "planner/operator/logical_limit.h"
+#include "planner/operator/logical_multiplcity_reducer.h"
 #include "planner/operator/logical_order_by.h"
 #include "planner/operator/logical_projection.h"
 #include "planner/operator/logical_union.h"
@@ -31,15 +34,63 @@ namespace optimizer {
 
 void FactorizationRewriter::rewrite(planner::LogicalPlan* plan) {
     visitOperator(plan->getLastOperator().get());
+    plan->setLastOperator(limitTopKOfUnflatGroups(plan->getLastOperator()));
 }
 
 void FactorizationRewriter::visitOperator(planner::LogicalOperator* op) {
     // bottom-up traversal
     for (auto i = 0u; i < op->getNumChildren(); ++i) {
         visitOperator(op->getChild(i).get());
+        op->setChild(i, limitTopKOfUnflatGroups(op->getChild(i)));
     }
     visitOperatorSwitch(op);
     op->computeFactorizedSchema();
+}
+
+// The number of rows Top-K has to keep for a SKIP and a LIMIT above it, or nullptr, for a plain
+// sort, if one of them has no value or the sum does not fit.
+static std::shared_ptr<Expression> sumOfSkipAndLimit(const Expression& skipNum,
+    const Expression& limitNum) {
+    if (!ExpressionUtil::canEvaluateAsLiteral(skipNum) ||
+        !ExpressionUtil::canEvaluateAsLiteral(limitNum)) {
+        return nullptr;
+    }
+    const auto skip = ExpressionUtil::evaluateAsSkipLimit(skipNum);
+    const auto limit = ExpressionUtil::evaluateAsSkipLimit(limitNum);
+    if (skip >= INVALID_LIMIT - limit) {
+        return nullptr;
+    }
+    return std::make_shared<LiteralExpression>(Value(skip + limit),
+        "_top_k_limit_" + std::to_string(skip + limit));
+}
+
+// Top-K counts SKIP and LIMIT in the rows of one unflat group. With more of them in its result it
+// returns the first SKIP + LIMIT rows counted that way, which are at least that many rows as no
+// group of a tuple is empty, and a LIMIT above it counts the rows.
+std::shared_ptr<planner::LogicalOperator> FactorizationRewriter::limitTopKOfUnflatGroups(
+    std::shared_ptr<planner::LogicalOperator> op) {
+    if (op->getOperatorType() != LogicalOperatorType::ORDER_BY) {
+        return op;
+    }
+    auto& orderBy = op->cast<LogicalOrderBy>();
+    auto& schema = *orderBy.getSchema();
+    if (!orderBy.isTopK() ||
+        FlattenAllButOne::getGroupsPosToFlatten(schema.getGroupsPosInScope(), schema).empty()) {
+        return op;
+    }
+    auto skipNum = orderBy.getSkipNum();
+    auto limitNum = orderBy.getLimitNum();
+    if (skipNum != nullptr) {
+        orderBy.setSkipNum(nullptr);
+        orderBy.setLimitNum(sumOfSkipAndLimit(*skipNum, *limitNum));
+    }
+    auto reducer = std::make_shared<LogicalMultiplicityReducer>(std::move(op));
+    reducer->computeFactorizedSchema();
+    auto limit =
+        std::make_shared<LogicalLimit>(std::move(skipNum), std::move(limitNum), std::move(reducer));
+    visitLimit(limit.get());
+    limit->computeFactorizedSchema();
+    return limit;
 }
 
 void FactorizationRewriter::visitHashJoin(planner::LogicalOperator* op) {

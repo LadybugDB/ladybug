@@ -36,3 +36,212 @@
 -STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 1000000 RETURN count(*), count(DISTINCT ai * 10000 + x * 100 + y)
 ---- 1
 294000|294000
+
+-CASE LimitCountsRowsOfTwoUnflatGroups
+-STATEMENT CREATE NODE TABLE N(i INT64 PRIMARY KEY)
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM N TO N)
+---- ok
+-STATEMENT COPY N FROM (UNWIND range(0, 99) AS i RETURN i)
+---- ok
+-STATEMENT COPY E FROM (UNWIND range(0, 399) AS e RETURN e % 100, (e * 37 + e / 100) % 100)
+---- ok
+-LOG TwoBranches
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) RETURN a.i, b1.i >= 63, b2.i <= 66 ORDER BY a.i DESC LIMIT 4
+---- 4
+99|True|True
+99|True|True
+99|True|True
+99|True|True
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 5 RETURN ai, count(*), count(DISTINCT x * 100 + y)
+---- 1
+99|5|5
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 20 RETURN ai, count(*), count(DISTINCT x * 100 + y)
+---- 2
+99|16|16
+98|4|4
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 2000 RETURN count(*), sum(ai)
+---- 1
+1600|79200
+-LOG ThreeBranches
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N), (a)-[:E]->(b3:N) WITH a.i AS ai, b1.i AS x, b2.i AS y, b3.i AS z ORDER BY ai DESC LIMIT 70 RETURN ai, count(*), count(DISTINCT x * 10000 + y * 100 + z)
+---- 2
+99|64|64
+98|6|6
+-LOG SortKeyInTheMiddleOfAChain
+-STATEMENT MATCH (a:N)-[:E]->(b:N)-[:E]->(c:N) WITH a.i AS ai, b.i AS bi, c.i AS ci ORDER BY bi DESC LIMIT 5 RETURN bi, count(*), count(DISTINCT ai * 100 + ci)
+---- 1
+99|5|5
+-LOG OptionalBranches
+-STATEMENT MATCH (a:N) OPTIONAL MATCH (a)-[:E]->(b1:N) OPTIONAL MATCH (a)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 6 RETURN ai, count(*), count(DISTINCT x * 100 + y)
+---- 1
+99|6|6
+-LOG LimitInWith
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a, b1, b2 ORDER BY a.i DESC LIMIT 6 MATCH (b2)-[:E]->(c:N) RETURN a.i, count(*)
+---- 1
+99|24
+-LOG Skip
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC SKIP 3 LIMIT 4 RETURN ai, count(*), count(DISTINCT x * 100 + y)
+---- 1
+99|4|4
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC SKIP 14 LIMIT 5 RETURN ai, count(*), count(DISTINCT x * 100 + y)
+---- 2
+99|2|2
+98|3|3
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N), (a)-[:E]->(b3:N) WITH a.i AS ai, b1.i AS x, b2.i AS y, b3.i AS z ORDER BY ai DESC SKIP 60 LIMIT 10 RETURN ai, count(*)
+---- 2
+99|4
+98|6
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC SKIP 1598 LIMIT 10 RETURN ai, count(*)
+---- 1
+0|2
+-LOG SkipPlusLimitPastUint64
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC SKIP 3 LIMIT 18446744073709551614 RETURN count(*), count(DISTINCT ai * 10000 + x * 100 + y)
+---- 1
+1597|1597
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) RETURN a.i, b1.i, b2.i ORDER BY a.i DESC SKIP 1600 LIMIT 10
+---- 0
+-LOG LimitZero
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) RETURN a.i, b1.i, b2.i ORDER BY a.i DESC LIMIT 0
+---- 0
+-LOG NodePayload
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a, b1, b2 ORDER BY a.i DESC SKIP 13 LIMIT 6 RETURN a.i, count(*), count(DISTINCT b1.i * 100 + b2.i)
+---- 2
+99|3|3
+98|3|3
+-LOG TwoTopKsInAUnion
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) RETURN a.i AS k, b1.i >= 63 AS p, b2.i <= 66 AS q ORDER BY k DESC LIMIT 3 UNION ALL MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) RETURN a.i AS k, b1.i >= 26 AS p, b2.i <= 29 AS q ORDER BY k DESC SKIP 16 LIMIT 2
+---- 5
+99|True|True
+99|True|True
+99|True|True
+98|True|True
+98|True|True
+-LOG GuardOneUnflatGroup
+-STATEMENT MATCH (a:N)-[:E]->(b:N) WITH a.i AS ai, b.i AS bi ORDER BY ai DESC LIMIT 5 RETURN ai, count(*)
+---- 2
+99|4
+98|1
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY x DESC, y, ai LIMIT 6 RETURN x, count(*), count(DISTINCT ai * 100 + y)
+---- 1
+99|6|6
+-LOG GuardNoLimit
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC SKIP 1590 RETURN ai, count(*)
+---- 1
+0|10
+
+-CASE LimitCountsRowsOfGroupsOfDifferentSizes
+-STATEMENT CREATE NODE TABLE N(i INT64 PRIMARY KEY)
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM N TO N)
+---- ok
+-STATEMENT COPY N FROM (UNWIND range(0, 59) AS i RETURN i)
+---- ok
+-STATEMENT COPY E FROM (UNWIND range(0, 59) AS i UNWIND range(1, 4) AS j WITH i, j WHERE j <= i % 5 RETURN i, j)
+---- ok
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 20 RETURN ai, count(*), count(DISTINCT x * 100 + y)
+---- 2
+59|16|16
+58|4|4
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 30 RETURN ai, count(*)
+---- 4
+59|16
+58|9
+57|4
+56|1
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 31 RETURN ai, count(*)
+---- 5
+59|16
+58|9
+57|4
+56|1
+54|1
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai LIMIT 400 RETURN count(*), sum(ai)
+---- 1
+360|11100
+
+-CASE LimitCountsRowsPastReduceThreshold
+-STATEMENT CREATE NODE TABLE N(i INT64 PRIMARY KEY)
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM N TO N)
+---- ok
+-STATEMENT COPY N FROM (UNWIND range(0, 29999) AS i RETURN i)
+---- ok
+-STATEMENT COPY E FROM (UNWIND range(0, 59999) AS e RETURN e % 30000, (e * 37) % 30000)
+---- ok
+-STATEMENT CALL threads=4
+---- ok
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 10 RETURN ai, count(*)
+---- 3
+29999|4
+29998|4
+29997|2
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai LIMIT 10 RETURN ai, count(*)
+---- 3
+0|4
+1|4
+2|2
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC SKIP 7 LIMIT 6 RETURN ai, count(*)
+---- 3
+29998|1
+29997|4
+29996|1
+-STATEMENT CALL threads=1
+---- ok
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 10 RETURN ai, count(*)
+---- 3
+29999|4
+29998|4
+29997|2
+
+-CASE LimitCountsRowsOfListsOfDifferentLengths
+-STATEMENT CREATE NODE TABLE N(i INT64 PRIMARY KEY)
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM N TO N)
+---- ok
+-STATEMENT CREATE REL TABLE F(FROM N TO N)
+---- ok
+-STATEMENT COPY N FROM (UNWIND range(0, 39) AS i RETURN i)
+---- ok
+-STATEMENT COPY E FROM (UNWIND range(0, 39) AS i UNWIND range(1, 4) AS j WITH i, j WHERE j <= i % 5 RETURN i, j)
+---- ok
+-STATEMENT COPY F FROM (UNWIND range(0, 39) AS i UNWIND range(1, 4) AS j WITH i, j WHERE j <= (i + 2) % 4 + 1 RETURN i, j + 10)
+---- ok
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:F]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 17 RETURN ai, count(*)
+---- 3
+39|8
+38|3
+37|6
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:F]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 17 WHERE ai >= 38 RETURN ai, count(DISTINCT x * 100 + y), sum(x), sum(y)
+---- 2
+39|8|20|92
+38|3|6|33
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:F]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC SKIP 3 LIMIT 20 RETURN ai, count(*)
+---- 5
+39|5
+38|3
+37|8
+36|3
+34|1
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:F]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC SKIP 190 LIMIT 100 RETURN ai, count(*)
+---- 3
+3|4
+2|2
+1|4
+
+-CASE LimitCountsRowsOfListsSplitByTheScan
+-STATEMENT CREATE NODE TABLE N(i INT64 PRIMARY KEY)
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM N TO N)
+---- ok
+-STATEMENT COPY N FROM (UNWIND range(0, 199) AS i RETURN i)
+---- ok
+-STATEMENT COPY E FROM (UNWIND range(0, 199) AS i UNWIND range(1, 69) AS j WITH i, j WHERE j <= i % 70 RETURN i, j)
+---- ok
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC LIMIT 100000 RETURN count(*), count(DISTINCT ai * 10000 + x * 100 + y), min(ai)
+---- 1
+100000|100000|133
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a.i AS ai, b1.i AS x, b2.i AS y ORDER BY ai DESC SKIP 3480 LIMIT 2 RETURN ai, count(*)
+---- 2
+199|1
+198|1

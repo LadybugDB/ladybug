@@ -32,6 +32,9 @@ private:
     void visitMerge(planner::LogicalOperator* op) override;
     void visitCopyTo(planner::LogicalOperator* op) override;
 
+    std::shared_ptr<planner::LogicalOperator> limitTopKOfUnflatGroups(
+        std::shared_ptr<planner::LogicalOperator> op);
+
     std::shared_ptr<planner::LogicalOperator> appendFlattens(
         std::shared_ptr<planner::LogicalOperator> op,
         const std::unordered_set<planner::f_group_pos>& groupsPos);
