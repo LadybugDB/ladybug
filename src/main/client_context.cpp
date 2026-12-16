@@ -644,6 +644,11 @@ void recordPatternWrite(const binder::NodeOrRelExpression& pattern,
     }
 }
 
+// WIN32 defines DELETE as a macro (0x00010000L) in winnt.h, which would break
+// references to DELETE enumerators below. Push/pop to keep the fix local.
+#pragma push_macro("DELETE")
+#undef DELETE
+
 void collectDatabaseModifications(const planner::LogicalOperator* op,
     CachedPreparedStatement& cached) {
     if (op == nullptr) {
@@ -773,6 +778,8 @@ void collectDatabaseModifications(const planner::LogicalOperator* op,
         collectDatabaseModifications(op->getChild(i).get(), cached);
     }
 }
+
+#pragma pop_macro("DELETE")
 
 void registerStatementDatabaseModifications(ClientContext& context,
     TransactionContext& transactionContext, const CachedPreparedStatement& cached) {
