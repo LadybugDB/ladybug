@@ -127,6 +127,7 @@ bool Timestamp::tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& 
     uint64_t pos = 0;
     date_t date;
     dtime_t time;
+    bool hasOffset = false;
 
     if (!Date::tryConvertDate(str, len, pos, date, true /*allowTrailing*/)) {
         return false;
@@ -145,7 +146,6 @@ bool Timestamp::tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& 
         return false;
     }
     pos += time_pos;
-    result = fromDateTime(date, time);
     if (pos < len) {
         // skip a "Z" at the end (as per the ISO8601 specs)
         if (str[pos] == 'Z') {
@@ -153,11 +153,15 @@ bool Timestamp::tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& 
         }
         int hour_offset = 0, minute_offset = 0;
         if (Timestamp::tryParseUTCOffset(str, pos, len, hour_offset, minute_offset)) {
-            int64_t offset = hour_offset * Interval::MICROS_PER_HOUR +
-                             minute_offset * Interval::MICROS_PER_MINUTE;
-            if (!function::SubtractInPlace::operation(result.value, offset, result.value)) {
-                return false;
-            }
+            // The offset is applied to the date and time before they become a timestamp: a local
+            // time outside the range can name an instant inside it. The parsed date is in the
+            // DATE range and a two-digit offset moves it by a few days at most.
+            auto micros = time.micros - (hour_offset * Interval::MICROS_PER_HOUR +
+                                            minute_offset * Interval::MICROS_PER_MINUTE);
+            auto days = micros / Interval::MICROS_PER_DAY - (micros % Interval::MICROS_PER_DAY < 0);
+            date.days += static_cast<int32_t>(days);
+            time.micros = micros - days * Interval::MICROS_PER_DAY;
+            hasOffset = true;
         }
         // skip any spaces at the end
         while (pos < len && isspace(str[pos])) {
@@ -166,6 +170,16 @@ bool Timestamp::tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& 
         if (pos < len) {
             return false;
         }
+    }
+    if (!hasOffset) {
+        result = fromDateTime(date, time);
+        return true;
+    }
+    // An offset that moves the instant out of the range fails the parse.
+    try {
+        result = fromDateTime(date, time);
+    } catch (const OverflowException&) {
+        return false;
     }
     return true;
 }
