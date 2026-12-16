@@ -1817,6 +1817,17 @@ TEST_F(WritableStorageExtensionTest, TransactionalDDLAndRollback) {
     execExpectError(*conn1, "DROP TABLE ext.Member");
 }
 
+TEST_F(WritableStorageExtensionTest, AlterAddFromToRejectsCrossDatabaseEndpoints) {
+    exec(*conn1, "ATTACH 'store_alter_cross' AS ext (DBTYPE mockgraph)");
+    exec(*conn1, "ATTACH 'store_alter_cross_other' AS ext2 (DBTYPE mockgraph)");
+    exec(*conn1, "CREATE NODE TABLE ext.Person (id INT64 PRIMARY KEY)");
+    exec(*conn1, "CREATE NODE TABLE ext2.Person (id INT64 PRIMARY KEY)");
+    exec(*conn1, "CREATE REL TABLE ext.Knows (FROM ext.Person TO ext.Person)");
+
+    auto err = execExpectError(*conn1, "ALTER TABLE ext.Knows ADD FROM ext2.Person TO ext.Person");
+    EXPECT_NE(err.find("different databases"), std::string::npos);
+}
+
 TEST_F(WritableStorageExtensionTest, LazyBeginRYWSnapshotIsolationRollbackAndConflict) {
     exec(*conn1, "ATTACH 'store_txn' AS ext (DBTYPE mockgraph)");
     auto store = extInfo->getOrCreateStore("store_txn");

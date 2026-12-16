@@ -1259,6 +1259,14 @@ std::unique_ptr<BoundStatement> Binder::bindAlterFromToConnection(
     };
     auto [srcTableEntry, srcDbName] = bindNodeTableEntry(qualifyEndpoint(extraInfo->srcTableName));
     auto [dstTableEntry, dstDbName] = bindNodeTableEntry(qualifyEndpoint(extraInfo->dstTableName));
+    if (!target.dbName.empty() &&
+        (!StringUtils::caseInsensitiveEquals(srcDbName, target.dbName) ||
+            !StringUtils::caseInsensitiveEquals(dstDbName, target.dbName))) {
+        throw BinderException(
+            std::format("Cannot alter relationship table '{}' in database '{}' with endpoints in "
+                        "different databases ('{}', '{}').",
+                target.tableName, target.dbName, srcDbName, dstDbName));
+    }
     validateDailyRangeRelEndpoint(srcTableEntry);
     validateDailyRangeRelEndpoint(dstTableEntry);
     auto srcTableID = srcTableEntry->getTableID();
