@@ -1,0 +1,21 @@
+-DATASET CSV empty
+
+--
+
+-CASE MergeIntoJsonRelProperty
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY)
+---- ok
+-STATEMENT CREATE REL TABLE Cites(FROM Doc TO Doc, meta JSON)
+---- ok
+-STATEMENT CREATE (a:Doc {id: 1})-[:Cites {meta: '{"w": 1}'}]->(b:Doc {id: 2}), (b)-[:Cites]->(a)
+---- ok
+-STATEMENT MATCH (a:Doc)-[r:Cites]->(:Doc) SET r.meta += {w: 2, note: 'n'} RETURN a.id, r.meta
+---- 2
+1|{"w":2,"note":"n"}
+2|{"w":2,"note":"n"}
+-STATEMENT MATCH (:Doc {id: 1})-[r:Cites]->(:Doc) SET r.meta += {w: NULL}
+---- ok
+-STATEMENT MATCH (a:Doc)-[r:Cites]->(:Doc) RETURN a.id, r.meta
+---- 2
+1|{"note":"n"}
+2|{"w":2,"note":"n"}
