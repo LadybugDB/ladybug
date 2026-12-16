@@ -125,6 +125,29 @@ z
 ---- 1
 b|b|z
 
+-CASE MergeSelfLoopOnRelWithTwoEndTables
+-STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE Author(name STRING PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE Mentions(FROM Doc TO Doc, FROM Doc TO Author, note STRING);
+---- ok
+-STATEMENT CREATE (a:Doc {filename: 'a'}), (b:Doc {filename: 'b'}), (c:Author {name: 'c'}),
+                  (a)-[:Mentions {note: 'author'}]->(c), (a)-[:Mentions {note: 'other'}]->(b),
+                  (b)-[:Mentions {note: 'self'}]->(b);
+---- ok
+-STATEMENT MATCH (a) MERGE (a)-[r:Mentions]->(a) ON CREATE SET r.note = 'new'
+           RETURN a.filename, r.note;
+---- 2
+a|new
+b|self
+-STATEMENT MATCH (a)-[r:Mentions]->(b) RETURN a.filename, r.note, label(b);
+---- 4
+a|author|Author
+a|new|Doc
+a|other|Doc
+b|self|Doc
+
 -CASE MergeSelfLoopOnRelBetweenTwoTables
 -STATEMENT CREATE NODE TABLE Doc(filename STRING PRIMARY KEY);
 ---- ok
