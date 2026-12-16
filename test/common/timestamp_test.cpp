@@ -215,3 +215,18 @@ TEST(TimestampTests, TryConvertRejectsBadUTCOffset) {
     EXPECT_EQ(result.value,
         1577836800000000 - 99 * Interval::MICROS_PER_HOUR - 59 * Interval::MICROS_PER_MINUTE);
 }
+
+TEST(TimestampTests, CoarserUnitBeforeEpochRoundsDown) {
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(-1).value, -1);
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(-1000).value, -1);
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(-1001).value, -2);
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(1999).value, 1);
+    EXPECT_EQ(Timestamp::fromEpochNanoSeconds(INT64_MIN).value, -9223372036854776);
+    EXPECT_EQ(Timestamp::getDate(Timestamp::fromEpochNanoSeconds(-1)).days, -1);
+    EXPECT_EQ(Timestamp::getEpochMilliSeconds(timestamp_t{-1}), -1);
+    EXPECT_EQ(Timestamp::getEpochMilliSeconds(timestamp_t{-1001}), -2);
+    EXPECT_EQ(Timestamp::getEpochMilliSeconds(timestamp_t{1999}), 1);
+    EXPECT_EQ(Timestamp::getEpochSeconds(timestamp_t{-1}), -1);
+    EXPECT_EQ(Timestamp::getEpochSeconds(timestamp_t{-1000001}), -2);
+    EXPECT_EQ(Timestamp::getEpochSeconds(timestamp_t{1999999}), 1);
+}
