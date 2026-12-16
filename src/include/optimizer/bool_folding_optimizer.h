@@ -1,6 +1,5 @@
 #pragma once
 
-#include "logical_operator_visitor.h"
 #include "planner/operator/logical_plan.h"
 
 namespace lbug {
@@ -40,7 +39,7 @@ namespace optimizer {
  * EmptyResult is propagated upward through row-dependent pure operators.  When
  * it folds to a non-literal simplification the FILTER predicate is replaced.
  */
-class BoolFoldingOptimizer : public LogicalOperatorVisitor {
+class BoolFoldingOptimizer {
 public:
     void rewrite(planner::LogicalPlan* plan);
 };

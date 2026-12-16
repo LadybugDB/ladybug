@@ -32,6 +32,7 @@
 #include "planner/operator/logical_empty_result.h"
 #include "planner/operator/logical_filter.h"
 #include "planner/operator/logical_hash_join.h"
+#include "planner/operator/logical_limit.h"
 #include "planner/operator/logical_order_by.h"
 #include "planner/operator/logical_projection.h"
 #include "planner/operator/logical_unwind.h"
@@ -72,6 +73,9 @@ bool hasStateMutatingVolatile(const Expression& expr) {
     return false;
 }
 
+#pragma push_macro("DELETE")
+#undef DELETE
+
 bool operatorHasStateMutatingExpr(const LogicalOperator& op) {
     auto anyMutating = [](const expression_vector& exprs) {
         for (const auto& expr : exprs) {
@@ -81,6 +85,7 @@ bool operatorHasStateMutatingExpr(const LogicalOperator& op) {
         }
         return false;
     };
+    // Exhaustive over LogicalOperatorType (no default: label).
     switch (op.getOperatorType()) {
     case LogicalOperatorType::FILTER:
         return hasStateMutatingVolatile(*op.constCast<LogicalFilter>().getPredicate());
@@ -88,18 +93,89 @@ bool operatorHasStateMutatingExpr(const LogicalOperator& op) {
         return anyMutating(op.constCast<LogicalProjection>().getExpressionsToProject());
     case LogicalOperatorType::DISTINCT:
         return anyMutating(op.constCast<LogicalDistinct>().getKeys());
-    case LogicalOperatorType::ORDER_BY:
-        return anyMutating(op.constCast<LogicalOrderBy>().getExpressionsToOrderBy());
+    case LogicalOperatorType::ORDER_BY: {
+        const auto& orderBy = op.constCast<LogicalOrderBy>();
+        return anyMutating(orderBy.getExpressionsToOrderBy()) ||
+               (orderBy.hasSkipNum() && hasStateMutatingVolatile(*orderBy.getSkipNum())) ||
+               (orderBy.hasLimitNum() && hasStateMutatingVolatile(*orderBy.getLimitNum()));
+    }
+    case LogicalOperatorType::LIMIT: {
+        const auto& limit = op.constCast<LogicalLimit>();
+        return (limit.hasSkipNum() && hasStateMutatingVolatile(*limit.getSkipNum())) ||
+               (limit.hasLimitNum() && hasStateMutatingVolatile(*limit.getLimitNum()));
+    }
     case LogicalOperatorType::UNWIND:
         return hasStateMutatingVolatile(*op.constCast<LogicalUnwind>().getInExpr());
     case LogicalOperatorType::AGGREGATE: {
         const auto& agg = op.constCast<LogicalAggregate>();
         return anyMutating(agg.getAllKeys()) || anyMutating(agg.getAggregates());
     }
-    default:
+    // Pure operators that do not evaluate new scalar expressions of their own, plus non-PURE
+    // write/DDL/IO operators (already caught by SideEffectClass != PURE in the caller).
+    case LogicalOperatorType::ACCUMULATE:
+    case LogicalOperatorType::ALTER:
+    case LogicalOperatorType::ANALYZE:
+    case LogicalOperatorType::ATTACH_DATABASE:
+    case LogicalOperatorType::COPY_FROM:
+    case LogicalOperatorType::COPY_TO:
+    case LogicalOperatorType::COUNT_ANTI_EDGE_CHAIN:
+    case LogicalOperatorType::COUNT_EXTEND_CHAIN:
+    case LogicalOperatorType::COUNT_REL_TABLE:
+    case LogicalOperatorType::CREATE_CONSTRAINT:
+    case LogicalOperatorType::CREATE_GRAPH:
+    case LogicalOperatorType::CREATE_INDEX:
+    case LogicalOperatorType::CREATE_MACRO:
+    case LogicalOperatorType::CREATE_SEQUENCE:
+    case LogicalOperatorType::CREATE_TABLE:
+    case LogicalOperatorType::CREATE_TYPE:
+    case LogicalOperatorType::CROSS_PRODUCT:
+    case LogicalOperatorType::DELETE:
+    case LogicalOperatorType::DETACH_DATABASE:
+    case LogicalOperatorType::DROP:
+    case LogicalOperatorType::DROP_CONSTRAINT:
+    case LogicalOperatorType::DUMMY_SCAN:
+    case LogicalOperatorType::DUMMY_SINK:
+    case LogicalOperatorType::EMPTY_RESULT:
+    case LogicalOperatorType::EXPLAIN:
+    case LogicalOperatorType::EXPORT_DATABASE:
+    case LogicalOperatorType::EXPRESSIONS_SCAN:
+    case LogicalOperatorType::EXTEND:
+    case LogicalOperatorType::EXTENSION:
+    case LogicalOperatorType::EXTENSION_CLAUSE:
+    case LogicalOperatorType::FLATTEN:
+    case LogicalOperatorType::GROUPED_REACHABLE_COUNT:
+    case LogicalOperatorType::HASH_JOIN:
+    case LogicalOperatorType::IMPORT_DATABASE:
+    case LogicalOperatorType::INDEX_LOOK_UP:
+    case LogicalOperatorType::INSERT:
+    case LogicalOperatorType::INTERSECT:
+    case LogicalOperatorType::MERGE:
+    case LogicalOperatorType::MULTIPLICITY_REDUCER:
+    case LogicalOperatorType::NODE_LABEL_FILTER:
+    case LogicalOperatorType::NOOP:
+    case LogicalOperatorType::PACKED_EXTEND:
+    case LogicalOperatorType::PARTITIONER:
+    case LogicalOperatorType::PATH_PROPERTY_PROBE:
+    case LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP:
+    case LogicalOperatorType::REACHABLE_COUNT:
+    case LogicalOperatorType::RECURSIVE_EXTEND:
+    case LogicalOperatorType::REL_DEGREE_TABLE:
+    case LogicalOperatorType::SCAN_NODE_TABLE:
+    case LogicalOperatorType::SEMI_MASKER:
+    case LogicalOperatorType::SET_PROPERTY:
+    case LogicalOperatorType::STANDALONE_CALL:
+    case LogicalOperatorType::TABLE_FUNCTION_CALL:
+    case LogicalOperatorType::TRANSACTION:
+    case LogicalOperatorType::UNION_ALL:
+    case LogicalOperatorType::UNWIND_DEDUPLICATE:
+    case LogicalOperatorType::USE_DATABASE:
+    case LogicalOperatorType::USE_GRAPH:
         return false;
     }
+    return false;
 }
+
+#pragma pop_macro("DELETE")
 
 bool subtreeHasObservableSideEffects(const LogicalOperator& op) {
     if (getStaticOperatorTraits(op.getOperatorType()).sideEffect != SideEffectClass::PURE) {
@@ -371,6 +447,7 @@ std::optional<std::string> canonicalizeExpr(const Expression& expr, const Schema
     if (ExpressionVisitor::isVolatile(expr)) {
         return std::nullopt;
     }
+    // Exhaustive over ExpressionType (no default: label).
     switch (expr.expressionType) {
     case ExpressionType::LITERAL: {
         const auto& lit = expr.constCast<LiteralExpression>();
@@ -593,7 +670,9 @@ std::optional<std::string> canonicalizeExpr(const Expression& expr, const Schema
         }
         return canonicalizeSubqueryBody(sub, outerSchema, localVars, depth, ctx);
     }
-    default: {
+    case ExpressionType::AGGREGATE_FUNCTION:
+    case ExpressionType::PATH:
+    case ExpressionType::LAMBDA: {
         if (!localVars.empty()) {
             return std::nullopt;
         }
@@ -603,7 +682,12 @@ std::optional<std::string> canonicalizeExpr(const Expression& expr, const Schema
         out.push_back(')');
         return out;
     }
+    case ExpressionType::STAR:
+    case ExpressionType::GRAPH:
+    case ExpressionType::INVALID:
+        return std::nullopt;
     }
+    return std::nullopt;
 }
 
 std::optional<std::string> canonicalKey(const Expression& expr, const SubqueryCanonContext& ctx) {
@@ -698,6 +782,7 @@ bool isAlwaysFalse(const Expression& expr, const GuaranteedFacts& facts,
 
 bool isAlwaysTrue(const Expression& expr, const GuaranteedFacts& facts,
     const SubqueryCanonContext& ctx) {
+    // Exhaustive over ExpressionType (no default: label).
     switch (expr.expressionType) {
     case ExpressionType::LITERAL: {
         const auto& lit = expr.constCast<LiteralExpression>();
@@ -725,15 +810,37 @@ bool isAlwaysTrue(const Expression& expr, const GuaranteedFacts& facts,
         auto ck = canonicalKey(*expr.getChild(0), ctx);
         return ck && facts.isNotNullExprs.contains(*ck);
     }
-    default: {
+    case ExpressionType::XOR:
+    case ExpressionType::EQUALS:
+    case ExpressionType::NOT_EQUALS:
+    case ExpressionType::GREATER_THAN:
+    case ExpressionType::GREATER_THAN_EQUALS:
+    case ExpressionType::LESS_THAN:
+    case ExpressionType::LESS_THAN_EQUALS:
+    case ExpressionType::PROPERTY:
+    case ExpressionType::VARIABLE:
+    case ExpressionType::PARAMETER:
+    case ExpressionType::FUNCTION:
+    case ExpressionType::AGGREGATE_FUNCTION:
+    case ExpressionType::SUBQUERY:
+    case ExpressionType::CASE_ELSE: {
         auto key = canonicalKey(expr, ctx);
         return key && facts.truePreds.contains(*key);
     }
+    case ExpressionType::STAR:
+    case ExpressionType::PATH:
+    case ExpressionType::PATTERN:
+    case ExpressionType::GRAPH:
+    case ExpressionType::LAMBDA:
+    case ExpressionType::INVALID:
+        return false;
     }
+    return false;
 }
 
 bool isAlwaysFalse(const Expression& expr, const GuaranteedFacts& facts,
     const SubqueryCanonContext& ctx) {
+    // Exhaustive over ExpressionType (no default: label).
     switch (expr.expressionType) {
     case ExpressionType::LITERAL: {
         const auto& lit = expr.constCast<LiteralExpression>();
@@ -761,11 +868,32 @@ bool isAlwaysFalse(const Expression& expr, const GuaranteedFacts& facts,
         auto ck = canonicalKey(*expr.getChild(0), ctx);
         return ck && facts.isNullExprs.contains(*ck);
     }
-    default: {
+    case ExpressionType::XOR:
+    case ExpressionType::EQUALS:
+    case ExpressionType::NOT_EQUALS:
+    case ExpressionType::GREATER_THAN:
+    case ExpressionType::GREATER_THAN_EQUALS:
+    case ExpressionType::LESS_THAN:
+    case ExpressionType::LESS_THAN_EQUALS:
+    case ExpressionType::PROPERTY:
+    case ExpressionType::VARIABLE:
+    case ExpressionType::PARAMETER:
+    case ExpressionType::FUNCTION:
+    case ExpressionType::AGGREGATE_FUNCTION:
+    case ExpressionType::SUBQUERY:
+    case ExpressionType::CASE_ELSE: {
         auto key = canonicalKey(expr, ctx);
         return key && facts.falsePreds.contains(*key);
     }
+    case ExpressionType::STAR:
+    case ExpressionType::PATH:
+    case ExpressionType::PATTERN:
+    case ExpressionType::GRAPH:
+    case ExpressionType::LAMBDA:
+    case ExpressionType::INVALID:
+        return false;
     }
+    return false;
 }
 
 void recordGuaranteedPredicate(const std::shared_ptr<Expression>& predicate, GuaranteedFacts& facts,
@@ -1050,9 +1178,6 @@ struct VisitResult {
     GuaranteedFacts facts;
 };
 
-#pragma push_macro("DELETE")
-#undef DELETE
-
 VisitResult visitPlan(const std::shared_ptr<LogicalOperator>& op, SubqueryCanonContext& ctx) {
     std::vector<GuaranteedFacts> childFacts;
     childFacts.reserve(op->getNumChildren());
@@ -1063,12 +1188,15 @@ VisitResult visitPlan(const std::shared_ptr<LogicalOperator>& op, SubqueryCanonC
     }
     op->computeFlatSchema();
 
-    switch (op->getOperatorType()) {
-    case LogicalOperatorType::EMPTY_RESULT: {
+    const auto sem = analyzeOperator(*op);
+    // Exhaustive over BoolFoldingAction (no default: label).
+    switch (sem.boolFoldingAction) {
+    case BoolFoldingAction::STOP:
+    case BoolFoldingAction::EMPTY_RESULT: {
         return {op, {}};
     }
 
-    case LogicalOperatorType::FILTER: {
+    case BoolFoldingAction::FOLD_FILTER: {
         if (isEmptyResultOp(*op->getChild(0))) {
             return {makeEmptyResult(*op), {}};
         }
@@ -1111,66 +1239,69 @@ VisitResult visitPlan(const std::shared_ptr<LogicalOperator>& op, SubqueryCanonC
         return {op, std::move(childFacts[0])};
     }
 
-    case LogicalOperatorType::HASH_JOIN: {
-        const auto& join = op->constCast<LogicalHashJoin>();
-        const auto joinType = join.getJoinType();
+    case BoolFoldingAction::COMBINE_JOIN: {
+        if (op->getOperatorType() == LogicalOperatorType::HASH_JOIN) {
+            const auto& join = op->constCast<LogicalHashJoin>();
+            const auto joinType = join.getJoinType();
 
-        // Record canonical key for correlated EXISTS mark joins using the exact probe schema at
-        // evaluation time (before any subsequent WITH can drop correlated variables).
-        if (joinType == JoinType::MARK && join.hasMark() &&
-            join.getMark()->expressionType == ExpressionType::SUBQUERY) {
-            const auto& sub = join.getMark()->constCast<SubqueryExpression>();
-            static const local_var_map_t emptyLocalVars;
-            ctx.markSubqueryKeys[sub.getUniqueName()] = canonicalizeSubqueryBody(sub,
-                op->getChild(0)->getSchema(), emptyLocalVars, /*depth=*/0, ctx);
-        }
+            // Record canonical key for correlated EXISTS mark joins using the exact probe schema
+            // at evaluation time (before any subsequent WITH can drop correlated variables).
+            if (joinType == JoinType::MARK && join.hasMark() &&
+                join.getMark()->expressionType == ExpressionType::SUBQUERY) {
+                const auto& sub = join.getMark()->constCast<SubqueryExpression>();
+                static const local_var_map_t emptyLocalVars;
+                ctx.markSubqueryKeys[sub.getUniqueName()] = canonicalizeSubqueryBody(sub,
+                    op->getChild(0)->getSchema(), emptyLocalVars, /*depth=*/0, ctx);
+            }
 
-        const bool probeEmpty = isEmptyOrEmptyRegularAccumulate(*op->getChild(0));
-        const bool buildEmpty = isEmptyResultOp(*op->getChild(1));
-        const bool probeHasEffects = subtreeHasObservableSideEffects(*op->getChild(0));
-        const bool buildHasEffects = subtreeHasObservableSideEffects(*op->getChild(1));
+            const bool probeEmpty = isEmptyOrEmptyRegularAccumulate(*op->getChild(0));
+            const bool buildEmpty = isEmptyResultOp(*op->getChild(1));
+            const bool probeHasEffects = subtreeHasObservableSideEffects(*op->getChild(0));
+            const bool buildHasEffects = subtreeHasObservableSideEffects(*op->getChild(1));
 
-        switch (joinType) {
-        case JoinType::INNER: {
-            if ((probeEmpty && !buildHasEffects) || (buildEmpty && !probeHasEffects)) {
-                return {makeEmptyResult(*op), {}};
-            }
-            if (probeHasEffects || buildHasEffects) {
-                return {op, {}};
-            }
-            childFacts[0].mergeFrom(childFacts[1]);
-            return {op, std::move(childFacts[0])};
-        }
-        case JoinType::MARK: {
-            if (probeEmpty && !buildHasEffects) {
-                return {makeEmptyResult(*op), {}};
-            }
-            if (buildHasEffects) {
-                return {op, {}};
-            }
-            // If the build side folded to EMPTY_RESULT, no probe row can match, so mark is FALSE.
-            if (buildEmpty && join.hasMark()) {
-                if (auto mk = canonicalKey(*join.getMark(), ctx)) {
-                    childFacts[0].falsePreds.insert(std::move(*mk));
+            // Exhaustive over JoinType (no default: label).
+            switch (joinType) {
+            case JoinType::INNER: {
+                if ((probeEmpty && !buildHasEffects) || (buildEmpty && !probeHasEffects)) {
+                    return {makeEmptyResult(*op), {}};
                 }
+                if (probeHasEffects || buildHasEffects) {
+                    return {op, {}};
+                }
+                childFacts[0].mergeFrom(childFacts[1]);
+                return {op, std::move(childFacts[0])};
             }
-            return {op, std::move(childFacts[0])};
-        }
-        case JoinType::LEFT:
-        case JoinType::COUNT: {
-            if (probeEmpty && !buildHasEffects) {
-                return {makeEmptyResult(*op), {}};
+            case JoinType::MARK: {
+                if (probeEmpty && !buildHasEffects) {
+                    return {makeEmptyResult(*op), {}};
+                }
+                if (buildHasEffects) {
+                    return {op, {}};
+                }
+                // If the build side folded to EMPTY_RESULT, no probe row can match, so mark is
+                // FALSE.
+                if (buildEmpty && join.hasMark()) {
+                    if (auto mk = canonicalKey(*join.getMark(), ctx)) {
+                        childFacts[0].falsePreds.insert(std::move(*mk));
+                    }
+                }
+                return {op, std::move(childFacts[0])};
             }
-            if (buildHasEffects) {
-                return {op, {}};
+            case JoinType::LEFT:
+            case JoinType::COUNT: {
+                if (probeEmpty && !buildHasEffects) {
+                    return {makeEmptyResult(*op), {}};
+                }
+                if (buildHasEffects) {
+                    return {op, {}};
+                }
+                return {op, std::move(childFacts[0])};
             }
-            return {op, std::move(childFacts[0])};
+            }
+            return {op, {}};
         }
-        }
-        return {op, {}};
-    }
 
-    case LogicalOperatorType::CROSS_PRODUCT: {
+        // CROSS_PRODUCT
         const auto& cp = op->constCast<LogicalCrossProduct>();
         const bool optional = isOptionalAccumulate(cp.getAccumulateType());
 
@@ -1208,7 +1339,7 @@ VisitResult visitPlan(const std::shared_ptr<LogicalOperator>& op, SubqueryCanonC
         return {op, std::move(childFacts[0])};
     }
 
-    case LogicalOperatorType::INTERSECT: {
+    case BoolFoldingAction::COMBINE_INTERSECT: {
         bool anyEmpty = false;
         bool anyEffects = false;
         for (auto i = 0u; i < op->getNumChildren(); ++i) {
@@ -1231,32 +1362,14 @@ VisitResult visitPlan(const std::shared_ptr<LogicalOperator>& op, SubqueryCanonC
         return {op, std::move(childFacts[0])};
     }
 
-    case LogicalOperatorType::ACCUMULATE: {
-        const auto& acc = op->constCast<LogicalAccumulate>();
-        // OPTIONAL accumulate can fabricate a NULL row from 0 input rows, so it clears facts.
-        // REGULAR accumulate preserves facts, but we do NOT replace ACCUMULATE itself with
-        // EMPTY_RESULT because a parent AccHashJoin's build side may hold a raw pointer to it via
-        // LogicalExpressionsScan; the parent HASH_JOIN collapses the whole pair safely instead.
-        if (!isOptionalAccumulate(acc.getAccumulateType()) && !acc.hasMark()) {
-            return {op, std::move(childFacts[0])};
-        }
-        return {op, {}};
-    }
-
-    case LogicalOperatorType::AGGREGATE: {
-        const auto& agg = op->constCast<LogicalAggregate>();
-        // Ungrouped aggregates (e.g. RETURN count(*)) still emit 1 row over 0 input rows, so they
-        // must neither collapse to EMPTY_RESULT nor propagate input facts.
-        if (!agg.hasKeys()) {
+    case BoolFoldingAction::PRESERVE_FACTS_ONLY: {
+        if (childFacts.empty()) {
             return {op, {}};
-        }
-        if (isEmptyResultOp(*op->getChild(0))) {
-            return {makeEmptyResult(*op), {}};
         }
         return {op, std::move(childFacts[0])};
     }
 
-    case LogicalOperatorType::UNION_ALL: {
+    case BoolFoldingAction::COMBINE_UNION: {
         bool allEmpty = op->getNumChildren() > 0;
         for (auto i = 0u; i < op->getNumChildren(); ++i) {
             if (!isEmptyResultOp(*op->getChild(i))) {
@@ -1270,98 +1383,24 @@ VisitResult visitPlan(const std::shared_ptr<LogicalOperator>& op, SubqueryCanonC
         return {op, {}};
     }
 
-    case LogicalOperatorType::PATH_PROPERTY_PROBE: {
+    case BoolFoldingAction::PASS_THROUGH_CHILD_0: {
         if (childFacts.empty()) {
             return {op, {}};
         }
-        bool otherHasEffects = false;
+        bool auxHasEffects = false;
         for (auto i = 1u; i < op->getNumChildren(); ++i) {
             if (subtreeHasObservableSideEffects(*op->getChild(i))) {
-                otherHasEffects = true;
+                auxHasEffects = true;
             }
         }
-        if (isEmptyResultOp(*op->getChild(0)) && !otherHasEffects) {
+        if (isEmptyResultOp(*op->getChild(0)) && !auxHasEffects) {
             return {makeEmptyResult(*op), {}};
         }
         return {op, std::move(childFacts[0])};
-    }
-
-    // Pure unary operators: 0 input rows -> 0 output rows, and every output row preserves all
-    // predicates guaranteed on the input row.
-    case LogicalOperatorType::PROJECTION:
-    case LogicalOperatorType::FLATTEN:
-    case LogicalOperatorType::SEMI_MASKER:
-    case LogicalOperatorType::MULTIPLICITY_REDUCER:
-    case LogicalOperatorType::NOOP:
-    case LogicalOperatorType::NODE_LABEL_FILTER:
-    case LogicalOperatorType::LIMIT:
-    case LogicalOperatorType::ORDER_BY:
-    case LogicalOperatorType::DISTINCT:
-    case LogicalOperatorType::UNWIND_DEDUPLICATE:
-    case LogicalOperatorType::UNWIND:
-    case LogicalOperatorType::EXTEND:
-    case LogicalOperatorType::PACKED_EXTEND:
-    case LogicalOperatorType::INDEX_LOOK_UP:
-    case LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP: {
-        if (childFacts.empty()) {
-            return {op, {}};
-        }
-        if (op->getNumChildren() == 1 && isEmptyResultOp(*op->getChild(0))) {
-            return {makeEmptyResult(*op), {}};
-        }
-        return {op, std::move(childFacts[0])};
-    }
-
-    // EXPLAIN, leaves, recursive extend (0 children or node-predicate semi-mask child), writes,
-    // DDL, I/O, session ops, partitioner: never collapse, clear facts.
-    case LogicalOperatorType::EXPLAIN:
-    case LogicalOperatorType::RECURSIVE_EXTEND:
-    case LogicalOperatorType::PARTITIONER:
-    case LogicalOperatorType::SCAN_NODE_TABLE:
-    case LogicalOperatorType::TABLE_FUNCTION_CALL:
-    case LogicalOperatorType::EXPRESSIONS_SCAN:
-    case LogicalOperatorType::DUMMY_SCAN:
-    case LogicalOperatorType::DUMMY_SINK:
-    case LogicalOperatorType::COUNT_REL_TABLE:
-    case LogicalOperatorType::COUNT_EXTEND_CHAIN:
-    case LogicalOperatorType::COUNT_ANTI_EDGE_CHAIN:
-    case LogicalOperatorType::REACHABLE_COUNT:
-    case LogicalOperatorType::GROUPED_REACHABLE_COUNT:
-    case LogicalOperatorType::REL_DEGREE_TABLE:
-    case LogicalOperatorType::INSERT:
-    case LogicalOperatorType::DELETE:
-    case LogicalOperatorType::SET_PROPERTY:
-    case LogicalOperatorType::MERGE:
-    case LogicalOperatorType::COPY_FROM:
-    case LogicalOperatorType::COPY_TO:
-    case LogicalOperatorType::ALTER:
-    case LogicalOperatorType::ANALYZE:
-    case LogicalOperatorType::ATTACH_DATABASE:
-    case LogicalOperatorType::CREATE_CONSTRAINT:
-    case LogicalOperatorType::CREATE_GRAPH:
-    case LogicalOperatorType::CREATE_INDEX:
-    case LogicalOperatorType::CREATE_MACRO:
-    case LogicalOperatorType::CREATE_SEQUENCE:
-    case LogicalOperatorType::CREATE_TABLE:
-    case LogicalOperatorType::CREATE_TYPE:
-    case LogicalOperatorType::DETACH_DATABASE:
-    case LogicalOperatorType::DROP:
-    case LogicalOperatorType::DROP_CONSTRAINT:
-    case LogicalOperatorType::EXPORT_DATABASE:
-    case LogicalOperatorType::EXTENSION:
-    case LogicalOperatorType::EXTENSION_CLAUSE:
-    case LogicalOperatorType::IMPORT_DATABASE:
-    case LogicalOperatorType::STANDALONE_CALL:
-    case LogicalOperatorType::TRANSACTION:
-    case LogicalOperatorType::USE_DATABASE:
-    case LogicalOperatorType::USE_GRAPH: {
-        return {op, {}};
     }
     }
     return {op, {}};
 }
-
-#pragma pop_macro("DELETE")
 
 } // namespace
 

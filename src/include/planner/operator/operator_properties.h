@@ -129,6 +129,35 @@ enum class FilterPushDownAction : uint8_t {
     ABSORB_LEAF = 7,
 };
 
+// Exhaustive action for BoolFoldingOptimizer (bottom-up boolean folding, guaranteed-fact
+// propagation, and EMPTY_RESULT propagation).
+enum class BoolFoldingAction : uint8_t {
+    // Hard barrier / leaf / write / DDL / I/O / EXPLAIN / RECURSIVE_EXTEND / ungrouped AGGREGATE /
+    // OPTIONAL ACCUMULATE: never collapse to EMPTY_RESULT, clear guaranteed facts.
+    STOP = 0,
+    // LogicalEmptyResult: empty source; callers observe EMPTY_RESULT directly.
+    EMPTY_RESULT = 1,
+    // LogicalFilter: fold predicate, check contradiction against child facts, record new facts,
+    // collapse to EMPTY_RESULT on empty child or contradiction (unless child has side effects).
+    FOLD_FILTER = 2,
+    // Pure row-dependent operator on child 0 (with optional auxiliary children such as
+    // PATH_PROPERTY_PROBE): empty child 0 -> EMPTY_RESULT (when auxiliary children have no side
+    // effects), otherwise preserve child 0's guaranteed facts.
+    PASS_THROUGH_CHILD_0 = 3,
+    // REGULAR ACCUMULATE (without mark): preserves child 0's facts, but never collapses itself to
+    // EMPTY_RESULT so correlated EXPRESSIONS_SCAN raw pointers stay valid until the parent
+    // HASH_JOIN collapses the pair as a whole.
+    PRESERVE_FACTS_ONLY = 4,
+    // Binary HASH_JOIN or CROSS_PRODUCT: record MARK/uncorrelated EXISTS canonical keys, propagate
+    // EMPTY_RESULT and guaranteed facts according to JoinType / AccumulateType.
+    COMBINE_JOIN = 5,
+    // INTERSECT (multi-way inner join): empty if any child is empty (and all children are pure);
+    // merges guaranteed facts from all children when pure.
+    COMBINE_INTERSECT = 6,
+    // UNION_ALL: empty only when all children are empty; clears facts.
+    COMBINE_UNION = 7,
+};
+
 // Identifies which operators require instance inspection beyond their LogicalOperatorType.
 // Exhaustively switched in analyzeOperator() and getOperatorNullSupply() with NO default: label.
 enum class DynamicSemanticsKind : uint8_t {
@@ -155,6 +184,7 @@ struct StaticOperatorTraits {
     LimitPushDownAction limitAction;
     OrderByPushDownAction orderByAction;
     FilterPushDownAction filterAction;
+    BoolFoldingAction boolFoldingAction;
 
     // Single-field override helpers (one overload per distinct enum type) so each case in
     // getStaticOperatorTraits() expresses only how it differs from its named preset.
@@ -203,6 +233,11 @@ struct StaticOperatorTraits {
         copy.filterAction = v;
         return copy;
     }
+    constexpr StaticOperatorTraits with(BoolFoldingAction v) const {
+        auto copy = *this;
+        copy.boolFoldingAction = v;
+        return copy;
+    }
 };
 
 // Resolved, instance-aware algebraic semantics for a concrete LogicalOperator node.
@@ -215,6 +250,7 @@ struct OperatorSemantics {
     LimitPushDownAction limitAction;
     OrderByPushDownAction orderByAction;
     FilterPushDownAction filterAction;
+    BoolFoldingAction boolFoldingAction;
 
     static constexpr OperatorSemantics fromStatic(const StaticOperatorTraits& traits) {
         return OperatorSemantics{
@@ -226,6 +262,7 @@ struct OperatorSemantics {
             traits.limitAction,
             traits.orderByAction,
             traits.filterAction,
+            traits.boolFoldingAction,
         };
     }
 
@@ -314,7 +351,7 @@ inline constexpr std::array<LogicalOperatorType, 65> ALL_LOGICAL_OPERATOR_TYPES 
 
 namespace detail {
 
-// Every preset explicitly names all 9 fields so no field is implicitly value-initialized.
+// Every preset explicitly names all 10 fields so no field is implicitly value-initialized.
 inline constexpr StaticOperatorTraits ROW_PRESERVING{
     .sideEffect = SideEffectClass::PURE,
     .dynamicKind = DynamicSemanticsKind::NONE,
@@ -325,6 +362,7 @@ inline constexpr StaticOperatorTraits ROW_PRESERVING{
     .limitAction = LimitPushDownAction::PASS_THROUGH_CHILD_0,
     .orderByAction = OrderByPushDownAction::PASS_THROUGH_CHILD_0,
     .filterAction = FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE,
+    .boolFoldingAction = BoolFoldingAction::PASS_THROUGH_CHILD_0,
 };
 
 inline constexpr StaticOperatorTraits ROW_FILTERING{
@@ -337,6 +375,7 @@ inline constexpr StaticOperatorTraits ROW_FILTERING{
     .limitAction = LimitPushDownAction::STOP,
     .orderByAction = OrderByPushDownAction::PASS_THROUGH_CHILD_0,
     .filterAction = FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE,
+    .boolFoldingAction = BoolFoldingAction::PASS_THROUGH_CHILD_0,
 };
 
 inline constexpr StaticOperatorTraits BLOCKING_OP{
@@ -349,6 +388,7 @@ inline constexpr StaticOperatorTraits BLOCKING_OP{
     .limitAction = LimitPushDownAction::STOP,
     .orderByAction = OrderByPushDownAction::STOP,
     .filterAction = FilterPushDownAction::STOP,
+    .boolFoldingAction = BoolFoldingAction::STOP,
 };
 
 inline constexpr StaticOperatorTraits EXPANDING_OP{
@@ -361,6 +401,7 @@ inline constexpr StaticOperatorTraits EXPANDING_OP{
     .limitAction = LimitPushDownAction::STOP,
     .orderByAction = OrderByPushDownAction::STOP,
     .filterAction = FilterPushDownAction::STOP,
+    .boolFoldingAction = BoolFoldingAction::PASS_THROUGH_CHILD_0,
 };
 
 inline constexpr StaticOperatorTraits READ_LEAF{
@@ -373,6 +414,7 @@ inline constexpr StaticOperatorTraits READ_LEAF{
     .limitAction = LimitPushDownAction::STOP,
     .orderByAction = OrderByPushDownAction::STOP,
     .filterAction = FilterPushDownAction::STOP,
+    .boolFoldingAction = BoolFoldingAction::STOP,
 };
 
 inline constexpr StaticOperatorTraits DATA_WRITE_OP{
@@ -385,6 +427,7 @@ inline constexpr StaticOperatorTraits DATA_WRITE_OP{
     .limitAction = LimitPushDownAction::STOP,
     .orderByAction = OrderByPushDownAction::STOP,
     .filterAction = FilterPushDownAction::STOP,
+    .boolFoldingAction = BoolFoldingAction::STOP,
 };
 
 inline constexpr StaticOperatorTraits META_OR_IO_OP =
@@ -404,6 +447,7 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
     case LogicalOperatorType::FLATTEN:
         return ROW_PRESERVING;
     case LogicalOperatorType::EXPLAIN:
+        return ROW_PRESERVING.with(NullSupplyBehavior::MAY_NULL_ANY).with(BoolFoldingAction::STOP);
     case LogicalOperatorType::NOOP:
         return ROW_PRESERVING.with(NullSupplyBehavior::MAY_NULL_ANY);
     case LogicalOperatorType::MULTIPLICITY_REDUCER:
@@ -415,7 +459,8 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
 
     // ---- Row-filtering / row-limiting operators ----
     case LogicalOperatorType::FILTER:
-        return ROW_FILTERING.with(FilterPushDownAction::ABSORB_FILTER);
+        return ROW_FILTERING.with(FilterPushDownAction::ABSORB_FILTER)
+            .with(BoolFoldingAction::FOLD_FILTER);
     case LogicalOperatorType::NODE_LABEL_FILTER:
         return ROW_FILTERING;
     case LogicalOperatorType::LIMIT:
@@ -430,16 +475,19 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
     case LogicalOperatorType::DISTINCT:
         return BLOCKING_OP.with(RowCardinalityEffect::AT_MOST_ONE)
             .with(LimitPushDownAction::ABSORB_NATIVE)
-            .with(FilterPushDownAction::SPLIT_ON_GROUP_KEYS);
+            .with(FilterPushDownAction::SPLIT_ON_GROUP_KEYS)
+            .with(BoolFoldingAction::PASS_THROUGH_CHILD_0);
     case LogicalOperatorType::UNWIND_DEDUPLICATE:
         return BLOCKING_OP.with(RowCardinalityEffect::AT_MOST_ONE)
-            .with(NullSupplyBehavior::MAY_NULL_ANY);
+            .with(NullSupplyBehavior::MAY_NULL_ANY)
+            .with(BoolFoldingAction::PASS_THROUGH_CHILD_0);
     case LogicalOperatorType::ORDER_BY:
         return BLOCKING_OP.with(DynamicSemanticsKind::ORDER_BY)
             .with(OrderPreservation::PRODUCES_ORDER)
             .with(LimitPushDownAction::ABSORB_NATIVE)
             .with(OrderByPushDownAction::COMBINE_ORDER_BY)
-            .with(FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE);
+            .with(FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE)
+            .with(BoolFoldingAction::PASS_THROUGH_CHILD_0);
     case LogicalOperatorType::AGGREGATE:
         return BLOCKING_OP.with(DynamicSemanticsKind::AGGREGATE);
     case LogicalOperatorType::ACCUMULATE:
@@ -452,7 +500,8 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
     case LogicalOperatorType::UNION_ALL:
         return BLOCKING_OP.with(NullSupplyBehavior::MAY_NULL_ANY)
             .with(LimitPushDownAction::PUSH_TO_ALL_CHILDREN)
-            .with(FilterPushDownAction::PUSH_TO_ALL_CHILDREN);
+            .with(FilterPushDownAction::PUSH_TO_ALL_CHILDREN)
+            .with(BoolFoldingAction::COMBINE_UNION);
     case LogicalOperatorType::PARTITIONER:
         return BLOCKING_OP.with(NullSupplyBehavior::MAY_NULL_ANY);
 
@@ -461,20 +510,22 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
     case LogicalOperatorType::PACKED_EXTEND:
         return EXPANDING_OP.with(FilterPushDownAction::ABSORB_ZONE_MAP_AND_PASS);
     case LogicalOperatorType::RECURSIVE_EXTEND:
-        return EXPANDING_OP.with(LimitPushDownAction::ABSORB_NATIVE);
+        return EXPANDING_OP.with(LimitPushDownAction::ABSORB_NATIVE).with(BoolFoldingAction::STOP);
     case LogicalOperatorType::INTERSECT:
-        return EXPANDING_OP;
+        return EXPANDING_OP.with(BoolFoldingAction::COMBINE_INTERSECT);
     case LogicalOperatorType::UNWIND:
         return EXPANDING_OP.with(NullSupplyBehavior::MAY_NULL_ANY);
     case LogicalOperatorType::HASH_JOIN:
         return EXPANDING_OP.with(DynamicSemanticsKind::HASH_JOIN)
             .with(NullSupplyBehavior::MAY_NULL_ANY)
-            .with(FilterPushDownAction::SPLIT_BY_JOIN_TYPE);
+            .with(FilterPushDownAction::SPLIT_BY_JOIN_TYPE)
+            .with(BoolFoldingAction::COMBINE_JOIN);
     case LogicalOperatorType::CROSS_PRODUCT:
         return EXPANDING_OP.with(DynamicSemanticsKind::CROSS_PRODUCT)
             .with(RowCardinalityEffect::GLOBAL)
             .with(LimitPushDownAction::PUSH_TO_ALL_CHILDREN)
-            .with(FilterPushDownAction::SPLIT_BY_JOIN_TYPE);
+            .with(FilterPushDownAction::SPLIT_BY_JOIN_TYPE)
+            .with(BoolFoldingAction::COMBINE_JOIN);
 
     // ---- Leaf scans and specialized read operators ----
     case LogicalOperatorType::SCAN_NODE_TABLE:
@@ -486,8 +537,9 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
     case LogicalOperatorType::EXPRESSIONS_SCAN:
     case LogicalOperatorType::DUMMY_SINK:
         return READ_LEAF.with(NullSupplyBehavior::MAY_NULL_ANY);
-    case LogicalOperatorType::DUMMY_SCAN:
     case LogicalOperatorType::EMPTY_RESULT:
+        return READ_LEAF.with(BoolFoldingAction::EMPTY_RESULT);
+    case LogicalOperatorType::DUMMY_SCAN:
     case LogicalOperatorType::COUNT_REL_TABLE:
     case LogicalOperatorType::COUNT_EXTEND_CHAIN:
     case LogicalOperatorType::COUNT_ANTI_EDGE_CHAIN:
