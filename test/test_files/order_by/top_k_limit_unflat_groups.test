@@ -101,6 +101,17 @@
 1597|1597
 -STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) RETURN a.i, b1.i, b2.i ORDER BY a.i DESC SKIP 1600 LIMIT 10
 ---- 0
+-LOG CountOfTheRowsKept
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a, b1, b2 ORDER BY a.i DESC LIMIT 4 RETURN count(*)
+---- 1
+4
+-STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) WITH a, b1, b2 ORDER BY a.i DESC SKIP 1597 LIMIT 5 RETURN count(*)
+---- 1
+3
+-LOG GuardCountOfOneUnflatGroup
+-STATEMENT MATCH (a:N)-[:E]->(b:N) WITH a, b ORDER BY a.i DESC LIMIT 5 RETURN count(*)
+---- 1
+5
 -LOG LimitZero
 -STATEMENT MATCH (b1:N)<-[:E]-(a:N)-[:E]->(b2:N) RETURN a.i, b1.i, b2.i ORDER BY a.i DESC LIMIT 0
 ---- 0
