@@ -1,4 +1,4 @@
-#include "function/arithmetic/divide.h"
+#include "common/types/timestamp_t.h"
 #include "function/scalar_function.h"
 #include "function/timestamp/vector_timestamp_functions.h"
 
@@ -9,7 +9,7 @@ using namespace lbug::common;
 
 struct ToEpochMs {
     static void operation(common::timestamp_t& input, int64_t& result) {
-        function::Divide::operation(input.value, Interval::MICROS_PER_MSEC, result);
+        result = Timestamp::getEpochMilliSeconds(input);
     }
 };
 
