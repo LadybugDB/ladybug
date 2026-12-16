@@ -12,6 +12,7 @@
 #include "main/client_context.h"
 #include "main/connection.h"
 #include "main/database.h"
+#include "storage/index/index.h"
 #include "storage/local_storage/local_node_table.h"
 #include "storage/local_storage/local_storage.h"
 #include "storage/storage_manager.h"
@@ -337,6 +338,101 @@ TEST(LocalTableHardeningWalTest, WalReplayPreservesMultiWriterNodeRelEndpoints) 
     }
 
     std::filesystem::remove_all(tmpDir);
+}
+
+TEST_F(LocalTableHardeningTest, LocalNodeTableClearAndDirectInsertIndexCommit) {
+    struct MockDirectInsertIndex final : Index {
+        struct MockInsertState final : InsertState {};
+        struct MockDeleteState final : DeleteState {};
+
+        std::vector<offset_t>* insertedOffsets;
+        std::vector<offset_t>* deletedOffsets;
+
+        MockDirectInsertIndex(IndexInfo info, std::vector<offset_t>* insertedOffsets,
+            std::vector<offset_t>* deletedOffsets)
+            : Index{std::move(info), std::make_unique<IndexStorageInfo>()},
+              insertedOffsets{insertedOffsets}, deletedOffsets{deletedOffsets} {}
+
+        std::unique_ptr<InsertState> initInsertState(main::ClientContext*, visible_func) override {
+            return std::make_unique<MockInsertState>();
+        }
+        void insert(Transaction*, const ValueVector& nodeIDVector, const std::vector<ValueVector*>&,
+            InsertState&) override {
+            const auto& sel = nodeIDVector.state->getSelVector();
+            for (auto i = 0u; i < sel.getSelSize(); i++) {
+                insertedOffsets->push_back(nodeIDVector.getValue<nodeID_t>(sel[i]).offset);
+            }
+        }
+        std::unique_ptr<DeleteState> initDeleteState(const Transaction*, MemoryManager*,
+            visible_func) override {
+            return std::make_unique<MockDeleteState>();
+        }
+        void delete_(Transaction*, const ValueVector& nodeIDVector, DeleteState&) override {
+            const auto& sel = nodeIDVector.state->getSelVector();
+            for (auto i = 0u; i < sel.getSelSize(); i++) {
+                deletedOffsets->push_back(nodeIDVector.getValue<nodeID_t>(sel[i]).offset);
+            }
+        }
+        bool needCommitInsert() const override { return false; }
+    };
+
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, body STRING);")->isSuccess());
+
+    // 1. Verify LocalNodeTable::clear() resets row count and stats while preserving
+    // storageColumnIDs.
+    table_id_t tableID = INVALID_TABLE_ID;
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {id: 1, body: 'hello'}), (:Doc {id: 2, body: 'world'});")
+                    ->isSuccess());
+    {
+        auto* ctx = getClientContext(*conn);
+        auto* txn = Transaction::Get(*ctx);
+        tableID = catalog::Catalog::Get(*ctx)->getTableCatalogEntry(txn, "Doc")->getTableID();
+        auto& nodeTable = StorageManager::Get(*ctx)->getTable(tableID)->cast<NodeTable>();
+        auto* localTable = txn->getLocalStorage()->getLocalTable(nodeTable);
+        ASSERT_NE(localTable, nullptr);
+        auto& localNodeTable = localTable->cast<LocalNodeTable>();
+        ASSERT_EQ(localNodeTable.getNumTotalRows(), 2u);
+        const auto expectedCols = localNodeTable.getStorageColumnIDs().size();
+        ASSERT_EQ(expectedCols, nodeTable.getNumColumns());
+
+        localNodeTable.clear(*MemoryManager::Get(*ctx));
+        EXPECT_EQ(localNodeTable.getNumTotalRows(), 0u);
+        EXPECT_EQ(localNodeTable.getNodeGroups().getStats().getTableCard(), 0u);
+        EXPECT_EQ(localNodeTable.getStorageColumnIDs().size(), expectedCols);
+        // Must not trigger TableStats::merge(columnIDs, other) column-count mismatch.
+        EXPECT_EQ(nodeTable.getStats(txn).getTableCard(), 0u);
+    }
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+
+    // 2. Attach a direct-insert index (needCommitInsert() == false, like FTSIndex) and commit
+    //    rows in both auto-commit and manual transactions. Pass 1 must commit the table once
+    //    and Pass 2 must not re-commit it.
+    std::vector<offset_t> insertedOffsets;
+    std::vector<offset_t> deletedOffsets;
+    {
+        auto* ctx = getClientContext(*conn);
+        auto& nodeTable = StorageManager::Get(*ctx)->getTable(tableID)->cast<NodeTable>();
+        IndexInfo info{"mock_fts", "MOCK_FTS", tableID, {1}, {PhysicalTypeID::STRING},
+            false /* isPrimary */, false /* isBuiltin */};
+        nodeTable.addIndex(std::make_unique<MockDirectInsertIndex>(std::move(info),
+            &insertedOffsets, &deletedOffsets));
+    }
+
+    ASSERT_TRUE(conn->query("CREATE (:Doc {id: 10, body: 'alpha'});")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {id: 20, body: 'beta'});")->isSuccess());
+    EXPECT_EQ(insertedOffsets, (std::vector<offset_t>{0, 1}));
+    EXPECT_TRUE(deletedOffsets.empty());
+
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {id: 30, body: 'gamma'});")->isSuccess());
+    ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+    EXPECT_EQ(queryRows(*conn, "MATCH (d:Doc) RETURN d.id, d.body;"),
+        (std::vector<std::string>{"10|alpha", "20|beta", "30|gamma"}));
+    EXPECT_EQ(deletedOffsets, (std::vector<offset_t>{StorageConstants::MAX_NUM_ROWS_IN_TABLE}));
+    EXPECT_EQ(insertedOffsets,
+        (std::vector<offset_t>{0, 1, StorageConstants::MAX_NUM_ROWS_IN_TABLE, 2}));
 }
 
 } // namespace

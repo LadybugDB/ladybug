@@ -212,10 +212,6 @@ void LocalNodeTable::clear(MemoryManager& mm) {
         nodeTable.getColumn(nodeTable.getPKColumnID()).getDataType().getPhysicalType(),
         overflowFileHandle);
     nodeGroups.clear();
-    // Keep the ID mapping parallel to the local columns: an emptied table has no columns.
-    liveColumnIDs.clear();
-    storageColumnIDs.clear();
-    nullVectors.clear();
 }
 
 bool LocalNodeTable::lookupPK(const Transaction* transaction, const ValueVector* keyVector,
