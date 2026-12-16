@@ -1994,5 +1994,45 @@ TEST_F(WritableStorageExtensionTest, ReadOnlyEnforcementPreparedStatementsAndChe
     EXPECT_EQ(store->metrics.checkpointCount.load(), ckptsBefore + 1);
 }
 
+TEST_F(WritableStorageExtensionTest, DottedTableNamesInTableInfoAndCopyFrom) {
+    exec(*conn1, "ATTACH 'store_dots' AS ext (DBTYPE mockgraph)");
+
+    // Local backtick-quoted dot-containing table when no attached DB matches the prefix.
+    exec(*conn1, "CREATE NODE TABLE `a.b` (id INT64 PRIMARY KEY, val STRING)");
+    auto csvPath = writeTempCSV("wse_dotted_local.csv", "1,hello\n2,world\n");
+    auto copyRes = exec(*conn1, std::format("COPY `a.b` FROM '{}'", csvPath));
+    ASSERT_EQ(copyRes->getNumTuples(), 1u);
+    EXPECT_NE(copyRes->getNext()->getValue(0)->toString().find("2 tuples have been copied"),
+        std::string::npos);
+
+    // COPY into a missing dotted table with no matching attached DB throws BinderException
+    // rather than RuntimeException("No database named ...").
+    auto missingCopyErr =
+        execExpectError(*conn1, std::format("COPY `no_db.no_tbl` FROM '{}'", csvPath));
+    EXPECT_NE(missingCopyErr.find("Binder exception"), std::string::npos);
+    EXPECT_EQ(missingCopyErr.find("No database named"), std::string::npos);
+
+    // table_info on local dotted table resolves cleanly.
+    auto localInfo = exec(*conn1, "CALL table_info('a.b') RETURN name ORDER BY name");
+    ASSERT_EQ(localInfo->getNumTuples(), 2u);
+    EXPECT_EQ(localInfo->getNext()->getValue(0)->toString(), "id");
+    EXPECT_EQ(localInfo->getNext()->getValue(0)->toString(), "val");
+
+    // table_info on multi-dot attached table 'ext.b.c' resolves 'b.c', not 'b'.
+    exec(*conn1, "USE ext");
+    exec(*conn1, "CREATE NODE TABLE b (id INT64 PRIMARY KEY, wrong_col STRING)");
+    exec(*conn1, "CREATE NODE TABLE `b.c` (id INT64 PRIMARY KEY, right_col STRING)");
+    exec(*conn1, "USE main");
+    auto multiDotInfo = exec(*conn1, "CALL table_info('ext.b.c') RETURN name ORDER BY name");
+    ASSERT_EQ(multiDotInfo->getNumTuples(), 2u);
+    EXPECT_EQ(multiDotInfo->getNext()->getValue(0)->toString(), "id");
+    EXPECT_EQ(multiDotInfo->getNext()->getValue(0)->toString(), "right_col");
+
+    // table_info on nonexistent dotted name with unattached prefix throws CatalogException.
+    auto missingErr = execExpectError(*conn1, "CALL table_info('unknown_prefix.tbl') RETURN *");
+    EXPECT_NE(missingErr.find("Catalog exception"), std::string::npos);
+    EXPECT_NE(missingErr.find("unknown_prefix.tbl does not exist in catalog."), std::string::npos);
+}
+
 } // namespace testing
 } // namespace lbug

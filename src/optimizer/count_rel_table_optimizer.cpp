@@ -1282,9 +1282,12 @@ std::shared_ptr<LogicalOperator> CountRelTableOptimizer::visitAggregateReplace(
     return projection;
 }
 
-// The count-chain fast paths iterate the committed node-group grid of native node tables and
-// read the CSR of native rel tables. Arrow-backed and icebug-disk tables have neither, so they
-// must be left to the regular plan.
+// The count-chain, degree-table, and reachable-count fast paths iterate the committed node-group
+// grid of native node tables and read the CSR of native rel tables exclusively through the main
+// StorageManager::Get(*clientContext). Arrow-backed, icebug-disk, and all attached database
+// tables (including ATTACHED_LBUG_DB_TYPE, whose tables live in a separate StorageManager) must
+// therefore be excluded here; only single-hop LogicalCountRelTable (visitAggregateReplace) routes
+// ATTACHED_LBUG_DB_TYPE via dbName.
 static bool isNativeRelGroupEntry(const RelGroupCatalogEntry* entry) {
     return entry->getStorage().empty() && entry->getStorageFormat() == StorageFormat::NONE &&
            (entry->getOwningCatalog() == nullptr ||
