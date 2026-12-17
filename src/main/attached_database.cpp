@@ -13,10 +13,48 @@
 namespace lbug {
 namespace main {
 
+AttachedDatabase::AttachedDatabase(std::string dbName, std::string dbType,
+    std::unique_ptr<extension::CatalogExtension> catalog)
+    : dbName{std::move(dbName)}, dbType{std::move(dbType)}, catalog{std::move(catalog)},
+      readOnly{true} {
+    if (this->catalog != nullptr) {
+        this->catalog->setAttachedDatabase(this);
+    }
+}
+
+AttachedDatabase::AttachedDatabase(std::string dbName, std::string dbType,
+    std::unique_ptr<catalog::Catalog> catalog,
+    std::unique_ptr<transaction::StorageTransactionManager> storageTransactionManager,
+    bool readOnly)
+    : dbName{std::move(dbName)}, dbType{std::move(dbType)}, catalog{std::move(catalog)},
+      storageTransactionManager{std::move(storageTransactionManager)}, readOnly{readOnly} {
+    if (this->catalog != nullptr) {
+        this->catalog->setAttachedDatabase(this);
+    }
+}
+
+AttachedDatabase::AttachedDatabase(std::string dbName, std::string dbType, bool readOnly)
+    : dbName{std::move(dbName)}, dbType{std::move(dbType)}, readOnly{readOnly} {}
+
+AttachedDatabase::~AttachedDatabase() {
+    // Destroy transaction manager before catalog so any teardown code in the transaction
+    // manager can still safely reference the catalog (mirrors DuckDB's AttachedDatabase::Cleanup).
+    storageTransactionManager.reset();
+    catalog.reset();
+}
+
+void AttachedDatabase::setCatalog(std::unique_ptr<catalog::Catalog> catalog_) {
+    catalog = std::move(catalog_);
+    if (catalog != nullptr) {
+        catalog->setAttachedDatabase(this);
+    }
+}
+
 void AttachedDatabase::invalidateCache() {
     if (dbType != common::ATTACHED_LBUG_DB_TYPE) {
-        auto catalogExtension = catalog->ptrCast<extension::CatalogExtension>();
-        catalogExtension->invalidateCache();
+        if (auto* catalogExtension = dynamic_cast<extension::CatalogExtension*>(catalog.get())) {
+            catalogExtension->invalidateCache();
+        }
     }
 }
 
@@ -64,6 +102,7 @@ AttachedLbugDatabase::AttachedLbugDatabase(std::string dbPath, std::string dbNam
             std::format("Cannot attach a remote Lbug database due to invalid path: {}.", path));
     }
     catalog = std::make_unique<catalog::Catalog>();
+    catalog->setAttachedDatabase(this);
     validateEmptyWAL(path, clientContext);
     storageManager = std::make_unique<storage::StorageManager>(path,
         clientContext->getDBConfig()->readOnly, clientContext->getDBConfig()->enableChecksums,

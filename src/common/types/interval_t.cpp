@@ -7,10 +7,8 @@
 #include "common/string_utils.h"
 #include "common/types/cast_helpers.h"
 #include "common/types/int128_t.h"
+#include "common/types/temporal_arith.h"
 #include "common/types/timestamp_t.h"
-#include "function/arithmetic/add.h"
-#include "function/arithmetic/multiply.h"
-#include "function/arithmetic/subtract.h"
 #include "function/cast/functions/cast_from_string_functions.h"
 #include "function/cast/functions/cast_functions.h"
 #include "re2.h"
@@ -57,20 +55,10 @@ bool interval_t::operator>=(const interval_t& rhs) const {
 }
 
 interval_t interval_t::operator+(const interval_t& rhs) const {
-    interval_t result{};
-    try {
-        // NB: the checked Add overloads take non-const references, so operate
-        // on locals to avoid silently falling back to the raw template.
-        int32_t lMonths = months, rMonths = rhs.months;
-        int32_t lDays = days, rDays = rhs.days;
-        int64_t lMicros = micros, rMicros = rhs.micros;
-        function::Add::operation(lMonths, rMonths, result.months);
-        function::Add::operation(lDays, rDays, result.days);
-        function::Add::operation(lMicros, rMicros, result.micros);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Interval value is out of range"};
-    }
-    return result;
+    using temporal::Kind;
+    return interval_t{temporal::add(months, rhs.months, Kind::INTERVAL),
+        temporal::add(days, rhs.days, Kind::INTERVAL),
+        temporal::add(micros, rhs.micros, Kind::INTERVAL)};
 }
 
 timestamp_t interval_t::operator+(const timestamp_t& rhs) const {
@@ -82,19 +70,10 @@ date_t interval_t::operator+(const date_t& rhs) const {
 }
 
 interval_t interval_t::operator-(const interval_t& rhs) const {
-    interval_t result{};
-    try {
-        // NB: see operator+ on why locals are required here.
-        int32_t lMonths = months, rMonths = rhs.months;
-        int32_t lDays = days, rDays = rhs.days;
-        int64_t lMicros = micros, rMicros = rhs.micros;
-        function::Subtract::operation(lMonths, rMonths, result.months);
-        function::Subtract::operation(lDays, rDays, result.days);
-        function::Subtract::operation(lMicros, rMicros, result.micros);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Interval value is out of range"};
-    }
-    return result;
+    using temporal::Kind;
+    return interval_t{temporal::sub(months, rhs.months, Kind::INTERVAL),
+        temporal::sub(days, rhs.days, Kind::INTERVAL),
+        temporal::sub(micros, rhs.micros, Kind::INTERVAL)};
 }
 
 interval_t interval_t::operator/(const int64_t& rhs) const {
@@ -122,15 +101,11 @@ interval_t interval_t::operator/(const int64_t& rhs) const {
     int128_t microsQuotient128 = microsTotal / int128_t(rhs);
     int64_t microsQuotient = 0;
     if (!Int128_t::tryCast(microsQuotient128, microsQuotient)) {
-        throw OverflowException{"Interval value is out of range"};
+        temporal::throwOutOfRange(temporal::Kind::INTERVAL);
     }
     int64_t monthsQuotient = (int64_t)months / rhs;
-    if (monthsQuotient > INT32_MAX || monthsQuotient < INT32_MIN || daysQuotient > INT32_MAX ||
-        daysQuotient < INT32_MIN) {
-        throw OverflowException{"Interval value is out of range"};
-    }
-    result.months = (int32_t)monthsQuotient;
-    result.days = (int32_t)daysQuotient;
+    result.months = temporal::narrow32(monthsQuotient, temporal::Kind::INTERVAL);
+    result.days = temporal::narrow32(daysQuotient, temporal::Kind::INTERVAL);
     result.micros = microsQuotient;
     return result;
 }
@@ -138,69 +113,44 @@ interval_t interval_t::operator/(const int64_t& rhs) const {
 void Interval::addition(interval_t& result, uint64_t number, std::string specifierStr) {
     // number is cast to int64_t below; values above INT64_MAX would wrap to
     // negative and silently subtract instead of throwing.
+    using temporal::Kind;
     if (number > static_cast<uint64_t>(INT64_MAX)) {
-        throw OverflowException{"Interval value is out of range"};
+        temporal::throwOutOfRange(Kind::INTERVAL);
     }
     StringUtils::toLower(specifierStr);
-    // All updates go through checked arithmetic so extreme inputs throw
-    // OverflowException instead of silently wrapping (see #1691, #1694).
-    auto addMonths = [&](int64_t amount) {
-        int64_t current = result.months;
-        int64_t updated = 0;
-        function::Add::operation(current, amount, updated);
-        if (updated > INT32_MAX || updated < INT32_MIN) {
-            throw OverflowException{"Interval value is out of range"};
-        }
-        result.months = (int32_t)updated;
+    auto amount = static_cast<int64_t>(number);
+    auto times = [&](int64_t unit) { return temporal::mul(amount, unit, Kind::INTERVAL); };
+    auto addMonths = [&](int64_t value) {
+        result.months = temporal::narrow32(
+            temporal::add<int64_t>(result.months, value, Kind::INTERVAL), Kind::INTERVAL);
     };
-    auto addDays = [&](int64_t amount) {
-        int64_t current = result.days;
-        int64_t updated = 0;
-        function::Add::operation(current, amount, updated);
-        if (updated > INT32_MAX || updated < INT32_MIN) {
-            throw OverflowException{"Interval value is out of range"};
-        }
-        result.days = (int32_t)updated;
+    auto addDays = [&](int64_t value) {
+        result.days = temporal::narrow32(temporal::add<int64_t>(result.days, value, Kind::INTERVAL),
+            Kind::INTERVAL);
     };
-    auto addMicros = [&](int64_t amount) {
-        int64_t current = result.micros;
-        function::Add::operation(current, amount, result.micros);
+    auto addMicros = [&](int64_t value) {
+        result.micros = temporal::add(result.micros, value, Kind::INTERVAL);
     };
-    try {
-        if (specifierStr == "year" || specifierStr == "years" || specifierStr == "y") {
-            int64_t product = 0;
-            function::Multiply::operation((int64_t)number, (int64_t)MONTHS_PER_YEAR, product);
-            addMonths(product);
-        } else if (specifierStr == "month" || specifierStr == "months" || specifierStr == "mon") {
-            addMonths((int64_t)number);
-        } else if (specifierStr == "day" || specifierStr == "days" || specifierStr == "d") {
-            addDays((int64_t)number);
-        } else if (specifierStr == "hour" || specifierStr == "hours" || specifierStr == "h") {
-            int64_t product = 0;
-            function::Multiply::operation((int64_t)number, MICROS_PER_HOUR, product);
-            addMicros(product);
-        } else if (specifierStr == "minute" || specifierStr == "minutes" || specifierStr == "m") {
-            int64_t product = 0;
-            function::Multiply::operation((int64_t)number, MICROS_PER_MINUTE, product);
-            addMicros(product);
-        } else if (specifierStr == "second" || specifierStr == "seconds" || specifierStr == "s") {
-            int64_t product = 0;
-            function::Multiply::operation((int64_t)number, MICROS_PER_SEC, product);
-            addMicros(product);
-        } else if (specifierStr == "millisecond" || specifierStr == "milliseconds" ||
-                   specifierStr == "ms" || specifierStr == "msec") {
-            int64_t product = 0;
-            function::Multiply::operation((int64_t)number, MICROS_PER_MSEC, product);
-            addMicros(product);
-        } else if (specifierStr == "microsecond" || specifierStr == "microseconds" ||
-                   specifierStr == "us") {
-            addMicros((int64_t)number);
-        } else {
-            throw ConversionException(
-                "Unrecognized interval specifier string: " + specifierStr + ".");
-        }
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Interval value is out of range"};
+    if (specifierStr == "year" || specifierStr == "years" || specifierStr == "y") {
+        addMonths(times(MONTHS_PER_YEAR));
+    } else if (specifierStr == "month" || specifierStr == "months" || specifierStr == "mon") {
+        addMonths(amount);
+    } else if (specifierStr == "day" || specifierStr == "days" || specifierStr == "d") {
+        addDays(amount);
+    } else if (specifierStr == "hour" || specifierStr == "hours" || specifierStr == "h") {
+        addMicros(times(MICROS_PER_HOUR));
+    } else if (specifierStr == "minute" || specifierStr == "minutes" || specifierStr == "m") {
+        addMicros(times(MICROS_PER_MINUTE));
+    } else if (specifierStr == "second" || specifierStr == "seconds" || specifierStr == "s") {
+        addMicros(times(MICROS_PER_SEC));
+    } else if (specifierStr == "millisecond" || specifierStr == "milliseconds" ||
+               specifierStr == "ms" || specifierStr == "msec") {
+        addMicros(times(MICROS_PER_MSEC));
+    } else if (specifierStr == "microsecond" || specifierStr == "microseconds" ||
+               specifierStr == "us") {
+        addMicros(amount);
+    } else {
+        throw ConversionException("Unrecognized interval specifier string: " + specifierStr + ".");
     }
 }
 
@@ -229,28 +179,18 @@ T intervalTryCastInteger(int64_t input) {
 
 template<class T>
 void intervalTryAddition(T& target, int64_t input, int64_t multiplier, int64_t fraction = 0) {
-    int64_t addition = 0;
-    try {
-        function::Multiply::operation(input, multiplier, addition);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Interval value is out of range"};
-    }
+    int64_t addition = temporal::mul(input, multiplier, temporal::Kind::INTERVAL);
     T additionBase = intervalTryCastInteger<T>(addition);
-    try {
-        function::Add::operation(target, additionBase, target);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Interval value is out of range"};
-    }
+    target = temporal::add(target, additionBase, temporal::Kind::INTERVAL);
     if (fraction) {
-        //	Add in (fraction * multiplier) / MICROS_PER_SEC
-        //	This is always in range
+        // fraction < MICROS_PER_SEC and multiplier <= MICROS_PER_DAY, so the product fits.
         addition = (fraction * multiplier) / Interval::MICROS_PER_SEC;
         additionBase = intervalTryCastInteger<T>(addition);
-        try {
-            function::Add::operation(target, additionBase, target);
-        } catch (const OverflowException& e) {
+        T sum{};
+        if (!function::AddInPlace::operation(target, additionBase, sum)) {
             throw OverflowException{"Interval fraction is out of range"};
         }
+        target = sum;
     }
 }
 
@@ -329,7 +269,7 @@ interval_parse_time: {
         throw ConversionException("Error occurred during parsing time. Given: \"" +
                                   std::string(str + startPos, len - startPos) + "\".");
     }
-    result.micros += time.micros;
+    result.micros = temporal::add(result.micros, time.micros, temporal::Kind::INTERVAL);
     foundAny = true;
     goto end_of_string;
 }
@@ -413,7 +353,7 @@ interval_parse_identifier:
         break;
     case DatePartSpecifier::MICROSECOND:
         // Round the fraction
-        number += (fraction * 2) / MICROS_PER_SEC;
+        number = temporal::add(number, (fraction * 2) / MICROS_PER_SEC, temporal::Kind::INTERVAL);
         intervalTryAddition<int64_t>(result.micros, number, 1);
         break;
     default:
@@ -437,6 +377,11 @@ std::string Interval::toString(interval_t interval) {
     return std::string(buffer, length);
 }
 
+int128_t Interval::totalMicros(interval_t interval) {
+    return int128_t(interval.months) * int128_t(MICROS_PER_MONTH) +
+           int128_t(interval.days) * int128_t(MICROS_PER_DAY) + int128_t(interval.micros);
+}
+
 // helper function of interval comparison: canonicalize to a unique
 // (months, days, micros) triple with all non-zero components sharing the sign
 // of the total, so that equality/ordering/hashing agree (a month counts as 30
@@ -446,9 +391,7 @@ std::string Interval::toString(interval_t interval) {
 // Canonicalizing via the total micros value fixes both gaps.
 void Interval::normalizeIntervalEntries(interval_t input, int64_t& months, int64_t& days,
     int64_t& micros) {
-    int128_t total = int128_t(input.months) * int128_t(Interval::MICROS_PER_MONTH) +
-                     int128_t(input.days) * int128_t(Interval::MICROS_PER_DAY) +
-                     int128_t(input.micros);
+    int128_t total = totalMicros(input);
     int128_t months128 = total / int128_t(Interval::MICROS_PER_MONTH);
     int128_t rem = total % int128_t(Interval::MICROS_PER_MONTH);
     int128_t days128 = rem / int128_t(Interval::MICROS_PER_DAY);
@@ -531,7 +474,7 @@ void Interval::tryGetDatePartSpecifier(std::string specifier, DatePartSpecifier&
     }
 }
 
-int32_t Interval::getIntervalPart(DatePartSpecifier specifier, interval_t interval) {
+int64_t Interval::getIntervalPart(DatePartSpecifier specifier, interval_t interval) {
     switch (specifier) {
     case DatePartSpecifier::YEAR:
         return interval.months / Interval::MONTHS_PER_YEAR;
@@ -567,15 +510,35 @@ int32_t Interval::getIntervalPart(DatePartSpecifier specifier, interval_t interv
     }
 }
 
+interval_t Interval::negate(interval_t interval) {
+    using temporal::Kind;
+    return interval_t{temporal::neg(interval.months, Kind::INTERVAL),
+        temporal::neg(interval.days, Kind::INTERVAL),
+        temporal::neg(interval.micros, Kind::INTERVAL)};
+}
+
 int64_t Interval::getMicro(const interval_t& val) {
     int64_t years = val.months / MONTHS_PER_YEAR;
     int64_t months = val.months % MONTHS_PER_YEAR;
-    return val.micros + years * DAYS_PER_YEAR * MICROS_PER_DAY +
-           months * DAYS_PER_MONTH * MICROS_PER_DAY + val.days * MICROS_PER_DAY;
+    int64_t days = years * DAYS_PER_YEAR + months * DAYS_PER_MONTH + val.days;
+    int64_t microsPerDay = MICROS_PER_DAY;
+    int64_t micros = val.micros;
+    int64_t dayMicros = 0;
+    int64_t result = 0;
+    if (function::TryMultiply::operation(days, microsPerDay, dayMicros) &&
+        function::AddInPlace::operation(dayMicros, micros, result)) {
+        return result;
+    }
+    // The day part alone can overflow while the total, with negative micros, still fits.
+    int128_t total = int128_t(days) * int128_t(MICROS_PER_DAY) + int128_t(val.micros);
+    if (!Int128_t::tryCast(total, result)) {
+        temporal::throwOutOfRange(temporal::Kind::INTERVAL);
+    }
+    return result;
 }
 
 int64_t Interval::getNanoseconds(const interval_t& val) {
-    return getMicro(val) * NANOS_PER_MICRO;
+    return temporal::mul(getMicro(val), NANOS_PER_MICRO, temporal::Kind::INTERVAL);
 }
 
 const regex::RE2& Interval::regexPattern1() {

@@ -30,12 +30,12 @@ void ProcessorTask::narrowToSingleMorselSource() {
     while (!op->isSource()) {
         op = op->getChild(0);
     }
-    if (op->getOperatorType() == PhysicalOperatorType::SCAN_NODE_TABLE) {
+    if (auto* scanNode = dynamic_cast<ScanNodeTable*>(op)) {
         // The scan counts its morsels when its shared state is set up. No thread runs this task
         // yet, so the state is set up here instead of by the first run().
         sink->initGlobalState(executionContext);
         sharedStateInitialized = true;
-        if (op->ptrCast<ScanNodeTable>()->getNumMorsels() <= 1) {
+        if (scanNode->getNumMorsels() <= 1) {
             setSingleThreadedTask();
         }
         return;

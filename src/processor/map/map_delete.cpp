@@ -3,6 +3,7 @@
 #include "binder/expression/rel_expression.h"
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
+#include "main/attached_database.h"
 #include "planner/operator/persistent/logical_delete.h"
 #include "processor/operator/persistent/delete.h"
 #include "processor/plan_mapper.h"
@@ -61,6 +62,15 @@ std::unique_ptr<NodeDeleteExecutor> PlanMapper::getNodeDeleteExecutor(
 
 std::unique_ptr<PhysicalOperator> PlanMapper::mapDelete(const LogicalOperator* logicalOperator) {
     auto delete_ = logicalOperator->constPtrCast<LogicalDelete>();
+    for (const auto& info : delete_->getInfos()) {
+        if (auto* extAttachedDB =
+                tryGetExtensionAttachedDB(info.pattern->constCast<NodeOrRelExpression>());
+            extAttachedDB != nullptr) {
+            auto prevOperator = mapOperator(logicalOperator->getChild(0).get());
+            return extAttachedDB->getCatalog()->planDelete(*this, *delete_,
+                std::move(prevOperator));
+        }
+    }
     switch (delete_->getTableType()) {
     case TableType::NODE: {
         return mapDeleteNode(logicalOperator);

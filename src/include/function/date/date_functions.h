@@ -144,10 +144,7 @@ struct Least {
 };
 
 struct MakeDate {
-    static inline void operation(int64_t& year, int64_t& month, int64_t& day,
-        common::date_t& result) {
-        result = common::Date::fromDate(year, month, day);
-    }
+    static void operation(int64_t& year, int64_t& month, int64_t& day, common::date_t& result);
 };
 
 struct CurrentDate {

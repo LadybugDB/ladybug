@@ -144,6 +144,12 @@ make extension-lcov-build
 make extension-lcov
 ```
 
+## Writable Storage Extensions
+
+For building storage extensions with an extension-owned catalog, transaction manager, DDL, scans,
+and DML (`CREATE`, `SET`, `DELETE`, `MERGE`, `COPY FROM`), see
+[writable_storage_extensions.md](writable_storage_extensions.md).
+
 ## Clean Extension Builds
 
 ```bash

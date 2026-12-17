@@ -290,6 +290,9 @@ OperatorSemantics analyzeOperator(const LogicalOperator& op) {
         sem.filterAction = (!optional && !acc.hasMark()) ?
                                FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE :
                                FilterPushDownAction::STOP;
+        sem.boolFoldingAction = (!optional && !acc.hasMark()) ?
+                                    BoolFoldingAction::PRESERVE_FACTS_ONLY :
+                                    BoolFoldingAction::STOP;
         return sem;
     }
     case DynamicSemanticsKind::ORDER_BY: {
@@ -310,6 +313,8 @@ OperatorSemantics analyzeOperator(const LogicalOperator& op) {
         const auto& agg = op.constCast<LogicalAggregate>();
         sem.filterAction =
             agg.hasKeys() ? FilterPushDownAction::SPLIT_ON_GROUP_KEYS : FilterPushDownAction::STOP;
+        sem.boolFoldingAction =
+            agg.hasKeys() ? BoolFoldingAction::PASS_THROUGH_CHILD_0 : BoolFoldingAction::STOP;
         return sem;
     }
     case DynamicSemanticsKind::TABLE_FUNCTION_CALL: {

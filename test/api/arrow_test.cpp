@@ -1,5 +1,6 @@
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "api_test/api_test.h"
@@ -8,6 +9,7 @@
 #include "common/arrow/arrow_row_batch.h"
 #include "common/arrow/arrow_schema_metadata.h"
 #include "common/exception/runtime.h"
+#include "common/types/interval_t.h"
 #include "common/types/types.h"
 #include "common/vector/value_vector.h"
 #include "main/query_result/arrow_query_result.h"
@@ -482,6 +484,35 @@ TEST(ArrowConverterTest, scansIntegerBackedSnowflakeDecimalMetadataIntoDecimalSt
     schema.release(&schema);
 }
 
+// Arrow durations in seconds and milliseconds are scaled up to INTERVAL microseconds.
+TEST(ArrowConverterTest, durationImportRejectsOverflow) {
+    for (auto [format, scale] :
+        {std::pair{"tDs", Interval::MICROS_PER_SEC}, std::pair{"tDm", Interval::MICROS_PER_MSEC}}) {
+        ArrowSchema schema{};
+        createSchema<int64_t>(&schema, "duration");
+        schema.format = format;
+        const int64_t max = INT64_MAX / scale;
+        ArrowArray array{};
+        createInt64Array(&array, {max, -max});
+        ValueVector outputVector{LogicalType::INTERVAL()};
+        ArrowConverter::fromArrowArray(&schema, &array, outputVector);
+        ASSERT_EQ(outputVector.getValue<interval_t>(0).micros, max * scale);
+        ASSERT_EQ(outputVector.getValue<interval_t>(1).micros, -max * scale);
+        array.release(&array);
+        for (auto value : {max + 1, -max - 1}) {
+            createInt64Array(&array, {value});
+            try {
+                ArrowConverter::fromArrowArray(&schema, &array, outputVector);
+                FAIL() << format << " " << value;
+            } catch (const Exception& e) {
+                ASSERT_STREQ(e.what(), "Overflow exception: Interval value is out of range");
+            }
+            array.release(&array);
+        }
+        schema.release(&schema);
+    }
+}
+
 TEST_F(ArrowTest, resultToArrow) {
     auto query = "MATCH (a:person) WHERE a.fName = 'Bob' RETURN a.fName";
     auto result = conn->query(query);
@@ -646,6 +677,24 @@ TEST_F(ArrowTest, nullUuidKeepsOffsetsWithFallbackExtensionTypes) {
             "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a13");
     }
     array.release(&array);
+}
+
+// INTERVAL is exported as an int64 microsecond duration.
+TEST_F(ArrowTest, intervalExportRejectsOverflow) {
+    auto result = conn->query("RETURN to_days(106751991) + to_microseconds(14454775807)");
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    auto array = result->getNextArrowChunk(1);
+    ASSERT_EQ(static_cast<const int64_t*>(array->children[0]->buffers[1])[0], INT64_MAX);
+    array->release(array.get());
+
+    result = conn->query("RETURN to_days(106751992)");
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    try {
+        result->getNextArrowChunk(1);
+        FAIL();
+    } catch (const Exception& e) {
+        ASSERT_STREQ(e.what(), "Overflow exception: Interval value is out of range");
+    }
 }
 
 TEST_F(ArrowTest, getArrowSchema) {

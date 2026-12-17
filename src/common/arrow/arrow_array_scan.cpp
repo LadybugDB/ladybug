@@ -3,6 +3,7 @@
 #include "common/exception/runtime.h"
 #include "common/types/int128_t.h"
 #include "common/types/interval_t.h"
+#include "common/types/temporal_arith.h"
 #include "common/types/types.h"
 #include "common/vector/value_vector.h"
 #include "function/cast/functions/cast_decimal.h"
@@ -154,9 +155,8 @@ static void scanArrowArrayDurationScaledUp(const ArrowArray* array, ValueVector&
 
     rowIter(outputVector, count, [&](auto i) {
         if (!mask->isNull(i)) {
-            auto curValue = arrayBuffer[i];
-            outputVector.setValue<interval_t>(i + dstOffset,
-                interval_t(0, 0, curValue * scaleFactor));
+            auto micros = temporal::mul(arrayBuffer[i], scaleFactor, temporal::Kind::INTERVAL);
+            outputVector.setValue<interval_t>(i + dstOffset, interval_t(0, 0, micros));
         }
     });
 }
@@ -717,7 +717,6 @@ void ArrowConverter::fromArrowArray(const ArrowSchema* schema, const ArrowArray*
             // DURATION (LBUG INTERVAL)
             switch (arrowType[2]) {
             case 's':
-                // consider implement overflow checking here?
                 return scanArrowArrayDurationScaledUp(array, outputVector, mask, 1000000, srcOffset,
                     dstOffset, count);
             case 'm':

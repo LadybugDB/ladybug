@@ -1,5 +1,6 @@
 add_lbug_test(types_test
         alp_encode_test.cpp
+        checked_arithmetic_test.cpp
         hash_test.cpp
         int128_test.cpp
         uint128_test.cpp
@@ -13,6 +14,7 @@ add_lbug_test(types_test
         null_mask_test.cpp
         value_vector_test.cpp
         string_test.cpp
+        temporal_arith_test.cpp
         time_test.cpp
         timestamp_test.cpp
         vfs_test.cpp

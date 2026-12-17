@@ -1,0 +1,24 @@
+-DATASET CSV empty
+
+--
+
+-CASE RegexpExtractNoMatchAfterJoin
+-LOG A row the pattern does not match returns the empty string, not an earlier row's capture
+-STATEMENT CREATE NODE TABLE Doc(id INT64 PRIMARY KEY, s STRING);
+---- ok
+-STATEMENT CREATE NODE TABLE Tag(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE HAS(FROM Doc TO Tag);
+---- ok
+-STATEMENT CREATE (:Doc {id: 0, s: 'ref X-0'})-[:HAS]->(:Tag {id: 0});
+---- ok
+-STATEMENT CREATE (:Doc {id: 1, s: 'no ref'})-[:HAS]->(:Tag {id: 1});
+---- ok
+-STATEMENT MATCH (d:Doc)-[:HAS]->(t:Tag) RETURN d.id, regexp_matches(d.s, '[A-Z]-[0-9]+'), regexp_extract(d.s, '([A-Z]-[0-9]+)', 1);
+---- 2
+0|True|X-0
+1|False|
+-STATEMENT MATCH (d:Doc)-[:HAS]->(t:Tag) RETURN d.id, regexp_extract(d.s, '[A-Z]-[0-9]+');
+---- 2
+0|X-0
+1|

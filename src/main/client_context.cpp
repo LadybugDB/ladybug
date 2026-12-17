@@ -4,7 +4,11 @@
 #include <cstdlib>
 
 #include "binder/binder.h"
+#include "binder/expression/node_rel_expression.h"
 #include "binder/expression/parameter_expression.h"
+#include "binder/expression/rel_expression.h"
+#include "catalog/catalog.h"
+#include "catalog/catalog_entry/table_catalog_entry.h"
 #include "common/exception/checkpoint.h"
 #include "common/exception/connection.h"
 #include "common/exception/runtime.h"
@@ -24,6 +28,16 @@
 #include "parser/parser.h"
 #include "parser/visitor/standalone_call_rewriter.h"
 #include "parser/visitor/statement_read_write_analyzer.h"
+#include "planner/operator/ddl/logical_alter.h"
+#include "planner/operator/ddl/logical_create_table.h"
+#include "planner/operator/ddl/logical_drop.h"
+#include "planner/operator/extend/logical_extend.h"
+#include "planner/operator/persistent/logical_copy_from.h"
+#include "planner/operator/persistent/logical_delete.h"
+#include "planner/operator/persistent/logical_insert.h"
+#include "planner/operator/persistent/logical_merge.h"
+#include "planner/operator/persistent/logical_set.h"
+#include "planner/operator/scan/logical_scan_node_table.h"
 #include "planner/planner.h"
 #include "processor/operator/sink.h"
 #include "processor/plan_mapper.h"
@@ -434,7 +448,8 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
     auto* activeTransaction = transactionContext->getActiveTransaction();
     const auto currentPlanVersion = localDatabase->getGlobalCatalogPlanVersion();
     const bool planStale =
-        cachedStatement->needsRebind || cachedStatement->planVersion != currentPlanVersion ||
+        cachedStatement->needsRebind || cachedStatement->usesAttachedDatabase ||
+        cachedStatement->planVersion != currentPlanVersion ||
         cachedStatement->activeGraphName != getActiveGraphIdentity() ||
         cachedStatement->activeAttachedDBName != getActiveAttachedDBIdentity() ||
         cachedStatement->hasUncommittedCatalogChanges ||
@@ -473,6 +488,10 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
         cachedStatement->activeAttachedDBName = std::move(newCachedStatement->activeAttachedDBName);
         cachedStatement->hasUncommittedCatalogChanges =
             newCachedStatement->hasUncommittedCatalogChanges;
+        cachedStatement->usesAttachedDatabase = newCachedStatement->usesAttachedDatabase;
+        cachedStatement->modifiesNativeDatabase = newCachedStatement->modifiesNativeDatabase;
+        cachedStatement->modifiedAttachedDatabases =
+            std::move(newCachedStatement->modifiedAttachedDatabases);
         cachedStatement->needsRebind = false;
         cachedStatement->physicalPlanCache.reset();
         cachedStatement->sinkResultSetDescriptors.clear();
@@ -605,6 +624,177 @@ bool hasBakedParameters(
         [](const auto& param) { return param->wasBakedIntoPlan(); });
 }
 
+void recordPatternWrite(const binder::NodeOrRelExpression& pattern,
+    transaction::DatabaseModificationType modType, CachedPreparedStatement& cached) {
+    if (pattern.isEmpty()) {
+        return;
+    }
+    for (auto* entry : pattern.getEntries()) {
+        auto dbName = pattern.getDbName(entry);
+        if (dbName.empty() && entry->getOwningCatalog() != nullptr &&
+            entry->getOwningCatalog()->getAttachedDatabase() != nullptr) {
+            dbName = entry->getOwningCatalog()->getAttachedDatabase()->getDBName();
+        }
+        if (!dbName.empty()) {
+            cached.usesAttachedDatabase = true;
+            cached.modifiedAttachedDatabases.emplace_back(std::move(dbName), modType);
+        } else {
+            cached.modifiesNativeDatabase = true;
+        }
+    }
+}
+
+// WIN32 defines DELETE as a macro (0x00010000L) in winnt.h, which would break
+// references to DELETE enumerators below. Push/pop to keep the fix local.
+#pragma push_macro("DELETE")
+#undef DELETE
+
+void collectDatabaseModifications(const planner::LogicalOperator* op,
+    CachedPreparedStatement& cached) {
+    if (op == nullptr) {
+        return;
+    }
+    switch (op->getOperatorType()) {
+    case LogicalOperatorType::SCAN_NODE_TABLE: {
+        auto& scan = op->constCast<LogicalScanNodeTable>();
+        if (!scan.getTableDBMap().empty()) {
+            cached.usesAttachedDatabase = true;
+        }
+    } break;
+    case LogicalOperatorType::EXTEND:
+    case LogicalOperatorType::PACKED_EXTEND: {
+        auto& extend = op->constCast<LogicalExtend>();
+        if (auto rel = extend.getRel(); rel != nullptr) {
+            for (auto* entry : rel->getEntries()) {
+                if (!rel->getDbName(entry).empty()) {
+                    cached.usesAttachedDatabase = true;
+                    break;
+                }
+            }
+        }
+    } break;
+    case LogicalOperatorType::CREATE_TABLE: {
+        auto& createTable = op->constCast<LogicalCreateTable>();
+        if (!createTable.getInfo()->dbName.empty()) {
+            cached.usesAttachedDatabase = true;
+            cached.modifiedAttachedDatabases.emplace_back(createTable.getInfo()->dbName,
+                DatabaseModificationType::CREATE_TABLE);
+        } else {
+            cached.modifiesNativeDatabase = true;
+        }
+    } break;
+    case LogicalOperatorType::DROP: {
+        auto& drop = op->constCast<LogicalDrop>();
+        if (drop.getDropInfo().dropType == DropType::TABLE && !drop.getDropInfo().dbName.empty()) {
+            cached.usesAttachedDatabase = true;
+            cached.modifiedAttachedDatabases.emplace_back(drop.getDropInfo().dbName,
+                DatabaseModificationType::DROP_TABLE);
+        } else {
+            cached.modifiesNativeDatabase = true;
+        }
+    } break;
+    case LogicalOperatorType::ALTER: {
+        auto& alter = op->constCast<LogicalAlter>();
+        if (!alter.getInfo()->dbName.empty()) {
+            cached.usesAttachedDatabase = true;
+            cached.modifiedAttachedDatabases.emplace_back(alter.getInfo()->dbName,
+                DatabaseModificationType::ALTER_TABLE);
+        } else {
+            cached.modifiesNativeDatabase = true;
+        }
+    } break;
+    case LogicalOperatorType::COPY_FROM: {
+        auto& copyFrom = op->constCast<LogicalCopyFrom>();
+        if (!copyFrom.getInfo()->dbName.empty()) {
+            cached.usesAttachedDatabase = true;
+            cached.modifiedAttachedDatabases.emplace_back(copyFrom.getInfo()->dbName,
+                DatabaseModificationType::COPY_FROM);
+        } else {
+            cached.modifiesNativeDatabase = true;
+        }
+    } break;
+    case LogicalOperatorType::INSERT: {
+        auto& insert = op->constCast<LogicalInsert>();
+        for (const auto& info : insert.getInfos()) {
+            recordPatternWrite(info.pattern->constCast<NodeOrRelExpression>(),
+                DatabaseModificationType::INSERT, cached);
+        }
+    } break;
+    case LogicalOperatorType::SET_PROPERTY: {
+        auto& setProp = op->constCast<LogicalSetProperty>();
+        for (const auto& info : setProp.getInfos()) {
+            recordPatternWrite(info.pattern->constCast<NodeOrRelExpression>(),
+                DatabaseModificationType::UPDATE, cached);
+        }
+    } break;
+    case LogicalOperatorType::DELETE: {
+        auto& del = op->constCast<LogicalDelete>();
+        for (const auto& info : del.getInfos()) {
+            recordPatternWrite(info.pattern->constCast<NodeOrRelExpression>(),
+                DatabaseModificationType::DELETE, cached);
+        }
+    } break;
+    case LogicalOperatorType::MERGE: {
+        auto& merge = op->constCast<LogicalMerge>();
+        for (const auto& info : merge.getInsertNodeInfos()) {
+            recordPatternWrite(info.pattern->constCast<NodeOrRelExpression>(),
+                DatabaseModificationType::MERGE, cached);
+        }
+        for (const auto& info : merge.getInsertRelInfos()) {
+            recordPatternWrite(info.pattern->constCast<NodeOrRelExpression>(),
+                DatabaseModificationType::MERGE, cached);
+        }
+        for (const auto& info : merge.getOnCreateSetNodeInfos()) {
+            recordPatternWrite(info.pattern->constCast<NodeOrRelExpression>(),
+                DatabaseModificationType::MERGE, cached);
+        }
+        for (const auto& info : merge.getOnCreateSetRelInfos()) {
+            recordPatternWrite(info.pattern->constCast<NodeOrRelExpression>(),
+                DatabaseModificationType::MERGE, cached);
+        }
+        for (const auto& info : merge.getOnMatchSetNodeInfos()) {
+            recordPatternWrite(info.pattern->constCast<NodeOrRelExpression>(),
+                DatabaseModificationType::MERGE, cached);
+        }
+        for (const auto& info : merge.getOnMatchSetRelInfos()) {
+            recordPatternWrite(info.pattern->constCast<NodeOrRelExpression>(),
+                DatabaseModificationType::MERGE, cached);
+        }
+    } break;
+    case LogicalOperatorType::CREATE_INDEX:
+    case LogicalOperatorType::CREATE_CONSTRAINT:
+    case LogicalOperatorType::DROP_CONSTRAINT:
+    case LogicalOperatorType::CREATE_SEQUENCE:
+    case LogicalOperatorType::CREATE_TYPE:
+    case LogicalOperatorType::CREATE_MACRO:
+    case LogicalOperatorType::CREATE_GRAPH:
+    case LogicalOperatorType::IMPORT_DATABASE: {
+        cached.modifiesNativeDatabase = true;
+    } break;
+    default:
+        break;
+    }
+    for (auto i = 0u; i < op->getNumChildren(); ++i) {
+        collectDatabaseModifications(op->getChild(i).get(), cached);
+    }
+}
+
+#pragma pop_macro("DELETE")
+
+void registerStatementDatabaseModifications(ClientContext& context,
+    TransactionContext& transactionContext, const CachedPreparedStatement& cached) {
+    if (cached.modifiesNativeDatabase) {
+        transactionContext.registerNativeDatabaseModify();
+    }
+    if (!cached.modifiedAttachedDatabases.empty()) {
+        auto* dbManager = DatabaseManager::Get(context);
+        for (const auto& [dbName, modType] : cached.modifiedAttachedDatabases) {
+            auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+            transactionContext.registerAttachedDatabaseModify(*attachedDB, modType);
+        }
+    }
+}
+
 } // namespace
 
 ClientContext::PrepareResult ClientContext::prepareNoLock(
@@ -643,6 +833,8 @@ ClientContext::PrepareResult ClientContext::prepareNoLock(
                 auto bestPlan = planner.planStatement(*boundStatement);
                 optimizer::Optimizer::optimize(&bestPlan, this, planner.getCardinalityEstimator());
                 cachedStatement->logicalPlan = std::make_unique<LogicalPlan>(std::move(bestPlan));
+                collectDatabaseModifications(cachedStatement->logicalPlan->getLastOperator().get(),
+                    *cachedStatement);
                 cachedStatement->boundParameters = expressionBinder->getBoundParameters();
                 cachedStatement->hasBakedParameters =
                     hasBakedParameters(cachedStatement->boundParameters);
@@ -857,10 +1049,15 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
                 // SKIP/LIMIT frozen to uint64_t) are additionally kept off the fast path: a
                 // cached plan would serve the first execution's frozen values
                 // (https://github.com/LadybugDB/ladybug/issues/985).
+                if (!isTransactionStatement) {
+                    registerStatementDatabaseModifications(*this, *transactionContext,
+                        *cachedStatement);
+                }
                 const bool cachedPlanAllowed = cachePhysicalPlan &&
                                                isCachedPlanAllowedFor(*preparedStatement) &&
                                                !cachedStatement->hasBakedParameters &&
-                                               !cachedStatement->hasUncommittedCatalogChanges;
+                                               !cachedStatement->hasUncommittedCatalogChanges &&
+                                               !cachedStatement->usesAttachedDatabase;
                 if (cachedPlanAllowed && cachedStatement->physicalPlanCache) {
                     // Fast path: reuse a pooled plan when available, else clone the cached
                     // operator tree template. Avoids the PlanMapper::mapOperator recursion
@@ -904,7 +1101,7 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
                         executionContext.get());
                 } else {
                     if (preparedStatement->getStatementType() == StatementType::COPY_FROM &&
-                        getDBConfig()->autoCheckpoint) {
+                        cachedStatement->modifiesNativeDatabase && getDBConfig()->autoCheckpoint) {
                         // Note: We force checkpoint for COPY_FROM statement unless the user has
                         // disabled automatic checkpointing.
                         Transaction::Get(*this)->setForceCheckpoint();

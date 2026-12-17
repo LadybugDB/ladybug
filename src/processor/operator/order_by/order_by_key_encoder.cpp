@@ -103,12 +103,12 @@ void OrderByKeyEncoder::encodeFlatValue(const ValueVector& vector,
     const encode_function_t& encodeFunction, bool isAscOrder, bool swapBytes, uint8_t* resultPtr) {
     auto pos = vector.state->getSelVector()[0];
     if (vector.isNull(pos)) {
-        memset(resultPtr, UINT8_MAX, getEncodingSize(vector.dataType));
-    } else {
-        *resultPtr = 0;
-        encodeFunction(vector.getData() + pos * vector.getNumBytesPerValue(), resultPtr + 1,
-            swapBytes);
+        // All bits set, flipped in descending order.
+        memset(resultPtr, isAscOrder ? UINT8_MAX : 0, getEncodingSize(vector.dataType));
+        return;
     }
+    *resultPtr = 0;
+    encodeFunction(vector.getData() + pos * vector.getNumBytesPerValue(), resultPtr + 1, swapBytes);
     if (!isAscOrder) {
         auto encodingSize = getEncodingSize(vector.dataType);
         for (auto byte = 0u; byte < encodingSize; ++byte) {
@@ -391,15 +391,12 @@ void OrderByKeyEncoder::encodeData(timestamp_t data, uint8_t* resultPtr, bool sw
     encodeData(data.value, resultPtr, swapBytes);
 }
 
+// The key is the total length in micros (30-day months, as in normalizeIntervalEntries), so it
+// orders and ties like interval_t's comparison operators.
 template<>
 void OrderByKeyEncoder::encodeData(interval_t data, uint8_t* resultPtr, bool swapBytes) {
-    int64_t months = 0, days = 0, micros = 0;
-    Interval::normalizeIntervalEntries(data, months, days, micros);
-    encodeData((int32_t)months, resultPtr, swapBytes);
-    resultPtr += sizeof(data.months);
-    encodeData((int32_t)days, resultPtr, swapBytes);
-    resultPtr += sizeof(data.days);
-    encodeData(micros, resultPtr, swapBytes);
+    static_assert(sizeof(int128_t) == sizeof(interval_t));
+    encodeData(Interval::totalMicros(data), resultPtr, swapBytes);
 }
 
 template<>

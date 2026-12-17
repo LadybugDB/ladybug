@@ -87,13 +87,14 @@ struct BitmapSemiMask::Bits {
     void forEachMasked(uint64_t start, uint64_t end, FUNC func) const {
         end = std::min(end, NUM_OFFSETS);
         while (start < end) {
-            if (tables[tableIdx(start)].load(std::memory_order_acquire) == nullptr) {
+            const auto table = tables[tableIdx(start)].load(std::memory_order_acquire);
+            if (table == nullptr) {
                 start = (tableIdx(start) + 1) * TABLE_SIZE;
                 continue;
             }
             const auto chunkStart = start - start % CHUNK_SIZE;
             const auto chunkEnd = std::min(end, chunkStart + CHUNK_SIZE);
-            const auto chunk = getChunk(start);
+            const word_t* chunk = table[chunkIdxInTable(start)].load(std::memory_order_acquire);
             if (chunk != nullptr &&
                 !forEachMaskedInChunk(chunk, chunkStart, start, chunkEnd, func)) {
                 return;
@@ -156,7 +157,10 @@ void BitmapSemiMask::maskMany(std::span<const offset_t> nodeOffsets) {
             numNewlyMasked += (word.fetch_or(bit, std::memory_order_relaxed) & bit) == 0;
         }
     }
-    bits->numMasked.fetch_add(numNewlyMasked, std::memory_order_relaxed);
+    // Adding 0 would still take the counter's cache line from the other threads.
+    if (numNewlyMasked != 0) {
+        bits->numMasked.fetch_add(numNewlyMasked, std::memory_order_relaxed);
+    }
 }
 
 void BitmapSemiMask::maskRange(offset_t startNodeOffset, offset_t endNodeOffset) {
@@ -174,7 +178,10 @@ void BitmapSemiMask::maskRange(offset_t startNodeOffset, offset_t endNodeOffset)
             std::popcount(wordBits & ~word.fetch_or(wordBits, std::memory_order_relaxed));
         offset += numBits;
     }
-    bits->numMasked.fetch_add(numNewlyMasked, std::memory_order_relaxed);
+    // Adding 0 would still take the counter's cache line from the other threads.
+    if (numNewlyMasked != 0) {
+        bits->numMasked.fetch_add(numNewlyMasked, std::memory_order_relaxed);
+    }
     if (endNodeOffset > NUM_OFFSETS) {
         std::lock_guard lock{bits->overflowMtx};
         if (!bits->overflowRoaring) {

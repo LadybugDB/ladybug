@@ -23,6 +23,37 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapScanNodeTable(
     const LogicalOperator* logicalOperator) {
     auto transaction = transaction::Transaction::Get(*clientContext);
     auto& scan = logicalOperator->constCast<LogicalScanNodeTable>();
+    const auto tableIDs = scan.getTableIDs();
+    {
+        auto& dbMap = scan.getTableDBMap();
+        if (!tableIDs.empty() && !dbMap.empty()) {
+            auto* dbManager = main::DatabaseManager::Get(*clientContext);
+            main::AttachedDatabase* extAttachedDB = nullptr;
+            bool allSameExtDB = true;
+            for (const auto& tableID : tableIDs) {
+                auto it = dbMap.find(tableID);
+                if (it == dbMap.end() || it->second.empty()) {
+                    allSameExtDB = false;
+                    break;
+                }
+                auto* attachedDB = dbManager->getAttachedDatabase(it->second);
+                if (attachedDB == nullptr || !attachedDB->ownsCatalog() ||
+                    attachedDB->getDBType() == common::ATTACHED_LBUG_DB_TYPE) {
+                    allSameExtDB = false;
+                    break;
+                }
+                if (extAttachedDB == nullptr) {
+                    extAttachedDB = attachedDB;
+                } else if (extAttachedDB != attachedDB) {
+                    allSameExtDB = false;
+                    break;
+                }
+            }
+            if (allSameExtDB && extAttachedDB != nullptr) {
+                return extAttachedDB->getCatalog()->planScanNodeTable(*this, scan);
+            }
+        }
+    }
     const auto outSchema = scan.getSchema();
     auto nodeIDPos = getDataPos(*scan.getNodeID(), *outSchema);
     std::vector<DataPos> outVectorsPos;
@@ -30,7 +61,6 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapScanNodeTable(
         outVectorsPos.emplace_back(getDataPos(*expression, *outSchema));
     }
     auto scanInfo = ScanOpInfo(nodeIDPos, outVectorsPos);
-    const auto tableIDs = scan.getTableIDs();
     // Resolve (catalog, storage, entry) for each table ID once, with property-match
     // fallback when dbName is empty (handles ID overlap between databases).
     struct ResolvedTable {

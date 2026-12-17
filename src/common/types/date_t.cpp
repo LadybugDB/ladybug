@@ -2,13 +2,11 @@
 
 #include "common/assert.h"
 #include "common/exception/conversion.h"
-#include "common/exception/overflow.h"
 #include "common/string_utils.h"
 #include "common/types/cast_helpers.h"
+#include "common/types/temporal_arith.h"
 #include "common/types/timestamp_t.h"
-#include "function/arithmetic/add.h"
 #include "function/arithmetic/multiply.h"
-#include "function/arithmetic/subtract.h"
 #include "re2.h"
 #include <format>
 
@@ -20,21 +18,10 @@ date_t::date_t() : days{0} {}
 date_t::date_t(int32_t days_p) : days(days_p) {}
 
 namespace {
-// Valid dates are [Date::MIN_YEAR-01-01, Date::MAX_YEAR-12-31]. date_t can hold
-// a wider int32 range, but Date::convert DASSERTs on out-of-range inputs (and
-// aborts Debug builds when formatting). Guard arithmetic results so they
-// throw OverflowException instead of aborting later.
-inline int32_t dateMinDays() {
-    static const int32_t v = Date::fromDate(Date::MIN_YEAR, 1, 1).days;
-    return v;
-}
-inline int32_t dateMaxDays() {
-    static const int32_t v = Date::fromDate(Date::MAX_YEAR, 12, 31).days;
-    return v;
-}
+// date_t can hold a wider int32 range than [Date::MIN_DAYS, Date::MAX_DAYS].
 inline void validateDateDays(int32_t days) {
-    if (days < dateMinDays() || days > dateMaxDays()) {
-        throw OverflowException{"Date value is out of range"};
+    if (days < Date::MIN_DAYS || days > Date::MAX_DAYS) {
+        temporal::throwOutOfRange(temporal::Kind::DATE);
     }
 }
 } // namespace
@@ -84,53 +71,31 @@ date_t date_t::operator+(const interval_t& interval) const {
         try {
             maxDayInMonth = Date::monthDays(year, month);
         } catch (...) {
-            throw OverflowException{"Date value is out of range"};
+            temporal::throwOutOfRange(temporal::Kind::DATE);
         }
         day = day > maxDayInMonth ? maxDayInMonth : day;
         try {
             result = Date::fromDate(year, month, day);
         } catch (const ConversionException& e) {
-            throw OverflowException{"Date value is out of range"};
+            temporal::throwOutOfRange(temporal::Kind::DATE);
         }
     } else {
         result = *this;
     }
     if (interval.days != 0) {
-        int32_t lDays = result.days, rDays = interval.days;
-        try {
-            function::Add::operation(lDays, rDays, result.days);
-        } catch (const OverflowException& e) {
-            throw OverflowException{"Date value is out of range"};
-        }
+        result.days = temporal::add(result.days, interval.days, temporal::Kind::DATE);
         validateDateDays(result.days);
     }
     if (interval.micros != 0) {
         int32_t dayOffset = int32_t(interval.micros / Interval::MICROS_PER_DAY);
-        int32_t lDays = result.days;
-        try {
-            function::Add::operation(lDays, dayOffset, result.days);
-        } catch (const OverflowException& e) {
-            throw OverflowException{"Date value is out of range"};
-        }
+        result.days = temporal::add(result.days, dayOffset, temporal::Kind::DATE);
         validateDateDays(result.days);
     }
     return result;
 }
 
 date_t date_t::operator-(const interval_t& interval) const {
-    interval_t inverseRight{};
-    int32_t zero32 = 0;
-    int64_t zero64 = 0;
-    int32_t negMonths = interval.months, negDays = interval.days;
-    int64_t negMicros = interval.micros;
-    try {
-        function::Subtract::operation(zero32, negMonths, inverseRight.months);
-        function::Subtract::operation(zero32, negDays, inverseRight.days);
-        function::Subtract::operation(zero64, negMicros, inverseRight.micros);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Interval value is out of range"};
-    }
-    return *this + inverseRight;
+    return *this + Interval::negate(interval);
 }
 
 int64_t date_t::operator-(const date_t& rhs) const {
@@ -162,32 +127,16 @@ bool date_t::operator>=(const timestamp_t& rhs) const {
 }
 
 date_t date_t::operator+(const int64_t& day) const {
-    // Use checked int64 arithmetic: a raw (int64)days + day can still overflow
-    // signed int64 (e.g. days > 0, day == INT64_MAX) which is UB.
-    int64_t lDays = (int64_t)this->days, rDay = day, total = 0;
-    try {
-        function::Add::operation(lDays, rDay, total);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Date value is out of range"};
-    }
-    if (total > INT32_MAX || total < INT32_MIN) {
-        throw OverflowException{"Date value is out of range"};
-    }
-    validateDateDays((int32_t)total);
-    return date_t((int32_t)total);
+    auto total = temporal::add<int64_t>(days, day, temporal::Kind::DATE);
+    auto result = temporal::narrow32(total, temporal::Kind::DATE);
+    validateDateDays(result);
+    return date_t(result);
 };
 date_t date_t::operator-(const int64_t& day) const {
-    int64_t lDays = (int64_t)this->days, rDay = day, total = 0;
-    try {
-        function::Subtract::operation(lDays, rDay, total);
-    } catch (const OverflowException& e) {
-        throw OverflowException{"Date value is out of range"};
-    }
-    if (total > INT32_MAX || total < INT32_MIN) {
-        throw OverflowException{"Date value is out of range"};
-    }
-    validateDateDays((int32_t)total);
-    return date_t((int32_t)total);
+    auto total = temporal::sub<int64_t>(days, day, temporal::Kind::DATE);
+    auto result = temporal::narrow32(total, temporal::Kind::DATE);
+    validateDateDays(result);
+    return date_t(result);
 };
 
 const int32_t Date::NORMAL_DAYS[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
@@ -282,6 +231,7 @@ void Date::extractYearOffset(int32_t& n, int32_t& year, int32_t& year_offset) {
 }
 
 void Date::convert(date_t date, int32_t& out_year, int32_t& out_month, int32_t& out_day) {
+    validateDateDays(date.days);
     auto n = date.days;
     int32_t year_offset = 0;
     Date::extractYearOffset(n, out_year, year_offset);
@@ -302,7 +252,6 @@ void Date::convert(date_t date, int32_t& out_year, int32_t& out_month, int32_t& 
     DASSERT(out_day > 0 &&
             out_day <= (is_leap_year ? Date::LEAP_DAYS[out_month] : Date::NORMAL_DAYS[out_month]));
     DASSERT(out_month > 0 && out_month <= 12);
-    DASSERT(Date::isValid(out_year, out_month, out_day));
 }
 
 date_t Date::fromDate(int32_t year, int32_t month, int32_t day) {
@@ -463,6 +412,7 @@ int32_t Date::monthDays(int32_t year, int32_t month) {
 }
 
 std::string Date::getDayName(date_t date) {
+    validateDateDays(date.days);
     std::string dayNames[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
         "Saturday"};
     return dayNames[(date.days < 0 ? 7 - ((-date.days + 3) % 7) : ((date.days + 3) % 7) + 1) % 7];
@@ -479,10 +429,7 @@ std::string Date::getMonthName(date_t date) {
 date_t Date::getLastDay(date_t date) {
     int32_t year = 0, month = 0, day = 0;
     Date::convert(date, year, month, day);
-    year += (month / 12);
-    month %= 12;
-    ++month;
-    return Date::fromDate(year, month, 1) - 1;
+    return Date::fromDate(year, month, Date::monthDays(year, month));
 }
 
 int32_t Date::getDatePart(DatePartSpecifier specifier, date_t date) {
@@ -499,7 +446,8 @@ int32_t Date::getDatePart(DatePartSpecifier specifier, date_t date) {
     case DatePartSpecifier::DAY:
         return day;
     case DatePartSpecifier::DECADE:
-        return year / 10;
+        // Floor division: the decade of year -5 is -1, not 0.
+        return year / 10 - (year % 10 < 0 ? 1 : 0);
     case DatePartSpecifier::CENTURY:
         // From the PG docs:
         // "The first century starts at 0001-01-01 00:00:00 AD, although they did not know it at the
@@ -552,9 +500,17 @@ date_t Date::trunc(DatePartSpecifier specifier, date_t date) {
         const int32_t isoWeekday = dow == 0 ? Interval::DAYS_PER_WEEK : dow;
         return date - (isoWeekday - 1);
     }
-    case DatePartSpecifier::DECADE:
-        return Date::fromDate((Date::getDatePart(DatePartSpecifier::YEAR, date) / 10) * 10,
-            1 /* month */, 1 /* day */);
+    case DatePartSpecifier::DECADE: {
+        int32_t year = Date::getDatePart(DatePartSpecifier::YEAR, date);
+        auto start = static_cast<int32_t>(temporal::floorDiv(year, 10) * 10);
+        // Floors, so a negative year truncates to an earlier date; the DECADE part truncates
+        // toward zero and differs for such years. The decade of the first years in the range
+        // starts before MIN_YEAR.
+        if (start < Date::MIN_YEAR) {
+            temporal::throwOutOfRange(temporal::Kind::DATE);
+        }
+        return Date::fromDate(start, 1 /* month */, 1 /* day */);
+    }
     case DatePartSpecifier::CENTURY: {
         // Truncate to the first day of the century reported by getDatePart, so
         // that trunc inverts part (e.g. both agree that 2024-03-15 is in the

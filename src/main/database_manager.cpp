@@ -52,9 +52,6 @@ struct GraphWALReplayRequest {
 };
 
 void DatabaseManager::registerAttachedDatabase(std::unique_ptr<AttachedDatabase> attachedDatabase) {
-    if (defaultDatabase == "") {
-        defaultDatabase = attachedDatabase->getDBName();
-    }
     if (hasAttachedDatabase(attachedDatabase->getDBName())) {
         throw RuntimeException{std::format(
             "Duplicate attached database name: {}. Attached database name must be unique.",
@@ -62,6 +59,14 @@ void DatabaseManager::registerAttachedDatabase(std::unique_ptr<AttachedDatabase>
     }
     if (attachedDatabase->getCatalog() != nullptr) {
         attachedDatabase->getCatalog()->setGlobalPlanVersionCounter(globalPlanVersionCounter);
+    }
+    // DuckDB-style catalog-owning storage extensions keep the native database as default until
+    // the user explicitly switches via `USE <alias>`. Legacy foreign extensions and attached LBUG
+    // databases preserve the historical auto-default behavior.
+    if (defaultDatabase.empty() &&
+        (!attachedDatabase->ownsCatalog() ||
+            attachedDatabase->getDBType() == common::ATTACHED_LBUG_DB_TYPE)) {
+        defaultDatabase = attachedDatabase->getDBName();
     }
     attachedDatabases.push_back(std::move(attachedDatabase));
     bumpGlobalCatalogPlanVersion();
@@ -110,6 +115,10 @@ void DatabaseManager::detachDatabase(const std::string& databaseName) {
 }
 
 void DatabaseManager::setDefaultDatabase(const std::string& databaseName) {
+    if (StringUtils::caseInsensitiveEquals(databaseName, "main")) {
+        defaultDatabase.clear();
+        return;
+    }
     if (!hasAttachedDatabase(databaseName)) {
         throw RuntimeException{std::format("No database named {}.", databaseName)};
     }

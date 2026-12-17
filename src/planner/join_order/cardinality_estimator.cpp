@@ -750,17 +750,23 @@ uint64_t CardinalityEstimator::getNumNodes(const Transaction*,
     return atLeastOne(numNodes);
 }
 
-static storage::Table* getTableFromAnyStorageManager(main::ClientContext* context,
+static storage::Table* tryGetTableFromAnyStorageManager(main::ClientContext* context,
     common::table_id_t tableID) {
-    auto [cat, sm] = main::DatabaseManager::resolveTableStorage(*context, tableID);
-    return sm->getTable(tableID);
+    try {
+        auto [cat, sm] = main::DatabaseManager::resolveTableStorage(*context, tableID);
+        return sm->containsTable(tableID) ? sm->getTable(tableID) : nullptr;
+    } catch (const common::Exception&) {
+        return nullptr;
+    }
 }
 
 uint64_t CardinalityEstimator::getNumRels(const Transaction* transaction,
     const std::vector<table_id_t>& tableIDs) const {
     cardinality_t numRels = 0u;
     for (auto tableID : tableIDs) {
-        numRels += getTableFromAnyStorageManager(context, tableID)->getNumTotalRows(transaction);
+        if (auto* table = tryGetTableFromAnyStorageManager(context, tableID)) {
+            numRels += table->getNumTotalRows(transaction);
+        }
     }
     return atLeastOne(numRels);
 }

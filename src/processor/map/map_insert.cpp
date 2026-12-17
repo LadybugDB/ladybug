@@ -5,6 +5,7 @@
 #include "common/partition_routing.h"
 #include "common/partition_routing_hook.h"
 #include "common/string_utils.h"
+#include "main/attached_database.h"
 #include "main/client_context.h"
 #include "planner/operator/persistent/logical_insert.h"
 #include "processor/expression_mapper.h"
@@ -183,6 +184,15 @@ RelInsertExecutor PlanMapper::getRelInsertExecutor(const LogicalInsertInfo* boun
 
 std::unique_ptr<PhysicalOperator> PlanMapper::mapInsert(const LogicalOperator* logicalOperator) {
     auto& logicalInsert = logicalOperator->constCast<LogicalInsert>();
+    for (const auto& info : logicalInsert.getInfos()) {
+        if (auto* extAttachedDB =
+                tryGetExtensionAttachedDB(info.pattern->constCast<NodeOrRelExpression>());
+            extAttachedDB != nullptr) {
+            auto prevOperator = mapOperator(logicalOperator->getChild(0).get());
+            return extAttachedDB->getCatalog()->planInsert(*this, logicalInsert,
+                std::move(prevOperator));
+        }
+    }
     auto inSchema = logicalInsert.getChild(0)->getSchema();
     auto outSchema = logicalInsert.getSchema();
     auto prevOperator = mapOperator(logicalOperator->getChild(0).get());

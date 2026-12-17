@@ -93,6 +93,10 @@ std::shared_ptr<planner::LogicalOperator> RemoveUnnecessaryOrderByOptimizer::str
             auto reducer = std::make_shared<LogicalMultiplicityReducer>(grandChild);
             reducer->computeFactorizedSchema();
             auto limitOp = std::make_shared<LogicalLimit>(skipExpr, limitExpr, reducer);
+            // A LIMIT cuts the rows of one unflat group, and nothing here flattens the others.
+            if (!limitOp->getGroupsPosToFlatten().empty()) {
+                return op;
+            }
             // The newly created Limit has no schema yet; compute it now so that
             // the parent operator can safely copy it.
             limitOp->computeFactorizedSchema();

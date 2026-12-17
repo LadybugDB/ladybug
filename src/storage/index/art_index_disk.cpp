@@ -35,7 +35,7 @@ uint64_t ArtPrimaryKeyIndex::calculateSerializedTreeSize(const Node& node) const
     case Node::Kind::NODE4:
     case Node::Kind::NODE16:
         for (auto i = 0u; i < node.count; ++i) {
-            addChild(*node.small.children[i]);
+            addChild(*node.smallChildren.children[i]);
         }
         break;
     case Node::Kind::NODE48:
@@ -88,7 +88,7 @@ void ArtPrimaryKeyIndex::serializeTree(const Node& node, Serializer& serializer)
     case Node::Kind::NODE4:
     case Node::Kind::NODE16:
         for (auto i = 0u; i < node.count; ++i) {
-            writeChild(node.small.keys[i], *node.small.children[i]);
+            writeChild(node.smallChildren.keys[i], *node.smallChildren.children[i]);
         }
         break;
     case Node::Kind::NODE48:

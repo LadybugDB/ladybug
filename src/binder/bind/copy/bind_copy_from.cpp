@@ -6,6 +6,9 @@
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "common/exception/binder.h"
 #include "common/string_utils.h"
+#include "main/attached_database.h"
+#include "main/client_context.h"
+#include "main/database_manager.h"
 #include "parser/copy.h"
 #include "transaction/transaction.h"
 #include <format>
@@ -64,15 +67,54 @@ std::unique_ptr<BoundStatement> Binder::bindLegacyCopyRelGroupFrom(const Stateme
     }
 }
 
+struct CopyTargetCatalog {
+    std::string dbName;
+    std::string tableName;
+    Catalog* catalog = nullptr;
+    main::AttachedDatabase* attachedDB = nullptr;
+};
+
+static CopyTargetCatalog resolveCopyTargetCatalog(main::ClientContext* clientContext,
+    const std::string& rawTableName) {
+    auto* dbManager = main::DatabaseManager::Get(*clientContext);
+    auto dotPos = rawTableName.find('.');
+    if (dotPos != std::string::npos) {
+        auto dbName = rawTableName.substr(0, dotPos);
+        if (dbManager->hasAttachedDatabase(dbName)) {
+            auto tableName = rawTableName.substr(dotPos + 1);
+            auto* attachedDB = dbManager->getAttachedDatabase(dbName);
+            return {std::move(dbName), std::move(tableName), attachedDB->getCatalog(), attachedDB};
+        }
+        // No attached database with that prefix: fall through and treat the full name as an
+        // unqualified table name (backtick-quoted identifiers may contain dots, e.g. `a.b`).
+    }
+    if (auto* defaultGraphCatalog = dbManager->getDefaultGraphCatalog();
+        defaultGraphCatalog != nullptr) {
+        return {"", rawTableName, defaultGraphCatalog, nullptr};
+    }
+    if (dbManager->hasDefaultDatabase()) {
+        auto defaultDBName = dbManager->getDefaultDatabase();
+        auto* attachedDB = dbManager->getAttachedDatabase(defaultDBName);
+        if (attachedDB != nullptr &&
+            (attachedDB->getDBType() == ATTACHED_LBUG_DB_TYPE || attachedDB->ownsCatalog())) {
+            return {defaultDBName, rawTableName, attachedDB->getCatalog(), attachedDB};
+        }
+    }
+    return {"", rawTableName, Catalog::Get(*clientContext), nullptr};
+}
+
 std::unique_ptr<BoundStatement> Binder::bindCopyFromClause(const Statement& statement) {
     auto& copyStatement = statement.constCast<CopyFrom>();
-    auto tableName = copyStatement.getTableName();
-    auto catalog = Catalog::Get(*clientContext);
+    auto target = resolveCopyTargetCatalog(clientContext, copyStatement.getTableName());
+    auto catalog = target.catalog;
     auto transaction = transaction::Transaction::Get(*clientContext);
-    if (!catalog->containsTable(transaction, tableName)) {
-        return bindLegacyCopyRelGroupFrom(statement);
+    if (!catalog->containsTable(transaction, target.tableName)) {
+        if (target.dbName.empty()) {
+            return bindLegacyCopyRelGroupFrom(statement);
+        }
+        throwTableNotExist(copyStatement.getTableName());
     }
-    auto tableEntry = catalog->getTableCatalogEntry(transaction, tableName);
+    auto tableEntry = catalog->getTableCatalogEntry(transaction, target.tableName);
     switch (tableEntry->getType()) {
     case CatalogEntryType::NODE_TABLE_ENTRY: {
         return bindCopyNodeFrom(statement, *tableEntry->ptrCast<NodeTableCatalogEntry>());
@@ -95,7 +137,7 @@ std::unique_ptr<BoundStatement> Binder::bindCopyFromClause(const Statement& stat
                     "specific pair of FROM and TO options is expected when copying data "
                     "into "
                     "the {} table.",
-                    tableName, tableName));
+                    target.tableName, target.tableName));
             }
             auto from = options.at(CopyConstants::FROM_OPTION_NAME).getValue<std::string>();
             auto to = options.at(CopyConstants::TO_OPTION_NAME).getValue<std::string>();
@@ -198,7 +240,8 @@ std::unique_ptr<BoundStatement> Binder::bindCopyNodeFrom(const Statement& statem
             nodeTableEntry.getNumPartitions(), nodeTableEntry.getChildTableIDs()};
     }
     // Check extension secondary index loaded
-    auto catalog = Catalog::Get(*clientContext);
+    auto* catalog = nodeTableEntry.getOwningCatalog() ? nodeTableEntry.getOwningCatalog() :
+                                                        Catalog::Get(*clientContext);
     auto transaction = transaction::Transaction::Get(*clientContext);
     for (auto indexEntry : catalog->getIndexEntries(transaction, nodeTableEntry.getTableID())) {
         if (!indexEntry->isLoaded()) {
@@ -216,6 +259,9 @@ std::unique_ptr<BoundStatement> Binder::bindCopyNodeFrom(const Statement& statem
         bindCopyNodeFromInfo(nodeTableEntry.getName(), nodeTableEntry.getProperties(),
             copyStatement.getSource(), copyStatement.getParsingOptions(), expectedColumnNames,
             expectedColumnTypes, copyStatement.byColumn(), std::move(partitionWriteInfo));
+    if (catalog->getAttachedDatabase() != nullptr) {
+        boundCopyFromInfo.dbName = catalog->getAttachedDatabase()->getDBName();
+    }
     return std::make_unique<BoundCopyFrom>(std::move(boundCopyFromInfo));
 }
 
@@ -293,7 +339,8 @@ std::unique_ptr<BoundStatement> Binder::bindCopyRelFrom(const Statement& stateme
             std::format("Copy by column is not supported for relationship table."));
     }
     // Bind from to tables
-    auto catalog = Catalog::Get(*clientContext);
+    auto* catalog = relGroupEntry.getOwningCatalog() ? relGroupEntry.getOwningCatalog() :
+                                                       Catalog::Get(*clientContext);
     auto transaction = transaction::Transaction::Get(*clientContext);
     auto fromTable =
         catalog->getTableCatalogEntry(transaction, fromTableName)->ptrCast<NodeTableCatalogEntry>();
@@ -314,6 +361,27 @@ std::unique_ptr<BoundStatement> Binder::bindCopyRelFrom(const Statement& stateme
         bindCopyRelFromInfo(relGroupEntry.getName(), relGroupEntry.getProperties(),
             copyStatement.getSource(), getScanSourceOptions(copyStatement), expectedColumnNames,
             expectedColumnTypes, fromTable, toTable);
+    if (auto* attachedDB = catalog->getAttachedDatabase(); attachedDB != nullptr) {
+        boundCopyFromInfo.dbName = attachedDB->getDBName();
+        if (attachedDB->ownsCatalog() && attachedDB->getDBType() != ATTACHED_LBUG_DB_TYPE) {
+            // Extension-owned attached DBs skip native PK-lookup and CSR partitioner;
+            // expose [srcKey, dstKey, prop1, ...] directly so every columnExpr is evaluable
+            // against the source schema.
+            auto& extraRelInfo = boundCopyFromInfo.extraInfo->constCast<ExtraBoundCopyRelInfo>();
+            expression_vector extColumnExprs;
+            std::vector<ColumnEvaluateType> extEvalTypes;
+            extColumnExprs.push_back(extraRelInfo.infos[0].key);
+            extEvalTypes.push_back(ColumnEvaluateType::REFERENCE);
+            extColumnExprs.push_back(extraRelInfo.infos[1].key);
+            extEvalTypes.push_back(ColumnEvaluateType::REFERENCE);
+            for (auto i = 3u; i < boundCopyFromInfo.columnExprs.size(); ++i) {
+                extColumnExprs.push_back(boundCopyFromInfo.columnExprs[i]);
+                extEvalTypes.push_back(boundCopyFromInfo.columnEvaluateTypes[i]);
+            }
+            boundCopyFromInfo.columnExprs = std::move(extColumnExprs);
+            boundCopyFromInfo.columnEvaluateTypes = std::move(extEvalTypes);
+        }
+    }
     return std::make_unique<BoundCopyFrom>(std::move(boundCopyFromInfo));
 }
 

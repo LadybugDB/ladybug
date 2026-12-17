@@ -117,6 +117,13 @@ static std::vector<BoundMergeClause::SelfLoopRel> takeMatchEndNodes(
     return result;
 }
 
+// No rel connects to the copies in the pattern to create, so label pruning skips them.
+static void syncMatchEndNodeEntries(const std::vector<BoundMergeClause::SelfLoopRel>& selfLoops) {
+    for (auto& selfLoop : selfLoops) {
+        selfLoop.matchEndNode->setEntries(selfLoop.rel->getSrcNode()->getEntries());
+    }
+}
+
 std::unique_ptr<BoundUpdatingClause> Binder::bindMergeClause(const UpdatingClause& updatingClause) {
     auto& mergeClause = updatingClause.constCast<MergeClause>();
     auto patternsScope = populatePatternsScope(scope);
@@ -132,6 +139,7 @@ std::unique_ptr<BoundUpdatingClause> Binder::bindMergeClause(const UpdatingClaus
     auto distinctMark =
         expressionBinder.createVariableExpression(LogicalType::BOOL(), std::string("__distinct"));
     auto createInfos = bindInsertInfos(boundGraphPattern.queryGraphCollection, patternsScope);
+    syncMatchEndNodeEntries(matchEndNodes);
     auto boundMergeClause =
         std::make_unique<BoundMergeClause>(columnDataExprs, std::move(existenceMark),
             std::move(distinctMark), std::move(boundGraphPattern.queryGraphCollection),
@@ -363,7 +371,8 @@ void Binder::bindInsertNode(std::shared_ptr<NodeExpression> node,
     }
 
     // Check extension secondary index loaded
-    auto catalog = Catalog::Get(*clientContext);
+    auto* catalog =
+        entry->getOwningCatalog() ? entry->getOwningCatalog() : Catalog::Get(*clientContext);
     for (auto indexEntry : catalog->getIndexEntries(transaction, entry->getTableID())) {
         if (!indexEntry->isLoaded()) {
             throw BinderException(std::format(
@@ -603,15 +612,19 @@ BoundSetPropertyInfo Binder::bindSetPropertyInfo(const ParsedExpression* column,
     auto& nodeOrRel = expr->constCast<NodeOrRelExpression>();
     auto& property = boundColumn->constCast<PropertyExpression>();
     // Check secondary index constraint
-    auto catalog = Catalog::Get(*clientContext);
+    auto defaultCatalog = Catalog::Get(*clientContext);
     auto transaction = transaction::Transaction::Get(*clientContext);
+    auto resolveEntryCatalog = [&](TableCatalogEntry* entry) -> Catalog* {
+        return entry->getOwningCatalog() ? entry->getOwningCatalog() : defaultCatalog;
+    };
     for (auto entry : nodeOrRel.getEntries()) {
         // When setting multi labeled node, skip checking if property is not in current table.
         if (!property.hasProperty(entry->getTableID())) {
             continue;
         }
         auto propertyID = entry->getPropertyID(property.getPropertyName());
-        if (catalog->containsUnloadedIndex(transaction, entry->getTableID(), propertyID)) {
+        if (resolveEntryCatalog(entry)->containsUnloadedIndex(transaction, entry->getTableID(),
+                propertyID)) {
             throw BinderException(
                 std::format("Cannot set property {} in table {} because it is used in one or more "
                             "indexes which is unloaded.",
@@ -626,7 +639,8 @@ BoundSetPropertyInfo Binder::bindSetPropertyInfo(const ParsedExpression* column,
             continue;
         }
         auto propertyID = entry->getPropertyID(property.getPropertyName());
-        for (auto* constraint : catalog->getConstraintEntries(transaction, entry->getTableID())) {
+        for (auto* constraint :
+            resolveEntryCatalog(entry)->getConstraintEntries(transaction, entry->getTableID())) {
             if (constraint->containsPropertyID(propertyID)) {
                 throw BinderException(std::format(
                     "Cannot set property {} in table {} because it is used in unique "
@@ -657,7 +671,8 @@ BoundSetPropertyInfo Binder::bindSetPropertyInfo(const ParsedExpression* column,
                 partitionedOwner = nodeEntry;
             } else if (nodeEntry->isPartitionChild()) {
                 partitionedOwner =
-                    catalog->getTableCatalogEntry(transaction, nodeEntry->getParentTableID())
+                    resolveEntryCatalog(entry)
+                        ->getTableCatalogEntry(transaction, nodeEntry->getParentTableID())
                         ->ptrCast<NodeTableCatalogEntry>();
             }
             if (partitionedOwner != nullptr &&
@@ -695,10 +710,12 @@ std::unique_ptr<BoundUpdatingClause> Binder::bindDeleteClause(
         if (ExpressionUtil::isNodePattern(*pattern)) {
             auto deleteNodeInfo = BoundDeleteInfo(deleteType, TableType::NODE, pattern);
             auto& node = pattern->constCast<NodeExpression>();
-            auto catalog = Catalog::Get(*clientContext);
+            auto defaultCatalog = Catalog::Get(*clientContext);
             auto transaction = transaction::Transaction::Get(*clientContext);
             for (auto entry : node.getEntries()) {
-                for (auto index : catalog->getIndexEntries(transaction, entry->getTableID())) {
+                auto* entryCatalog =
+                    entry->getOwningCatalog() ? entry->getOwningCatalog() : defaultCatalog;
+                for (auto index : entryCatalog->getIndexEntries(transaction, entry->getTableID())) {
                     if (!index->isLoaded()) {
                         throw BinderException(
                             std::format("Trying to delete from an index on table {} but its "

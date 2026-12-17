@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 #include "binder/expression/expression_util.h"
 #include "common/constants.h"
@@ -114,6 +115,9 @@ static bool hasFixedSizeEncoding(PhysicalTypeID typeID) {
 }
 
 bool TopKKeyHeap::canUse(const std::vector<LogicalType>& keyTypes, uint64_t skip, uint64_t limit) {
+    if (keyTypes.empty()) {
+        return false;
+    }
     // The heap's memory is not tracked by the MemoryManager.
     constexpr uint64_t maxCapacity = OrderByConfig::MIN_SIZE_TO_REDUCE;
     if (limit > maxCapacity || skip > maxCapacity - limit || skip + limit == 0) {
@@ -205,8 +209,6 @@ void TopKBuffer::appendThroughKeyHeap(const std::vector<common::ValueVector*>& k
         // The heap let in every row that can be among the best SKIP + LIMIT, the first
         // SKIP + LIMIT rows included, so the reduce finds the true K-th row.
         DASSERT(sortState->getNumTuples() >= skip + limit);
-        useKeyHeap = false;
-        keyHeap.reset();
         reduceToTopK();
     }
 }
@@ -224,6 +226,8 @@ void TopKBuffer::reduce() {
 }
 
 void TopKBuffer::reduceToTopK() {
+    // From here on the boundary value filters the rows.
+    releaseKeyHeap();
     initVectors();
     sortState->finalize();
     auto newSortState = std::make_unique<TopKSortState>();
@@ -259,20 +263,29 @@ void TopKBuffer::initVectors() {
     if (!tmpVectors.empty()) {
         return;
     }
-    auto payloadUnflatState = std::make_shared<common::DataChunkState>();
+    // A tuple's lists differ in length from one unflat group to the next, so each group has its
+    // own state.
+    std::unordered_map<common::idx_t, std::shared_ptr<common::DataChunkState>> payloadUnflatStates;
     auto payloadFlatState = common::DataChunkState::getSingleValueDataChunkState();
-    auto lastPayloadUnflatState = std::make_shared<common::DataChunkState>();
+    std::unordered_map<common::idx_t, std::shared_ptr<common::DataChunkState>>
+        lastPayloadUnflatStates;
     auto lastPayloadFlatState = common::DataChunkState::getSingleValueDataChunkState();
     for (auto i = 0u; i < orderByDataInfo->payloadTypes.size(); i++) {
         auto type = &orderByDataInfo->payloadTypes[i];
         auto payloadVec = std::make_unique<common::ValueVector>(type->copy(), memoryManager);
         auto lastPayloadVec = std::make_unique<common::ValueVector>(type->copy(), memoryManager);
-        if (orderByDataInfo->payloadTableSchema.getColumn(i)->isFlat()) {
+        auto column = orderByDataInfo->payloadTableSchema.getColumn(i);
+        if (column->isFlat()) {
             payloadVec->setState(payloadFlatState);
             lastPayloadVec->setState(lastPayloadFlatState);
         } else {
-            payloadVec->setState(payloadUnflatState);
-            lastPayloadVec->setState(lastPayloadUnflatState);
+            auto groupID = column->getGroupID();
+            if (!payloadUnflatStates.contains(groupID)) {
+                payloadUnflatStates[groupID] = std::make_shared<common::DataChunkState>();
+                lastPayloadUnflatStates[groupID] = std::make_shared<common::DataChunkState>();
+            }
+            payloadVec->setState(payloadUnflatStates.at(groupID));
+            lastPayloadVec->setState(lastPayloadUnflatStates.at(groupID));
         }
         payloadVecsToScan.push_back(payloadVec.get());
         lastPayloadVecsToScan.push_back(lastPayloadVec.get());

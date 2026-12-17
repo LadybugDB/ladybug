@@ -1,6 +1,5 @@
 #pragma once
 
-#include "logical_operator_visitor.h"
 #include "planner/operator/logical_plan.h"
 
 namespace lbug {
@@ -33,20 +32,16 @@ namespace optimizer {
  *
  * Under NOT, NULL stays NULL. OR(p, NOT(p)) is never folded: it is NULL where p is NULL.
  *
- * When the predicate folds to false/null the FILTER operator is replaced
- * with an EmptyResult node (avoiding an unnecessary scan).  When it folds
- * to a non-literal simplification the FILTER predicate is replaced.
+ * When the predicate folds to false/null, or contradicts a predicate guaranteed
+ * to hold by an upstream operator (including equivalent EXISTS / NOT EXISTS
+ * subqueries across separate filters or WITH clauses), the FILTER operator is
+ * replaced with an EmptyResult node (avoiding unnecessary scans/traversals) and
+ * EmptyResult is propagated upward through row-dependent pure operators.  When
+ * it folds to a non-literal simplification the FILTER predicate is replaced.
  */
-class BoolFoldingOptimizer : public LogicalOperatorVisitor {
+class BoolFoldingOptimizer {
 public:
     void rewrite(planner::LogicalPlan* plan);
-
-private:
-    std::shared_ptr<planner::LogicalOperator> visitOperator(
-        const std::shared_ptr<planner::LogicalOperator>& op);
-
-    std::shared_ptr<planner::LogicalOperator> visitFilterReplace(
-        std::shared_ptr<planner::LogicalOperator> op) override;
 };
 
 } // namespace optimizer

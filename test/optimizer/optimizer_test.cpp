@@ -3157,6 +3157,137 @@ TEST_F(OptimizerTest, BoolFoldingFlattensAnAndItProduces) {
     ASSERT_EQ(filter->getPredicate()->toString(), "EQUALS(a.age,5)");
 }
 
+TEST_F(OptimizerTest, BoolFoldingEliminatesContradictoryExistsAcrossWith) {
+    // Regression test for issue #1923: contradictory EXISTS / NOT EXISTS predicates across
+    // consecutive WITH clauses must collapse to EMPTY_RESULT and eliminate recursive path
+    // enumeration.
+    auto plan =
+        getRoot("MATCH p0=(n0:person {ID: 0})-[:knows*1..16]-(n1:person) UNWIND range(0,1) AS s0 "
+                "WITH n0, n1, s0 WHERE NOT EXISTS { MATCH (n0)-[:knows]->(sq:person) } "
+                "WITH n0, n1, s0 WHERE EXISTS { MATCH (n0)-[:knows]->(sq:person) } "
+                "WITH DISTINCT n1, n0, s0 "
+                "WITH n1, n0, s0 WHERE EXISTS { MATCH (n0)-[:knows]->(sq:person) } "
+                "MATCH (n0)-[:knows]->(n2:person) WHERE n2.ID >= 2 "
+                "RETURN count(*) AS result");
+    auto* root = plan->getLastOperator().get();
+    EXPECT_TRUE(hasOperatorType(root, planner::LogicalOperatorType::EMPTY_RESULT));
+    EXPECT_TRUE(hasOperatorType(root, planner::LogicalOperatorType::AGGREGATE));
+    EXPECT_FALSE(hasOperatorType(root, planner::LogicalOperatorType::RECURSIVE_EXTEND));
+    EXPECT_FALSE(hasOperatorType(root, planner::LogicalOperatorType::HASH_JOIN));
+    EXPECT_FALSE(hasOperatorType(root, planner::LogicalOperatorType::SCAN_NODE_TABLE));
+}
+
+TEST_F(OptimizerTest, BoolFoldingEliminatesContradictoryExistsVariants) {
+    auto collapsesToEmpty = [&](const std::string& query) {
+        auto plan = getRoot(query);
+        auto* root = plan->getLastOperator().get();
+        return hasOperatorType(root, planner::LogicalOperatorType::EMPTY_RESULT) &&
+               !hasOperatorType(root, planner::LogicalOperatorType::SCAN_NODE_TABLE) &&
+               !hasOperatorType(root, planner::LogicalOperatorType::HASH_JOIN);
+    };
+
+    // Reversed order: EXISTS then NOT EXISTS.
+    EXPECT_TRUE(collapsesToEmpty("MATCH (n0:person) "
+                                 "WITH n0 WHERE EXISTS { MATCH (n0)-[:knows]->(sq:person) } "
+                                 "WITH n0 WHERE NOT EXISTS { MATCH (n0)-[:knows]->(sq:person) } "
+                                 "RETURN n0.ID"));
+    // Different local variable name and reversed arrow syntax.
+    EXPECT_TRUE(collapsesToEmpty("MATCH (n0:person) "
+                                 "WITH n0 WHERE NOT EXISTS { MATCH (n0)-[:knows]->(sq:person) } "
+                                 "WITH n0 WHERE EXISTS { MATCH (other:person)<-[:knows]-(n0) } "
+                                 "RETURN n0.ID"));
+    // Outer variable aliased across WITH.
+    EXPECT_TRUE(collapsesToEmpty("MATCH (n0:person) "
+                                 "WITH n0 WHERE NOT EXISTS { MATCH (n0)-[:knows]->(sq:person) } "
+                                 "WITH n0 AS m0 WHERE EXISTS { MATCH (m0)-[:knows]->(x:person) } "
+                                 "RETURN m0.ID"));
+    // Same WHERE clause (split into separate FILTERs by planner).
+    EXPECT_TRUE(collapsesToEmpty("MATCH (n0:person) "
+                                 "WHERE NOT EXISTS { MATCH (n0)-[:knows]->(sq:person) } "
+                                 "  AND EXISTS { MATCH (n0)-[:knows]->(other:person) } "
+                                 "RETURN n0.ID"));
+    // Uncorrelated EXISTS / NOT EXISTS across WITH.
+    EXPECT_TRUE(
+        collapsesToEmpty("MATCH (n0:person) "
+                         "WITH n0 WHERE NOT EXISTS { MATCH (a:person)-[:knows]->(b:person) } "
+                         "WITH n0 WHERE EXISTS { MATCH (x:person)-[:knows]->(y:person) } "
+                         "RETURN n0.ID"));
+    // Equivalent inner WHERE predicates with reversed comparison.
+    EXPECT_TRUE(collapsesToEmpty(
+        "MATCH (n0:person) "
+        "WITH n0 WHERE NOT EXISTS { MATCH (n0)-[:knows]->(sq:person) WHERE sq.age > 20 } "
+        "WITH n0 WHERE EXISTS { MATCH (n0)-[:knows]->(x:person) WHERE 20 < x.age } "
+        "RETURN n0.ID"));
+    // Regular contradictory predicate with literal across WITH.
+    EXPECT_TRUE(collapsesToEmpty("MATCH (n0:person) "
+                                 "WITH n0 WHERE n0.age > 20 "
+                                 "WITH n0 WHERE NOT (n0.age > 20) "
+                                 "RETURN n0.ID"));
+    // Contradictory EXISTS inside OR folds away, leaving the remaining disjunct.
+    auto orPlan = getRoot("MATCH (a:person) "
+                          "WHERE (NOT EXISTS { MATCH (a)-[:knows]->(sq:person) } "
+                          "       AND EXISTS { MATCH (a)-[:knows]->(other:person) }) OR a.age = 30 "
+                          "RETURN a.ID");
+    auto* orFilter = findFilter(orPlan->getLastOperator().get());
+    ASSERT_NE(orFilter, nullptr);
+    EXPECT_EQ(orFilter->getPredicate()->toString(), "EQUALS(a.age,30)");
+}
+
+TEST_F(OptimizerTest, BoolFoldingPreservesNonContradictoryExists) {
+    auto hasEmpty = [&](const std::string& query) {
+        auto plan = getRoot(query);
+        return hasOperatorType(plan->getLastOperator().get(),
+            planner::LogicalOperatorType::EMPTY_RESULT);
+    };
+
+    // Shadowing WITH b AS a binds a different outer variable despite identical raw text.
+    EXPECT_FALSE(hasEmpty("MATCH (a:person), (b:person) "
+                          "WITH a, b WHERE NOT EXISTS { MATCH (a)-[:knows]->(sq:person) } "
+                          "WITH b AS a WHERE EXISTS { MATCH (a)-[:knows]->(sq:person) } "
+                          "RETURN a.ID"));
+    // Opposite edge direction is not equivalent.
+    EXPECT_FALSE(hasEmpty("MATCH (a:person) "
+                          "WITH a WHERE NOT EXISTS { MATCH (a)-[:knows]->(sq:person) } "
+                          "WITH a WHERE EXISTS { MATCH (a)<-[:knows]-(sq:person) } "
+                          "RETURN a.ID"));
+    // Different inner WHERE predicate is not equivalent.
+    EXPECT_FALSE(
+        hasEmpty("MATCH (a:person) "
+                 "WITH a WHERE NOT EXISTS { MATCH (a)-[:knows]->(sq:person) WHERE sq.age > 20 } "
+                 "WITH a WHERE EXISTS { MATCH (a)-[:knows]->(sq:person) WHERE sq.age > 30 } "
+                 "RETURN a.ID"));
+    // Dropped outer variable reused as a fresh local variable in a later WITH.
+    EXPECT_FALSE(hasEmpty("MATCH (a:person), (b:person) "
+                          "WITH a, b WHERE NOT EXISTS { MATCH (a)-[:knows]->(sq:person) } "
+                          "WITH b WHERE EXISTS { MATCH (a:person)-[:knows]->(sq:person) } "
+                          "RETURN b.ID"));
+    // Projected correlated EXISTS (with outer variable dropped) vs uncorrelated EXISTS.
+    EXPECT_FALSE(hasEmpty("MATCH (a:person), (b:person) "
+                          "WITH a, b, EXISTS { MATCH (a)-[:knows]->(sq:person) } AS e "
+                          "WITH b, e WHERE NOT e "
+                          "WITH b, e WHERE EXISTS { MATCH (x:person)-[:knows]->(y:person) } "
+                          "RETURN b.ID"));
+    // Ungrouped aggregate clears facts (count(*) produces 1 row even over 0 rows).
+    EXPECT_FALSE(hasEmpty("MATCH (a:person) WHERE NOT EXISTS { MATCH (x:person) } "
+                          "WITH count(*) AS c WHERE EXISTS { MATCH (x:person) } "
+                          "RETURN c"));
+    // OPTIONAL MATCH clears facts (fabricates a NULL row on empty match).
+    EXPECT_FALSE(hasEmpty("OPTIONAL MATCH (a:person) WHERE NOT EXISTS { MATCH (x:person) } "
+                          "WITH a WHERE EXISTS { MATCH (x:person) } "
+                          "RETURN count(*)"));
+    // Volatile predicate inside EXISTS must not be treated as deterministic.
+    EXPECT_FALSE(
+        hasEmpty("MATCH (a:person) "
+                 "WITH a WHERE NOT EXISTS { MATCH (a)-[:knows]->(sq:person) WHERE random() > 0.5 } "
+                 "WITH a WHERE EXISTS { MATCH (a)-[:knows]->(sq:person) WHERE random() > 0.5 } "
+                 "RETURN a.ID"));
+    // Write before contradictory EXISTS must not be discarded.
+    EXPECT_FALSE(hasEmpty("CREATE (a:person {ID: 9999}) "
+                          "WITH a WHERE NOT EXISTS { MATCH (a)-[:knows]->(sq:person) } "
+                          "WITH a WHERE EXISTS { MATCH (a)-[:knows]->(sq:person) } "
+                          "RETURN a.ID"));
+}
+
 // MERGE keeps its dedup only where it drops the repeated rows anyway: rows with nothing besides the
 // keys, or a relationship MERGE at the plan root (not under EXPLAIN, which becomes the root).
 TEST_F(OptimizerTest, UnwindDedupOnlyWhereMergeDropsTheRows) {

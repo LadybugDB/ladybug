@@ -1,5 +1,6 @@
 add_library(lbug_transaction
         OBJECT
+        storage_transaction.cpp
         transaction.cpp
         transaction_context.cpp
         transaction_manager.cpp)

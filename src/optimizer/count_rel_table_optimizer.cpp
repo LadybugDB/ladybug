@@ -8,8 +8,10 @@
 #include "binder/expression/node_expression.h"
 #include "binder/expression/property_expression.h"
 #include "binder/expression/rel_expression.h"
+#include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "catalog/catalog_entry/node_table_id_pair.h"
+#include "common/constants.h"
 #include "common/enums/extend_direction_util.h"
 #include "common/enums/join_type.h"
 #include "common/enums/path_semantic.h"
@@ -19,6 +21,7 @@
 #include "function/aggregate_function.h"
 #include "function/arithmetic/vector_arithmetic_functions.h"
 #include "function/gds/rec_joins.h"
+#include "main/attached_database.h"
 #include "main/client_context.h"
 #include "planner/operator/extend/logical_extend.h"
 #include "planner/operator/extend/logical_recursive_extend.h"
@@ -1021,9 +1024,9 @@ static bool relTablesForExtend(const LogicalExtend& extend, std::vector<table_id
     }
     DASSERT(rel->getNumEntries() == 1);
     relGroupEntry = rel->getEntry(0)->ptrCast<RelGroupCatalogEntry>();
-    // Foreign-backed rel tables are scan-driven and own no CSR metadata to count
-    // from; let the regular aggregate pipeline scan them instead.
-    if (relGroupEntry->getScanFunction().has_value()) {
+    // Foreign-backed and extension-owned rel tables are scan-driven and own no CSR metadata
+    // to count from; let the regular aggregate pipeline scan them instead.
+    if (relGroupEntry->getScanFunction().has_value() || !isNativeRelGroupEntry(relGroupEntry)) {
         return false;
     }
     auto boundNodeTableIDs = extend.getBoundNode()->getTableIDsSet();
@@ -1180,6 +1183,11 @@ std::shared_ptr<LogicalOperator> CountRelTableOptimizer::visitAggregateReplace(
     // Get the rel group entry
     DASSERT(rel->getNumEntries() == 1);
     auto* relGroupEntry = rel->getEntry(0)->ptrCast<RelGroupCatalogEntry>();
+    if (auto* owner = relGroupEntry->getOwningCatalog();
+        owner != nullptr && owner->getAttachedDatabase() != nullptr &&
+        owner->getAttachedDatabase()->getDBType() != common::ATTACHED_LBUG_DB_TYPE) {
+        return op;
+    }
 
     // Determine the source and destination node table IDs based on extend direction.
     // If extendFromSource is true, then boundNode is the source and nbrNode is the destination.
@@ -1274,15 +1282,22 @@ std::shared_ptr<LogicalOperator> CountRelTableOptimizer::visitAggregateReplace(
     return projection;
 }
 
-// The count-chain fast paths iterate the committed node-group grid of native node tables and
-// read the CSR of native rel tables. Arrow-backed and icebug-disk tables have neither, so they
-// must be left to the regular plan.
+// The count-chain, degree-table, and reachable-count fast paths iterate the committed node-group
+// grid of native node tables and read the CSR of native rel tables exclusively through the main
+// StorageManager::Get(*clientContext). Arrow-backed, icebug-disk, and all attached database
+// tables (including ATTACHED_LBUG_DB_TYPE, whose tables live in a separate StorageManager) must
+// therefore be excluded here; only single-hop LogicalCountRelTable (visitAggregateReplace) routes
+// ATTACHED_LBUG_DB_TYPE via dbName.
 static bool isNativeRelGroupEntry(const RelGroupCatalogEntry* entry) {
-    return entry->getStorage().empty() && entry->getStorageFormat() == StorageFormat::NONE;
+    return entry->getStorage().empty() && entry->getStorageFormat() == StorageFormat::NONE &&
+           (entry->getOwningCatalog() == nullptr ||
+               entry->getOwningCatalog()->getAttachedDatabase() == nullptr);
 }
 
 static bool isNativeNodeEntry(const NodeTableCatalogEntry* entry) {
-    return entry->getStorage().empty() && entry->getStorageFormat() == StorageFormat::NONE;
+    return entry->getStorage().empty() && entry->getStorageFormat() == StorageFormat::NONE &&
+           (entry->getOwningCatalog() == nullptr ||
+               entry->getOwningCatalog()->getAttachedDatabase() == nullptr);
 }
 
 static LogicalOperator* skipProjections(LogicalOperator* op) {

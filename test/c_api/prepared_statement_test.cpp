@@ -1,3 +1,5 @@
+#include <limits>
+
 #include "c_api_test/c_api_test.h"
 
 using namespace lbug::main;
@@ -397,6 +399,29 @@ TEST_F(CApiPreparedStatementTest, BindDate) {
     ASSERT_EQ(value, 4);
     lbug_query_result_destroy(&result);
     lbug_prepared_statement_destroy(&preparedStatement);
+}
+
+TEST_F(CApiPreparedStatementTest, BindDateOutsideRange) {
+    auto connection = getConnection();
+    // Day 106752346 is 294247-12-31, the last valid DATE.
+    for (auto days :
+        {106752346 + 1, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()}) {
+        for (auto query :
+            {"RETURN dayname($1)", "RETURN date_part('dow', $1)", "RETURN CAST($1 AS STRING)"}) {
+            lbug_prepared_statement preparedStatement;
+            lbug_query_result result;
+            ASSERT_EQ(lbug_connection_prepare(connection, query, &preparedStatement), LbugSuccess);
+            ASSERT_EQ(lbug_prepared_statement_bind_date(&preparedStatement, "1", lbug_date_t{days}),
+                LbugSuccess);
+            ASSERT_EQ(lbug_connection_execute(connection, &preparedStatement, &result), LbugError);
+            char* message = lbug_query_result_get_error_message(&result);
+            EXPECT_STREQ(message, "Overflow exception: Date value is out of range")
+                << query << " " << days;
+            lbug_destroy_string(message);
+            lbug_query_result_destroy(&result);
+            lbug_prepared_statement_destroy(&preparedStatement);
+        }
+    }
 }
 
 TEST_F(CApiPreparedStatementTest, BindTimestamp) {

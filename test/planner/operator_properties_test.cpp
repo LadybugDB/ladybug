@@ -39,6 +39,7 @@ TEST(OperatorPropertiesTest, AllLogicalOperatorsAreUniqueAndAlgebraicallyConsist
             EXPECT_EQ(traits.limitAction, LimitPushDownAction::STOP) << name;
             EXPECT_EQ(traits.orderByAction, OrderByPushDownAction::STOP) << name;
             EXPECT_EQ(traits.filterAction, FilterPushDownAction::STOP) << name;
+            EXPECT_EQ(traits.boolFoldingAction, BoolFoldingAction::STOP) << name;
         }
 
         // Invariant 2: ORDER BY pass-through requires strict order preservation and must never
@@ -76,9 +77,24 @@ TEST(OperatorPropertiesTest, AllLogicalOperatorsAreUniqueAndAlgebraicallyConsist
         // Invariant 6: FILTER absorbs predicates; DISTINCT only splits on keys.
         if (type == LogicalOperatorType::FILTER) {
             EXPECT_EQ(traits.filterAction, FilterPushDownAction::ABSORB_FILTER);
+            EXPECT_EQ(traits.boolFoldingAction, BoolFoldingAction::FOLD_FILTER);
         }
         if (type == LogicalOperatorType::DISTINCT) {
             EXPECT_EQ(traits.filterAction, FilterPushDownAction::SPLIT_ON_GROUP_KEYS);
+        }
+
+        // Invariant 7: BoolFolding pass-through / fact-preserving operators must be pure non-leafs,
+        // and EXPLAIN / RECURSIVE_EXTEND must be STOP barriers.
+        if (traits.boolFoldingAction == BoolFoldingAction::PASS_THROUGH_CHILD_0 ||
+            traits.boolFoldingAction == BoolFoldingAction::PRESERVE_FACTS_ONLY) {
+            EXPECT_EQ(traits.sideEffect, SideEffectClass::PURE) << name;
+            EXPECT_NE(traits.pipelineBehavior, PipelineBehavior::LEAF_OR_SINK) << name;
+        }
+        if (type == LogicalOperatorType::EXPLAIN || type == LogicalOperatorType::RECURSIVE_EXTEND) {
+            EXPECT_EQ(traits.boolFoldingAction, BoolFoldingAction::STOP) << name;
+        }
+        if (type == LogicalOperatorType::EMPTY_RESULT) {
+            EXPECT_EQ(traits.boolFoldingAction, BoolFoldingAction::EMPTY_RESULT);
         }
     }
 }
@@ -144,6 +160,7 @@ TEST(OperatorPropertiesTest, DynamicSemanticsForJoinsAccumulatesOrderByAndAggreg
         EXPECT_EQ(getOperatorNullSupply(regAcc), regSem.nullSupply);
         EXPECT_EQ(regSem.limitAction, LimitPushDownAction::CAP_AND_PASS_THROUGH_CHILD_0);
         EXPECT_EQ(regSem.filterAction, FilterPushDownAction::PASS_THROUGH_IF_EVALUABLE);
+        EXPECT_EQ(regSem.boolFoldingAction, BoolFoldingAction::PRESERVE_FACTS_ONLY);
 
         LogicalAccumulate optAcc(AccumulateType::OPTIONAL_, {}, nullptr, dummy1);
         auto optSem = analyzeOperator(optAcc);
@@ -152,6 +169,7 @@ TEST(OperatorPropertiesTest, DynamicSemanticsForJoinsAccumulatesOrderByAndAggreg
         EXPECT_EQ(getOperatorNullSupply(optAcc), optSem.nullSupply);
         EXPECT_EQ(optSem.limitAction, LimitPushDownAction::CAP_AND_PASS_THROUGH_CHILD_0);
         EXPECT_EQ(optSem.filterAction, FilterPushDownAction::STOP);
+        EXPECT_EQ(optSem.boolFoldingAction, BoolFoldingAction::STOP);
     }
 
     // CROSS_PRODUCT REGULAR vs OPTIONAL_
@@ -190,9 +208,12 @@ TEST(OperatorPropertiesTest, DynamicSemanticsForJoinsAccumulatesOrderByAndAggreg
     {
         LogicalAggregate keyless({}, {}, dummy1);
         EXPECT_EQ(analyzeOperator(keyless).filterAction, FilterPushDownAction::STOP);
+        EXPECT_EQ(analyzeOperator(keyless).boolFoldingAction, BoolFoldingAction::STOP);
 
         LogicalAggregate keyed({varA}, {}, dummy1);
         EXPECT_EQ(analyzeOperator(keyed).filterAction, FilterPushDownAction::SPLIT_ON_GROUP_KEYS);
+        EXPECT_EQ(analyzeOperator(keyed).boolFoldingAction,
+            BoolFoldingAction::PASS_THROUGH_CHILD_0);
     }
 }
 

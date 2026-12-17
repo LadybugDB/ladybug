@@ -11,6 +11,7 @@
 #include "common/types/date_t.h"
 #include "common/types/int128_t.h"
 #include "common/types/interval_t.h"
+#include "common/types/temporal_arith.h"
 #include "common/types/timestamp_t.h"
 
 using namespace lbug::binder;
@@ -114,7 +115,26 @@ static timestamp_t bucketTimestamp(timestamp_t value, const interval_t& interval
         result > std::numeric_limits<int64_t>::max()) {
         throw OverflowException("time_bucket result is out of TIMESTAMP range.");
     }
-    return timestamp_t{static_cast<int64_t>(result)};
+    const timestamp_t bucket{static_cast<int64_t>(result)};
+    Timestamp::validate(bucket);
+    return bucket;
+}
+
+// Rejects a fixed-width bucket, in the unit of T, whose date part is outside the DATE range.
+template<typename T>
+static void validateFixedBucket(int64_t bucket) {
+    using temporal::Kind;
+    if constexpr (std::is_same_v<T, timestamp_sec_t>) {
+        Timestamp::validate(
+            timestamp_t{temporal::mul(bucket, Interval::MICROS_PER_SEC, Kind::TIMESTAMP)});
+    } else if constexpr (std::is_same_v<T, timestamp_ms_t>) {
+        Timestamp::validate(
+            timestamp_t{temporal::mul(bucket, Interval::MICROS_PER_MSEC, Kind::TIMESTAMP)});
+    } else if constexpr (std::is_same_v<T, timestamp_ns_t>) {
+        // Every int64 nanosecond value lies between the years 1677 and 2262.
+    } else {
+        Timestamp::validate(timestamp_t{bucket});
+    }
 }
 
 static date_t bucketDate(date_t value, const interval_t& interval) {
@@ -146,7 +166,9 @@ static T bucketTimestampValue(T value, const interval_t& interval) {
             bucketValue > std::numeric_limits<int64_t>::max()) {
             throw OverflowException("time_bucket result is out of range.");
         }
-        return T{static_cast<int64_t>(bucketValue)};
+        const auto bucket = static_cast<int64_t>(bucketValue);
+        validateFixedBucket<T>(bucket);
+        return T{bucket};
     }
 
     timestamp_t timestamp;

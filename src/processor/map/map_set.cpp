@@ -5,6 +5,7 @@
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "catalog/catalog_entry/rel_group_catalog_entry.h"
 #include "common/constants.h"
+#include "main/attached_database.h"
 #include "main/client_context.h"
 #include "planner/operator/extend/logical_extend.h"
 #include "planner/operator/persistent/logical_insert.h"
@@ -98,6 +99,15 @@ std::unique_ptr<NodeSetExecutor> PlanMapper::getNodeSetExecutor(
 std::unique_ptr<PhysicalOperator> PlanMapper::mapSetProperty(
     const LogicalOperator* logicalOperator) {
     auto set = logicalOperator->constPtrCast<LogicalSetProperty>();
+    for (const auto& info : set->getInfos()) {
+        if (auto* extAttachedDB =
+                tryGetExtensionAttachedDB(info.pattern->constCast<NodeOrRelExpression>());
+            extAttachedDB != nullptr) {
+            auto prevOperator = mapOperator(logicalOperator->getChild(0).get());
+            return extAttachedDB->getCatalog()->planSetProperty(*this, *set,
+                std::move(prevOperator));
+        }
+    }
     switch (set->getTableType()) {
     case TableType::NODE: {
         return mapSetNodeProperty(logicalOperator);
