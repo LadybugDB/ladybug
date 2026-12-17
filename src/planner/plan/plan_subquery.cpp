@@ -1,8 +1,10 @@
 #include <unordered_set>
 
+#include "binder/binder.h"
 #include "binder/expression/expression_util.h"
 #include "binder/expression/literal_expression.h"
 #include "binder/expression/subquery_expression.h"
+#include "binder/expression_binder.h"
 #include "binder/expression_visitor.h"
 #include "planner/operator/logical_hash_join.h"
 #include "planner/operator/operator_properties.h"
