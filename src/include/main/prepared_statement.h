@@ -49,7 +49,8 @@ struct CachedPreparedStatement {
 
     // Cached physical plan for fast re-execution. When canReuseCachedPlanWith returns true,
     // this operator-tree template is cloned and its sink state is refreshed for each call,
-    // avoiding the PlanMapper::mapOperator recursion entirely.
+    // avoiding the PlanMapper::mapOperator recursion entirely. copy() shares operator states, so
+    // the template keeps what the last execution left in them; it is dropped after a failed one.
     std::unique_ptr<processor::PhysicalPlan> physicalPlanCache;
     // Cached ResultSetDescriptors of every pipeline-head sink, in preorder position order.
     // Operator::copy() does not propagate descriptors, and multi-pipeline plans (e.g.
@@ -97,7 +98,8 @@ struct CachedPreparedStatement {
     // (operators, evaluators, print infos, schemas); pooled plans are reset via
     // prepareForReuse() and reused instead. Capped per thread: deeper reentrancy
     // (nested same-statement execution) falls back to fresh clones. Guarded by
-    // physicalPlanPoolMutex; entries are dropped with the statement.
+    // physicalPlanPoolMutex; entries are dropped with the statement, on rebind and after a
+    // failed execution.
     // Thread affinity is a perf hint only: plans are interchangeable across threads.
     // A stale entry from an exited thread is therefore safe to hand to a new thread
     // whose std::thread::id happens to compare equal, and empty per-thread vectors
