@@ -171,8 +171,13 @@ expression_vector ExpressionChildrenCollector::collectNodeChildren(const Express
 expression_vector ExpressionChildrenCollector::collectRelChildren(const Expression& expression) {
     expression_vector result;
     auto& rel = expression.constCast<RelExpression>();
-    result.push_back(rel.getSrcNode()->getInternalID());
-    result.push_back(rel.getDstNode()->getInternalID());
+    // The rel of a recursive pattern's predicate has no end nodes.
+    if (rel.getSrcNode() != nullptr) {
+        result.push_back(rel.getSrcNode()->getInternalID());
+    }
+    if (rel.getDstNode() != nullptr) {
+        result.push_back(rel.getDstNode()->getInternalID());
+    }
     for (auto& property : rel.getPropertyExpressions()) {
         result.push_back(property);
     }
