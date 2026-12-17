@@ -5,6 +5,7 @@
 #include "binder/expression/scalar_function_expression.h"
 #include "function/aggregate/count.h"
 #include "function/list/vector_list_functions.h"
+#include "main/client_context.h"
 #include "planner/operator/logical_aggregate.h"
 #include "planner/operator/logical_flatten.h"
 #include "planner/operator/logical_hash_join.h"
@@ -139,9 +140,20 @@ static bool isKDetermined(const std::shared_ptr<Expression>& needExpr,
     return false;
 }
 
+static bool isOverAccumulate(const LogicalOperator& chainBase) {
+    auto op = &chainBase;
+    while (op->getOperatorType() == LogicalOperatorType::FLATTEN) {
+        op = op->getChild(0).get();
+    }
+    return op->getOperatorType() == LogicalOperatorType::ACCUMULATE;
+}
+
 bool Planner::tryPreAggregateDistinctLeftChain(const expression_vector& keys,
     const expression_vector& aggregates, LogicalPlan& plan) {
     if (plan.isEmpty() || keys.empty()) {
+        return false;
+    }
+    if (!clientContext->getClientConfig()->enablePlanOptimizer) {
         return false;
     }
     struct CountDistinct {
@@ -334,6 +346,11 @@ bool Planner::tryPreAggregateDistinctLeftChain(const expression_vector& keys,
                 projExprs.push_back(key);
                 needProj = true;
             }
+        }
+        // A replayed first leg reads the accumulate below its join, and the unnest solver
+        // finds that accumulate only directly below the join.
+        if (needProj && isOverAccumulate(*baseOp)) {
+            return false;
         }
         if (needProj) {
             auto keyProj = std::make_shared<LogicalProjection>(projExprs, baseOp);
