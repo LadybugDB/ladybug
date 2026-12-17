@@ -365,7 +365,13 @@ BoundProjectionBody Binder::bindProjectionBody(const parser::ProjectionBody& pro
             orderByExprs = bindOrderByExpressions(projectionBody.getOrderByExpressions());
             expressionBinder.config.bindOrderByAfterAggregate = false;
         } else {
-            addToScope(aliases, projectionExprs);
+            // An item without an alias has an empty one, which is also the name of an anonymous
+            // pattern element.
+            for (auto i = 0u; i < aliases.size(); ++i) {
+                if (!aliases[i].empty()) {
+                    addToScope(aliases[i], projectionExprs[i]);
+                }
+            }
             orderByExprs = bindOrderByExpressions(projectionBody.getOrderByExpressions());
         }
         boundProjectionBody.setOrderByExpressions(std::move(orderByExprs),
