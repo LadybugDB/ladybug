@@ -173,8 +173,11 @@ void Planner::planMergeClause(const BoundUpdatingClause& updatingClause, Logical
 }
 
 void Planner::planSetClause(const BoundUpdatingClause& updatingClause, LogicalPlan& plan) {
-    appendAccumulate(plan);
     auto& setClause = updatingClause.constCast<BoundSetClause>();
+    for (auto& info : setClause.getInfos()) {
+        planSubqueryIfNecessary(info.columnData, plan);
+    }
+    appendAccumulate(plan);
     if (setClause.hasNodeInfo()) {
         appendSetProperty(setClause.getNodeInfos(), plan);
     }

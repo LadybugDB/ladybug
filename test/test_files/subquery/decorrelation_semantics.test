@@ -1273,6 +1273,24 @@ True|2
 -STATEMENT MATCH (x:A) WHERE x.id > 100 RETURN count(*);
 ---- 1
 4
+-LOG SubqueryAsWrittenValue
+-STATEMENT MATCH (a:A) WHERE a.id < 5 SET a.val = COUNT { MATCH (a)-[:R]->(:B) } RETURN a.id, a.val;
+---- 4
+1|2
+2|0
+3|1
+4|0
+-STATEMENT MATCH (a:A)-[e:E]->(b:A) WHERE b.id < 5 SET e.w = COUNT { MATCH (b)-[:R]->(:B) } RETURN a.id, e.w;
+---- 3
+1|0
+2|1
+3|0
+-STATEMENT MATCH (a:A) WHERE a.id < 5 SET a.flag = COUNT { MATCH (x:A) WHERE x.flag = 7 AND x.id < 5 } RETURN a.id, a.flag;
+---- 4
+1|2
+2|2
+3|2
+4|2
 ]
 
 -CASE DecorrelationSemantics
