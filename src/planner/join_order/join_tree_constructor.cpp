@@ -139,19 +139,19 @@ JoinTreeConstructor::IntermediateResult JoinTreeConstructor::constructNodeScan(
     auto newSubgraph = SubqueryGraph(queryGraph);
     newSubgraph.addQueryNode(nodeIdx);
     auto extraInfo = std::make_unique<ExtraScanTreeNodeInfo>();
-    // See Planner::planBaseTableScans for how we plan unnest correlated subqueries.
+    auto predicates =
+        Planner::getNewlyMatchedExprs(emptySubgraph, newSubgraph, queryGraphPredicates);
+    // See Planner::planBaseTableScans for how we plan unnest correlated subqueries. A predicate
+    // on the correlated node alone needs the full scan: no join applies it.
     if (planningInfo.subqueryType == SubqueryPlanningType::UNNEST_CORRELATED &&
-        planningInfo.containsCorrExpr(*node.getInternalID())) {
+        planningInfo.containsCorrExpr(*node.getInternalID()) && predicates.empty()) {
         extraInfo->nodeInfo = std::make_unique<NodeRelScanInfo>(expr, expression_vector{});
-        ;
         auto treeNode =
             std::make_shared<JoinTreeNode>(TreeNodeType::NODE_SCAN, std::move(extraInfo));
         return {treeNode, newSubgraph};
     }
-    auto properties = propertyCollection.getProperties(*expr);
-    auto predicates =
-        Planner::getNewlyMatchedExprs(emptySubgraph, newSubgraph, queryGraphPredicates);
-    auto nodeScanInfo = std::make_unique<NodeRelScanInfo>(expr, properties);
+    auto nodeScanInfo =
+        std::make_unique<NodeRelScanInfo>(expr, propertyCollection.getProperties(*expr));
     nodeScanInfo->predicates = predicates;
     extraInfo->nodeInfo = std::move(nodeScanInfo);
     auto treeNode = std::make_shared<JoinTreeNode>(TreeNodeType::NODE_SCAN, std::move(extraInfo));
