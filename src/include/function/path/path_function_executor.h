@@ -68,6 +68,10 @@ private:
     static common::ValueVector* getInternalIDsVector(common::ValueVector& listVector,
         common::struct_field_idx_t fieldIdx) {
         auto listDataVector = common::ListVector::getDataVector(&listVector);
+        // A path without a rel has rels of a struct type without fields, and every list is empty.
+        if (common::StructType::getNumFields(listDataVector->dataType) == 0) {
+            return nullptr;
+        }
         DASSERT(fieldIdx == common::StructType::getFieldIdx(listDataVector->dataType,
                                 common::InternalKeyword::ID));
         return common::StructVector::getFieldVector(listDataVector, fieldIdx).get();

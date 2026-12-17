@@ -40,3 +40,21 @@
 [3:12]|True
 [3:13,3:13]|False
 [3:13]|True
+
+-CASE PathWithoutRel
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2});
+---- ok
+-STATEMENT MATCH p = (a:A) RETURN a.id, is_trail(p), is_acyclic(p) ORDER BY a.id;
+---- 2
+1|True|True
+2|True|True
+-STATEMENT MATCH p = (a:A) WHERE is_trail(p) RETURN a.id ORDER BY a.id;
+---- 2
+1
+2
+-STATEMENT MATCH (a:A) OPTIONAL MATCH p = (a) RETURN a.id, is_trail(p) ORDER BY a.id;
+---- 2
+1|True
+2|True
