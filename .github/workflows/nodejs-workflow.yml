@@ -164,6 +164,22 @@ jobs:
         working-directory: tools/nodejs_api
         run: npm i --ignore-scripts
 
+      - name: Install ccache (macOS)
+        if: ${{ matrix.platform == 'darwin' }}
+        env:
+          PIP_BREAK_SYSTEM_PACKAGES: 1
+        run: |
+          # The ccache-bin wheel ships the official binary for x86_64/arm64
+          # macOS. Homebrew has no Intel macOS bottles, so `brew install
+          # ccache` compiles ccache (and LLVM) from source on macos-15-intel.
+          if ! command -v uv >/dev/null 2>&1; then
+            python3 -m pip install uv
+          fi
+          uv venv "$RUNNER_TEMP/ccache-venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/ccache-venv" uv pip install ccache-bin
+          echo "$RUNNER_TEMP/ccache-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/ccache-venv/bin/ccache" --version
+
       - name: Setup ccache (Linux/macOS)
         if: ${{ matrix.platform != 'win32' }}
         uses: hendrikmuhs/ccache-action@v1.2
@@ -221,14 +237,23 @@ jobs:
           make GEN=Ninja nodejs
           ccache -s
 
-      - name: Install OpenSSL 3 (macOS)
+      - name: Setup pixi (macOS)
+        if: runner.os == 'macOS'
+        uses: prefix-dev/setup-pixi@v0.9.4
+        with:
+          pixi-version: v0.68.1
+          cache: false
+
+      - name: Configure OpenSSL 3 (macOS)
         if: runner.os == 'macOS'
         run: |
-          # Pin to OpenSSL 3: Homebrew now also ships openssl@4, which CMake
-          # would otherwise prefer. The top-level CMakeLists enforces OpenSSL 3
-          # via a version guard, so point CMake at openssl@3 explicitly.
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          # OpenSSL 3 comes from the pixi env (pixi.toml). Homebrew no longer
+          # publishes Intel macOS bottles, so `brew install openssl@3` builds
+          # from source on macos-15-intel. The top-level CMakeLists enforces
+          # OpenSSL 3 via a version guard, so point CMake at it explicitly.
+          prefix="${GITHUB_WORKSPACE}/.pixi/envs/default"
+          test -f "${prefix}/include/openssl/ssl.h"
+          echo "OPENSSL_ROOT_DIR=${prefix}" >> "$GITHUB_ENV"
 
       - name: Build Node.js native module (non-Windows)
         if: ${{ matrix.platform != 'win32' }}
