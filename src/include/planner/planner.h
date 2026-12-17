@@ -200,6 +200,8 @@ public:
         const binder::expression_vector& predicates, LogicalPlan& leftPlan,
         std::shared_ptr<binder::BoundJoinHintNode> hint);
     void planSubquery(const std::shared_ptr<binder::Expression>& subquery, LogicalPlan& outerPlan);
+    void appendBoundNodeNotNullFilters(const binder::QueryGraphCollection& queryGraphCollection,
+        const binder::expression_vector& correlatedExprs, LogicalPlan& innerPlan);
     void planSubqueryIfNecessary(std::shared_ptr<binder::Expression> expression, LogicalPlan& plan);
 
     static binder::expression_vector getCorrelatedExprs(

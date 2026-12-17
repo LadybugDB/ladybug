@@ -2464,6 +2464,23 @@ void Planner::planRegularMatch(const QueryGraphCollection& queryGraphCollection,
     }
 }
 
+// The join back to the outer rows matches NULL keys, which is right for a correlated value. A
+// node that the subquery matches again is different: a NULL one matches nothing.
+void Planner::appendBoundNodeNotNullFilters(const QueryGraphCollection& queryGraphCollection,
+    const expression_vector& correlatedExprs, LogicalPlan& innerPlan) {
+    expression_set correlated{correlatedExprs.begin(), correlatedExprs.end()};
+    Binder binder(clientContext);
+    ExpressionBinder expressionBinder(&binder, clientContext);
+    for (auto& node : queryGraphCollection.getQueryNodes()) {
+        if (!correlated.contains(node->getInternalID())) {
+            continue;
+        }
+        appendFilter(expressionBinder.bindNullOperatorExpression(ExpressionType::IS_NOT_NULL,
+                         expression_vector{node->getInternalID()}),
+            innerPlan);
+    }
+}
+
 void Planner::planSubquery(const std::shared_ptr<Expression>& expression, LogicalPlan& outerPlan) {
     DASSERT(expression->expressionType == ExpressionType::SUBQUERY);
     auto subquery = expression->ptrCast<SubqueryExpression>();
@@ -2525,6 +2542,8 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
         }
         innerPlan =
             planQueryGraphCollectionInNewContext(*subquery->getQueryGraphCollection(), info);
+        appendBoundNodeNotNullFilters(*subquery->getQueryGraphCollection(), correlatedExprs,
+            innerPlan);
         appendAccumulate(correlatedExprs, outerPlan);
     }
     switch (subquery->getSubqueryType()) {
