@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "common/enums/extend_direction.h"
 #include "common/exception/runtime.h"
 #include "planner/operator/logical_operator.h"
@@ -86,7 +88,13 @@ public:
 
     std::vector<common::table_id_t> getNodeTableIDs() const { return nodeTableIDs; }
 
-    void addTarget(const LogicalOperator* op) { targetOps.push_back(op); }
+    // A logical plan reused without its physical plan is mapped again on every execution, and
+    // mapping a recursive extend or a GDS call adds that operator as a target each time.
+    void addTarget(const LogicalOperator* op) {
+        if (std::ranges::find(targetOps, op) == targetOps.end()) {
+            targetOps.push_back(op);
+        }
+    }
     std::vector<const LogicalOperator*> getTargetOperators() const { return targetOps; }
 
     std::unique_ptr<LogicalOperator> copy() override {

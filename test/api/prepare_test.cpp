@@ -12,6 +12,8 @@
 #include "catalog/catalog.h"
 #include "common/vector/value_vector.h"
 #include "function/gds/gds.h"
+#include "planner/operator/logical_plan.h"
+#include "planner/operator/sip/logical_semi_masker.h"
 #include "processor/result/factorized_table.h"
 
 using namespace lbug::common;
@@ -1194,6 +1196,37 @@ TEST_F(ApiTest, EnableCachedPreparedStatementSetting) {
 
     // Restore the default.
     ASSERT_TRUE(conn->query("CALL enable_cached_prepared_statement='both';")->isSuccess());
+}
+
+static uint64_t countSemiMaskTargets(const lbug::planner::LogicalOperator& op) {
+    uint64_t count = 0;
+    if (op.getOperatorType() == lbug::planner::LogicalOperatorType::SEMI_MASKER) {
+        count += op.constCast<lbug::planner::LogicalSemiMasker>().getTargetOperators().size();
+    }
+    for (auto i = 0u; i < op.getNumChildren(); i++) {
+        count += countSemiMaskTargets(*op.getChild(i));
+    }
+    return count;
+}
+
+// A prepared statement whose physical plan is not kept maps its logical plan again on every
+// execution. Mapping a recursive extend with a node predicate must not grow the plan.
+TEST_F(ApiTest, RemappedPlanKeepsSemiMaskTargets) {
+    ASSERT_TRUE(conn->query("CALL enable_cached_prepared_statement='none'")->isSuccess());
+    auto prepared = conn->prepare("MATCH (a:person)-[:knows*1..2 (r, n | WHERE n.age > 20)]->"
+                                  "(b:person) WHERE a.ID = 0 RETURN count(*)");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    const auto& manager = conn->getClientContext()->getCachedPreparedStatementManager();
+    const auto& plan = *manager.getCachedStatement(prepared->getName())->logicalPlan;
+    std::vector<uint64_t> numTargets;
+    for (auto run = 0; run < 3; run++) {
+        auto result = conn->executeWithParams(prepared.get(), {});
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(TestHelper::convertResultToString(*result), std::vector<std::string>{"9"});
+        numTargets.push_back(countSemiMaskTargets(*plan.getLastOperator()));
+    }
+    EXPECT_GT(numTargets[0], 0u);
+    EXPECT_EQ(numTargets, std::vector<uint64_t>(3, numTargets[0]));
 }
 
 // A predicate built only from parameters reads nothing from the input, so it holds for every row
