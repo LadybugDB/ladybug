@@ -47,6 +47,10 @@ bool Planner::findCorrelatedPrimaryKeyLookupKey(const QueryGraphCollection& quer
         return false;
     }
     auto node = queryGraph->getQueryNode(0);
+    // The lookup produces the node. A node the outer query already binds is joined on.
+    if (outerSchema.isExpressionInScope(*node->getInternalID())) {
+        return false;
+    }
     auto tableIDs = node->getTableIDs();
     if (tableIDs.size() != 1) {
         return false;
