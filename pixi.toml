@@ -15,3 +15,7 @@ libadbc-driver-manager = ">=1.11.0,<2"
 # shared object file". Revisit once conda-forge's arrow/simdjson are coherent.
 libarrow = ">=25.0.0,<26"
 llvm-openmp = ">=22.1.8,<23"
+# CI macOS builds take OpenSSL 3 from the pixi env. Homebrew no longer
+# publishes Intel macOS bottles, so `brew install openssl@3` builds from
+# source on macos-15-intel. CMake enforces the 3.x version (CMakeLists.txt).
+openssl = "3.*"

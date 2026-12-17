@@ -178,6 +178,38 @@ jobs:
         run: |
           git submodule update --init dataset benchmark # needed for demo db
 
+      - name: Install uv
+        run: pip3 install uv
+
+      - name: Install ccache (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          # The ccache-bin wheel ships the official binary for x86_64/arm64
+          # macOS. Installing via Homebrew compiles ccache (and LLVM) from
+          # source on Intel runners because Homebrew publishes no Intel macOS
+          # bottles.
+          uv venv "$RUNNER_TEMP/ccache-venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/ccache-venv" uv pip install ccache-bin
+          echo "$RUNNER_TEMP/ccache-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/ccache-venv/bin/ccache" --version
+
+      - name: Setup pixi (macOS)
+        if: matrix.platform == 'macos'
+        uses: prefix-dev/setup-pixi@v0.9.4
+        with:
+          pixi-version: v0.68.1
+          cache: false
+
+      - name: Configure OpenSSL 3 (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          # OpenSSL 3 comes from the pixi env (pixi.toml). Homebrew no longer
+          # publishes Intel macOS bottles, so `brew install openssl@3` builds
+          # from source on macos-15-intel.
+          prefix="${GITHUB_WORKSPACE}/.pixi/envs/default"
+          test -f "${prefix}/include/openssl/ssl.h"
+          echo "OPENSSL_ROOT_DIR=${prefix}" >> "$GITHUB_ENV"
+
       - name: Setup ccache
         if: matrix.platform != 'windows'
         uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639 # v1.2.20
@@ -232,9 +264,6 @@ jobs:
           Add-MpPreference -ExclusionPath "D:\c"
           Add-MpPreference -ExclusionPath "D:\t"
 
-      - name: Install uv
-        run: pip3 install uv
-
       - name: Build
         env:
           CMAKE_C_COMPILER_LAUNCHER: ccache
@@ -251,11 +280,7 @@ jobs:
             make release
           else
             if [ "$RUNNER_OS" = "macOS" ]; then
-              # Pin to OpenSSL 3: Homebrew now also ships openssl@4, which CMake
-              # would otherwise prefer. The build and all macOS packaging scripts
-              # assume OpenSSL 3 (libssl.3/libcrypto.3).
-              brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-              export EXTRA_CMAKE_FLAGS="$EXTRA_CMAKE_FLAGS -DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)"
+              export EXTRA_CMAKE_FLAGS="$EXTRA_CMAKE_FLAGS -DOPENSSL_ROOT_DIR=${OPENSSL_ROOT_DIR}"
               make relwithdebinfo
             else
               # Probe system for libssl.so.3 (various distro layouts) and set EXTRA_CMAKE_FLAGS so CMake finds OpenSSL 3
