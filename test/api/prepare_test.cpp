@@ -926,9 +926,9 @@ TEST_F(ApiTest, RepeatedAggregateCachedPlanWithChangingGroupCount) {
     ASSERT_TRUE(cachedPlanExists(conn.get(), *distinctLimit));
 }
 
-// An execution that fails after the aggregate flushed tuples into its partition queues leaves them
-// there, and the next execution of the cached plan must drop them. With 100,000 keys, the
-// thread-local tables fill up and flush into the queues before the cast fails on the last row.
+// An execution that fails after the aggregate flushed tuples into its partition queues must not
+// leave them to the next execution. With 100,000 keys, the thread-local tables fill up and flush
+// into the queues before the cast fails on the last row.
 TEST_F(ApiTest, RepeatedAggregateCachedPlanAfterFailedExecution) {
     ASSERT_TRUE(conn->query("CREATE NODE TABLE U(id INT64, PRIMARY KEY(id))")->isSuccess());
     ASSERT_TRUE(conn->query("UNWIND range(0, 99999) AS i CREATE (:U {id: i})")->isSuccess());
@@ -1839,4 +1839,117 @@ TEST_F(ApiTest, DestroyPreparedStatementWhileAnotherExecutes) {
     stop.store(true);
     destroyer.join();
     ASSERT_EQ(firstWrong, "");
+}
+
+static std::unique_ptr<Database> createSmallBufferPoolDatabase() {
+    SystemConfig config;
+    config.bufferPoolSize = 64 * 1024 * 1024;
+    config.maxNumThreads = 1;
+    return std::make_unique<Database>(":memory:", config);
+}
+
+static void assertBufferPoolFull(QueryResult& result) {
+    ASSERT_FALSE(result.isSuccess());
+    ASSERT_NE(result.getErrorMessage().find("buffer pool is full"), std::string::npos)
+        << result.getErrorMessage();
+}
+
+// A cached physical plan shares operator states with the plan that ran, so a failed execution
+// must not leave the tuples it had collected pinned in the buffer pool for other queries (#1933).
+TEST_F(ApiTest, FailedExecutionReleasesCachedPlanMemory) {
+    auto database = createSmallBufferPoolDatabase();
+    auto conn1 = std::make_unique<Connection>(database.get());
+    auto conn2 = std::make_unique<Connection>(database.get());
+    auto prepared = conn1->prepare("UNWIND range(1, $n) AS x RETURN count(DISTINCT x)");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    assertBufferPoolFull(
+        *conn1->execute(prepared.get(), std::make_pair(std::string("n"), int64_t{4000000})));
+    auto other = conn2->query("UNWIND range(1, 200000) AS x RETURN count(DISTINCT x)");
+    ASSERT_TRUE(other->isSuccess()) << other->getErrorMessage();
+    checkTuple(other->getNext().get(), "200000\n");
+    ASSERT_FALSE(cachedPlanExists(conn1.get(), *prepared));
+    auto again = conn1->execute(prepared.get(), std::make_pair(std::string("n"), int64_t{10}));
+    ASSERT_TRUE(again->isSuccess()) << again->getErrorMessage();
+    checkTuple(again->getNext().get(), "10\n");
+    ASSERT_TRUE(cachedPlanExists(conn1.get(), *prepared));
+}
+
+// A failed execution drops the cached plan, so the next one maps the same logical plan again; its
+// semi-mask targets must not grow with every failure.
+TEST_F(ApiTest, FailedExecutionsKeepSemiMaskTargets) {
+    auto prepared = conn->prepare("MATCH (a:person)-[:knows*1..2 (r, n | WHERE n.age > 20)]->"
+                                  "(b:person) WHERE a.ID = 0 RETURN count(*), sum(to_int64($s))");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    const auto& manager = conn->getClientContext()->getCachedPreparedStatementManager();
+    std::vector<uint64_t> numTargets;
+    for (auto run = 0; run < 3; run++) {
+        auto failed =
+            conn->execute(prepared.get(), std::make_pair(std::string("s"), std::string("x")));
+        ASSERT_FALSE(failed->isSuccess());
+        auto result =
+            conn->execute(prepared.get(), std::make_pair(std::string("s"), std::string("0")));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(TestHelper::convertResultToString(*result), std::vector<std::string>{"9|0"});
+        const auto& plan = *manager.getCachedStatement(prepared->getName())->logicalPlan;
+        numTargets.push_back(countSemiMaskTargets(*plan.getLastOperator()));
+    }
+    EXPECT_GT(numTargets[0], 0u);
+    EXPECT_EQ(numTargets, std::vector<uint64_t>(3, numTargets[0]));
+}
+
+static uint64_t countPooledPlans(Connection* conn, const PreparedStatement& ps) {
+    auto* cachedStatement =
+        conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+            ps.getName());
+    std::lock_guard lock{cachedStatement->physicalPlanPoolMutex};
+    uint64_t count = 0;
+    for (const auto& [thread, plans] : cachedStatement->physicalPlanPool) {
+        count += plans.size();
+    }
+    return count;
+}
+
+// Pooled plans share the template's operator states too. Plans are pooled per thread, so the
+// statement first runs twice on another thread, leaving one plan in that thread's pool.
+TEST_F(ApiTest, FailedExecutionReleasesPooledPlanMemory) {
+    auto database = createSmallBufferPoolDatabase();
+    auto conn1 = std::make_unique<Connection>(database.get());
+    auto conn2 = std::make_unique<Connection>(database.get());
+    auto prepared = conn1->prepare("UNWIND range(1, $n) AS x RETURN count(DISTINCT x)");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    std::thread([&] {
+        for (auto run = 0; run < 2; run++) {
+            auto result =
+                conn1->execute(prepared.get(), std::make_pair(std::string("n"), int64_t{10}));
+            ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        }
+    }).join();
+    ASSERT_EQ(countPooledPlans(conn1.get(), *prepared), 1u);
+    assertBufferPoolFull(
+        *conn1->execute(prepared.get(), std::make_pair(std::string("n"), int64_t{4000000})));
+    auto other = conn2->query("UNWIND range(1, 200000) AS x RETURN count(DISTINCT x)");
+    ASSERT_TRUE(other->isSuccess()) << other->getErrorMessage();
+    checkTuple(other->getNext().get(), "200000\n");
+    ASSERT_EQ(countPooledPlans(conn1.get(), *prepared), 0u);
+}
+
+// The issue's graph and its failing query; the follow-up query runs as a literal (#1933).
+TEST_F(ApiTest, FailedVarLengthExecutionReleasesCachedPlanMemory) {
+    auto database = createSmallBufferPoolDatabase();
+    auto connection = std::make_unique<Connection>(database.get());
+    // Two parallel edges each way: the number of paths doubles with every hop.
+    for (auto query : {"CREATE NODE TABLE N(id INT64, PRIMARY KEY(id))",
+             "CREATE REL TABLE R(FROM N TO N)", "CREATE (:N {id: 0}), (:N {id: 1})",
+             "MATCH (a:N {id: 0}), (b:N {id: 1}) CREATE (a)-[:R]->(b), (a)-[:R]->(b), "
+             "(b)-[:R]->(a), (b)-[:R]->(a)"}) {
+        auto result = connection->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    auto prepared = connection->prepare("MATCH (a:N {id: $id})-[:R*1..30]->(b:N) RETURN count(*)");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    assertBufferPoolFull(
+        *connection->execute(prepared.get(), std::make_pair(std::string("id"), int64_t{0})));
+    auto other = connection->query("UNWIND range(1, 1000000) AS x RETURN count(DISTINCT x)");
+    ASSERT_TRUE(other->isSuccess()) << other->getErrorMessage();
+    checkTuple(other->getNext().get(), "1000000\n");
 }

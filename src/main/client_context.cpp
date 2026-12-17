@@ -80,6 +80,16 @@ struct InternalCatalogFlagGuard {
 private:
     ClientContext& context;
 };
+
+// The template and its pooled clones share operator states (result tables, hash tables, sort
+// runs) with every plan executed from them. The caller holds ClientContext::mtx; this only
+// destroys plans and claims no buffer-pool memory.
+void clearCachedPhysicalPlan(CachedPreparedStatement& cachedStatement) {
+    cachedStatement.physicalPlanCache.reset();
+    cachedStatement.sinkResultSetDescriptors.clear();
+    std::lock_guard poolLock{cachedStatement.physicalPlanPoolMutex};
+    cachedStatement.physicalPlanPool.clear();
+}
 } // namespace
 
 ActiveQuery::ActiveQuery() : interrupted{false} {}
@@ -493,15 +503,9 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
         cachedStatement->modifiedAttachedDatabases =
             std::move(newCachedStatement->modifiedAttachedDatabases);
         cachedStatement->needsRebind = false;
-        cachedStatement->physicalPlanCache.reset();
-        cachedStatement->sinkResultSetDescriptors.clear();
-        // The pool holds operator trees cloned from the previous template (bound for the
-        // previous parameter types / catalog version). They reference stale evaluators and
-        // descriptors and must not be served for the rebound plan.
-        {
-            std::lock_guard poolLock{cachedStatement->physicalPlanPoolMutex};
-            cachedStatement->physicalPlanPool.clear();
-        }
+        // The template and the pooled trees were built from the previous logical plan (previous
+        // parameter types / catalog version) and must not serve the rebound one.
+        clearCachedPhysicalPlan(*cachedStatement);
         return executeNoLock(newPreparedStatement.get(), cachedStatement, queryID, {}, true);
     }
     cachedStatement->needsRebind = true;
@@ -1112,7 +1116,7 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
                 // Recycle fast-path plans for reuse by later executions on this thread.
                 // Mapper-built plans are always fresh (and may carry baked parameters),
                 // so only pooled/template-cloned plans go back. Skipped on exception:
-                // the plan is then destroyed, and the next execution clones afresh.
+                // the plan is then destroyed, and the catch below drops the template and pool.
                 // A zero `physical_plan_pool_per_thread` drops the plan instead.
                 if (pooledPlan) {
                     recyclePooledPhysicalPlan(cachedStatement, std::move(physicalPlan),
@@ -1124,6 +1128,9 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
                 !isTransactionStatement /*shouldCommitAutoTransaction*/));
     } catch (std::exception& e) {
         useInternalCatalogEntry_ = false;
+        // Whatever the failed plan collected is still referenced by the template; release it now
+        // rather than at this statement's next execution.
+        clearCachedPhysicalPlan(*cachedStatement);
         return handleFailedExecution(queryID, e);
     }
     const auto memoryManager = storage::MemoryManager::Get(*this);
