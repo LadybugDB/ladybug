@@ -151,3 +151,18 @@ Binder exception: Cannot bind n as node pattern.
 1|False
 2|True
 2|True
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a) WHERE EXISTS { MATCH (a)-[:R]->(:B) } RETURN a.id, p IS NULL;
+---- 2
+1|False
+2|True
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a) WHERE COUNT { MATCH (a)-[:R]->(:B) } > 0 RETURN a.id, p IS NULL, length(p);
+---- 2
+1|False|0
+2|True|
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a) WHERE any(z IN [1] WHERE z = a.flag) RETURN a.id, p IS NULL;
+---- 2
+1|False
+2|True
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a MATCH (a) WHERE EXISTS { MATCH (c:B) } MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10

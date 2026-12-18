@@ -69,7 +69,7 @@ private:
     BinderScope(const BinderScope& other)
         : expressions{other.expressions}, nameToExprIdx{other.nameToExprIdx},
           memorizedNodeNameToEntries{other.memorizedNodeNameToEntries},
-          recursiveRels{other.recursiveRels} {}
+          nodeReplacement{other.nodeReplacement}, recursiveRels{other.recursiveRels} {}
 
 private:
     // Expressions in scope. Order should be preserved.
