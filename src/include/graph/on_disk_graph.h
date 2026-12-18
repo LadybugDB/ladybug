@@ -64,8 +64,8 @@ public:
             return tableScanState->outState->getSelVector();
         }
 
-        bool next(evaluator::ExpressionEvaluator* predicate, common::SemiMask* nbrNodeMask,
-            storage::NodeVisibilityCache* nbrVisibility);
+        bool next(evaluator::ExpressionEvaluator* predicate, bool selectRowByRow,
+            common::SemiMask* nbrNodeMask, storage::NodeVisibilityCache* nbrVisibility);
         void initScan() const;
 
         common::RelDataDirection getDirection() const { return tableScanState->direction; }
@@ -84,6 +84,9 @@ private:
     common::DataChunk propertyVectors;
 
     std::unique_ptr<evaluator::ExpressionEvaluator> relPredicateEvaluator;
+    // A list lambda evaluates once per call and reads the vectors of its body at one position,
+    // so a predicate with one is evaluated on one edge at a time.
+    bool selectRowByRow = false;
     common::SemiMask* nbrNodeMask = nullptr;
     std::optional<storage::NodeVisibilityCache> nbrVisibility;
 
