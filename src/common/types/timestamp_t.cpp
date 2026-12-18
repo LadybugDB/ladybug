@@ -388,7 +388,7 @@ timestamp_t Timestamp::fromEpochSeconds(int64_t sec) {
 // LCOV_EXCL_STOP
 
 timestamp_t Timestamp::fromEpochNanoSeconds(int64_t ns) {
-    return fromEpochMicroSeconds(ns / 1000);
+    return fromEpochMicroSeconds(temporal::floorDiv(ns, Interval::NANOS_PER_MICRO));
 }
 
 int32_t Timestamp::getTimestampPart(DatePartSpecifier specifier, timestamp_t timestamp) {
@@ -445,11 +445,11 @@ int64_t Timestamp::getEpochNanoSeconds(const timestamp_t& timestamp) {
 }
 
 int64_t Timestamp::getEpochMilliSeconds(const timestamp_t& timestamp) {
-    return timestamp.value / Interval::MICROS_PER_MSEC;
+    return temporal::floorDiv(timestamp.value, Interval::MICROS_PER_MSEC);
 }
 
 int64_t Timestamp::getEpochSeconds(const timestamp_t& timestamp) {
-    return timestamp.value / Interval::MICROS_PER_SEC;
+    return temporal::floorDiv(timestamp.value, Interval::MICROS_PER_SEC);
 }
 
 timestamp_t Timestamp::getCurrentTimestamp() {
