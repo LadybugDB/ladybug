@@ -72,3 +72,82 @@ Bob|ABFsUni
 -STATEMENT MATCH p = (a:person)-[:knows]->(b:person) UNWIND nodes(p) AS n MATCH (n)-[]->() RETURN COUNT(*);
 ---- error
 Binder exception: Cannot bind n as node pattern.
+
+# A path reads the properties of its nodes. A node that UNWIND takes out of a list arrives with
+# its ID alone, so the MATCH has to scan them.
+-CASE PathOverUnwoundNode
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM A TO B);
+---- ok
+-STATEMENT CREATE (:A {id: 1, flag: 1}), (:A {id: 2, flag: 0}), (:B {id: 10});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 10}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[1]
+2|[0]
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a)-[:R]->(b:B) RETURN a.id, properties(nodes(p), 'id');
+---- 1
+1|[1,10]
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a) WHERE a.flag = 1 RETURN a.id, p IS NULL, length(p);
+---- 2
+1|False|0
+2|True|
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a) WHERE false RETURN a.id, p IS NULL;
+---- 2
+1|True
+2|True
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[1]
+2|[0]
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a)-[:R]->(b:B) RETURN a.id, length(p), properties(nodes(p), 'id');
+---- 2
+1|1|[1,10]
+2||
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a)-[:R*1..2]->(b:B) RETURN a.id, p IS NULL;
+---- 2
+1|False
+2|True
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a RETURN a.id, COUNT { MATCH p = (a)-[:R]->(:B) WHERE length(p) = 1 };
+---- 2
+1|1
+2|0
+-STATEMENT CALL enable_plan_optimizer=false;
+---- ok
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[1]
+2|[0]
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a)-[:R]->(b:B) RETURN a.id, length(p), properties(nodes(p), 'id');
+---- 2
+1|1|[1,10]
+2||
+-STATEMENT CALL enable_plan_optimizer=true;
+---- ok
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a) WHERE a.flag = 1 AND length(p) = 0 RETURN a.id, p IS NULL;
+---- 2
+1|False
+2|True
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a RETURN a.id, EXISTS { MATCH p = (a) WHERE properties(nodes(p), 'flag')[1] = 1 };
+---- 2
+1|True
+2|False
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH (a {flag: 1})-[:R]->(b:B) RETURN a.id, b.id;
+---- 2
+1|10
+2|
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a RETURN a.id, EXISTS { MATCH (a {flag: 0}) };
+---- 2
+1|False
+2|True
+-STATEMENT MATCH (x:A), (y:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a) WHERE a.flag = 1 RETURN a.id, p IS NULL;
+---- 4
+1|False
+1|False
+2|True
+2|True

@@ -238,6 +238,7 @@ CorrelatedLegPlan Planner::planCorrelatedLeg(CorrelatedOptionalLegDecision decis
     auto info = QueryGraphPlanningInfo();
     info.hint = std::move(hint);
     info.corrExprsCard = outerPlan.getCardinality();
+    info.unwoundNodeIDs = unwoundNodeIDs;
     CorrelatedLegPlan leg;
     leg.decision = decision;
     const auto strategy = decision.decide();
@@ -338,9 +339,6 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
         correlatedExprs =
             getCorrelatedExprs(queryGraphCollection, legPredicates, leftPlan.getSchema());
     }
-    // A matched flag belongs to a path over a node bound before the clause, so the leg is
-    // correlated on that node.
-    DASSERT(matchedFlag == nullptr || !correlatedExprs.empty());
     auto info = QueryGraphPlanningInfo();
     info.hint = hint;
     if (leftPlan.isEmpty()) {
@@ -355,6 +353,9 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
         // Plan uncorrelated subquery (think of this as a CTE)
         info.predicates = legPredicates;
         auto rightPlan = planQueryGraphCollection(queryGraphCollection, info);
+        if (matchedFlag != nullptr) {
+            appendMatchedFlag(matchedFlag, rightPlan);
+        }
         appendUncorrelatedLegJoin(AccumulateType::OPTIONAL_, std::move(mark), rightPlan, leftPlan);
         return;
     }
@@ -431,6 +432,7 @@ void Planner::planRegularMatch(const QueryGraphCollection& queryGraphCollection,
         info.subqueryType = SubqueryPlanningType::UNNEST_CORRELATED;
         info.corrExprs = joinNodeIDs;
         info.corrExprsCard = leftPlan.getCardinality();
+        info.unwoundNodeIDs = unwoundNodeIDs;
         auto rightPlan = planQueryGraphCollectionInNewContext(queryGraphCollection, info);
         if (leftPlan.hasUpdate()) {
             appendHashJoin(joinNodeIDs, JoinType::INNER, rightPlan, leftPlan, leftPlan);

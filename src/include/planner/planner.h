@@ -45,10 +45,15 @@ struct QueryGraphPlanningInfo {
     SubqueryPlanningType subqueryType = SubqueryPlanningType::NONE;
     binder::expression_vector corrExprs;
     cardinality_t corrExprsCard = 0;
+    // IDs of the correlated nodes that UNWIND took out of a list. Such a node arrives with its ID
+    // alone, so the properties read from it have to be scanned.
+    binder::expression_set unwoundNodeIDs;
     // Join hint info.
     std::shared_ptr<binder::BoundJoinHintNode> hint = nullptr;
 
     bool containsCorrExpr(const binder::Expression& expr) const;
+    bool needsPropertyScan(const binder::NodeExpression& node,
+        const binder::expression_vector& properties) const;
 };
 
 // Clause whose correlated leg Planner::planCorrelatedLeg decorrelates.
@@ -537,6 +542,7 @@ public:
 private:
     main::ClientContext* clientContext;
     PropertyExprCollection propertyExprCollection;
+    binder::expression_set unwoundNodeIDs;
     CardinalityEstimator cardinalityEstimator;
     JoinOrderEnumeratorContext context;
     const QueryGraphPlanningInfo* currentQueryGraphPlanningInfo = nullptr;

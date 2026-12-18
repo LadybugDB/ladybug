@@ -2,6 +2,7 @@
 #include "binder/query/reading_clause/bound_load_from.h"
 #include "binder/query/reading_clause/bound_match_clause.h"
 #include "binder/query/reading_clause/bound_table_function_call.h"
+#include "binder/query/reading_clause/bound_unwind_clause.h"
 #include "planner/planner.h"
 
 using namespace lbug::binder;
@@ -58,6 +59,10 @@ void Planner::planUnwindClause(const BoundReadingClause& boundReadingClause, Log
         appendDummyScan(plan);
     }
     appendUnwind(boundReadingClause, plan);
+    auto& unwindClause = boundReadingClause.constCast<BoundUnwindClause>();
+    if (unwindClause.getIDExpr() != nullptr) {
+        unwoundNodeIDs.insert(unwindClause.getIDExpr());
+    }
 }
 
 class PredicatesDependencyAnalyzer {
