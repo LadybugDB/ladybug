@@ -77,8 +77,11 @@ LogicalPlan Planner::planQueryGraphCollectionInNewContext(
 }
 
 static int32_t getConnectedQueryGraphIdx(const QueryGraphCollection& queryGraphCollection,
-    const QueryGraphPlanningInfo& info) {
+    const QueryGraphPlanningInfo& info, const std::vector<bool>& skipGraph) {
     for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
+        if (skipGraph[i]) {
+            continue;
+        }
         auto queryGraph = queryGraphCollection.getQueryGraph(i);
         for (auto& queryNode : queryGraph->getQueryNodes()) {
             if (info.containsCorrExpr(*queryNode->getInternalID())) {
@@ -93,21 +96,18 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
     const QueryGraphPlanningInfo& info) {
     DASSERT(queryGraphCollection.getNumQueryGraphs() > 0);
     auto& corrExprs = info.corrExprs;
-    int32_t queryGraphIdxToPlanExpressionsScan = -1;
-    if (info.subqueryType == SubqueryPlanningType::CORRELATED) {
-        // Pick a query graph to plan ExpressionsScan. If -1 is returned, we fall back to cross
-        // product.
-        queryGraphIdxToPlanExpressionsScan = getConnectedQueryGraphIdx(queryGraphCollection, info);
-    }
-    // First pass: determine which disconnected graphs contain only correlated nodes.
-    // These patterns reference already-bound variables without adding new constraints
-    // (e.g. `(n3)` in OPTIONAL MATCH where n3 is from the outer plan). Skipping them
-    // avoids a full node-table scan that would artificially multiply cardinality (#697).
+    // CORRELATED planning plans every query graph but the one that carries the ExpressionsScan in
+    // isolation, so a graph of only correlated nodes and no rels (e.g. `(n3)` in OPTIONAL MATCH
+    // where n3 is from the outer plan) would be a full node-table scan that multiplies cardinality
+    // (#697). Such graphs are skipped; the ExpressionsScan provides their nodes, so it is planned
+    // with a graph that is not skipped, or on its own. UNNEST_CORRELATED planning joins the plan
+    // back on every correlated node ID, so it needs these graphs planned.
     std::vector<bool> skipGraph(queryGraphCollection.getNumQueryGraphs(), false);
     bool anyNonSkipped = false;
     for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
         auto queryGraph = queryGraphCollection.getQueryGraph(i);
-        if (queryGraph->getNumQueryRels() == 0 && info.subqueryType != SubqueryPlanningType::NONE) {
+        if (queryGraph->getNumQueryRels() == 0 &&
+            info.subqueryType == SubqueryPlanningType::CORRELATED) {
             bool allNodesCorrelated = true;
             for (auto& node : queryGraph->getQueryNodes()) {
                 if (!info.containsCorrExpr(*node->getInternalID())) {
@@ -121,9 +121,17 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
             anyNonSkipped = true;
         }
     }
+    auto bareGraph = skipGraph;
     // If every graph would be skipped, preserve the first one to keep the plan valid.
     if (!anyNonSkipped && queryGraphCollection.getNumQueryGraphs() > 0) {
         skipGraph[0] = false;
+    }
+    // Pick a query graph to plan ExpressionsScan. If -1 is returned, we fall back to cross
+    // product.
+    int32_t queryGraphIdxToPlanExpressionsScan = -1;
+    if (info.subqueryType == SubqueryPlanningType::CORRELATED) {
+        queryGraphIdxToPlanExpressionsScan =
+            getConnectedQueryGraphIdx(queryGraphCollection, info, skipGraph);
     }
 
     std::unordered_set<uint32_t> evaluatedPredicatesIndices;
@@ -199,6 +207,20 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
     auto plan = planPerQueryGraph[0].copy();
     for (auto i = 1u; i < planPerQueryGraph.size(); ++i) {
         appendCrossProduct(plan, planPerQueryGraph[i], plan);
+    }
+    // In correlated planning the ExpressionsScan replays NULL outer nodes too, and the join back
+    // matches NULL keys, but a NULL node matches no pattern. A pattern that is one bare graph needs
+    // no filter: in OPTIONAL MATCH it adds nothing to the row and a path over a NULL node is NULL,
+    // EXISTS and COUNT already filter their outer nodes, and the binder rejects such a MERGE.
+    if (queryGraphCollection.getNumQueryGraphs() > 1) {
+        for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
+            if (!bareGraph[i]) {
+                continue;
+            }
+            for (auto& node : queryGraphCollection.getQueryGraph(i)->getQueryNodes()) {
+                appendNotNullFilter(node->getInternalID(), plan);
+            }
+        }
     }
     // Apply remaining predicates
     expression_vector remainingPredicates;

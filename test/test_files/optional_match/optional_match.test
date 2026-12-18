@@ -256,10 +256,10 @@ Hubert Blaine Wolfeschlegelsteinhausenbergerdorff|
 7|8|8|False
 7|9|8|False
 
--LOG OptionalPathNameShadowsNode
+-LOG OptionalPathNameOfBoundNode
 -STATEMENT MATCH (a:person) WHERE a.ID = 7 OPTIONAL MATCH a = (b:person)-[:knows]->(c:person) RETURN a.ID, count(*)
----- 1
-7|14
+---- error
+Binder exception: Variable a already exists.
 
 -LOG OptionalPathTrailIsNull
 -STATEMENT MATCH (a:person) WHERE a.ID IN [7, 10] OPTIONAL MATCH p = (a)-[r:knows*1..2]->(b:person) RETURN a.ID, b.ID, is_trail(p), is_acyclic(p), is_trail(r), is_acyclic(r)

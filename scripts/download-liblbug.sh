@@ -149,17 +149,27 @@ extract_zip() {
     ps_cmd="pwsh"
   fi
   if [ -n "$ps_cmd" ]; then
+    # Not Expand-Archive: Windows PowerShell 5.1 started from a shell that
+    # pwsh started (e.g. `sh` run by a build tool under pwsh) inherits
+    # PowerShell 7's module path, loads its Microsoft.PowerShell.Archive and
+    # fails with 'Cannot find an overload for "ExtractToDirectory" and the
+    # argument count: "3"' (a .NET Core-only overload), yet exits 0. The
+    # two-argument ZipFile overload exists in .NET Framework and .NET Core;
+    # it does not overwrite, so extract into an empty directory and copy
+    # (keeping the archive's timestamps, as unzip and Expand-Archive do).
+    local staging="$TMPDIR/unzipped"
     local archive_path="$archive"
-    local dest_path="$dest"
+    local staging_path="$staging"
     if command -v cygpath >/dev/null 2>&1; then
       archive_path="$(cygpath -w "$archive")"
-      dest_path="$(cygpath -w "$dest")"
+      staging_path="$(cygpath -w "$staging")"
     fi
     # Escape single quotes for PowerShell string literals.
     archive_path="${archive_path//\'/\'\'}"
-    dest_path="${dest_path//\'/\'\'}"
+    staging_path="${staging_path//\'/\'\'}"
     "$ps_cmd" -NoProfile -NonInteractive -Command \
-      "Expand-Archive -LiteralPath '${archive_path}' -DestinationPath '${dest_path}' -Force"
+      "\$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${archive_path}', '${staging_path}')"
+    cp -Rp "$staging/." "$dest/"
     return
   fi
   if command -v python3 >/dev/null 2>&1; then

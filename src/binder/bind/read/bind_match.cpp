@@ -109,13 +109,9 @@ std::shared_ptr<Expression> Binder::bindMatchedFlag(
             continue;
         }
         auto pathName = patternElement.getPathName();
-        auto pathExpr = scope.getExpression(pathName);
-        // A name bound before the clause, or to a node of the clause, does not name its path.
-        if (pathExpr->expressionType != ExpressionType::PATH ||
-            scopeBeforeClause.contains(*pathExpr)) {
-            continue;
-        }
-        auto& path = pathExpr->constCast<PathExpression>();
+        // bindPatternElement rejects a path name that is already in scope.
+        auto& path = scope.getExpression(pathName)->constCast<PathExpression>();
+        DASSERT(!scopeBeforeClause.contains(path));
         if (path.getNumChildren() != 1 || !isBoundBefore(*path.getChild(0), scopeBeforeClause)) {
             continue;
         }

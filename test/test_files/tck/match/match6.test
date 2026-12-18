@@ -357,7 +357,6 @@
 
 # Fail when a node has the same variable in a preceding MATCH
 -CASE Scenario21
--SKIP
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, PRIMARY KEY(ID));
 ---- ok
 -STATEMENT CREATE REL TABLE T(FROM A TO A);
@@ -366,76 +365,75 @@
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (p)-[]->()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (p)<-[]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-(p)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]->(p)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()<-[]-(p)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (p)-[]-(), ()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-(p), ()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (p)-[]-()-[]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-(p)-[]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-()-[]-(p)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r]-(p)-[]->(b), (t), (t)-[*]-(b)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r*]-(s)-[]-(b), (p), (t)-[]-(b)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r]-(p)<-[*]-(b), (t), (t)-[]-(b)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 
 # Fail when a relationship has the same variable in a preceding MATCH
 -CASE Scenario22
--SKIP
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, PRIMARY KEY(ID));
 ---- ok
 -STATEMENT CREATE REL TABLE T(FROM A TO A);
@@ -444,81 +442,80 @@ SyntaxError: VariableAlreadyBound
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p]->()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()<-[p]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p*]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p*]->()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()<-[p*]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p]-(), ()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p*]-(), ()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p]-()-[]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p*]-()-[]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-()-[p]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-()-[p*]-()
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r]-()-[]->(b), (t), (t)-[p*]-(b)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r*]-(s)-[p]-(b), (t), (t)-[]-(b)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r]-(s)<-[p]-(b), (t), (t)-[]-(b)
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 
 # Fail when a node has the same variable in the same pattern
 -CASE Scenario23
--SKIP
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, PRIMARY KEY(ID));
 ---- ok
 -STATEMENT CREATE REL TABLE T(FROM A TO A);
@@ -526,87 +523,86 @@ SyntaxError: VariableAlreadyBound
 -STATEMENT MATCH p = (p)-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = (p)-[]->()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = (p)<-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = ()-[]-(p)
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = ()-[]->(p)
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = ()<-[]-(p)
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (p)-[]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (p)-[]->(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (p)<-[]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-(p), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]->(p), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()<-[]-(p), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (p)-[]-(), (), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p]-(), (), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-(p), (), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (p)-[]-()-[]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-(p)-[]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-()-[]-(p), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r]-(p)-[]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r]-(p)<-[*]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 
 # Fail when a relationship has the same variable in the same pattern
 -CASE Scenario24
--SKIP
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, PRIMARY KEY(ID));
 ---- ok
 -STATEMENT CREATE REL TABLE T(FROM A TO A);
@@ -614,87 +610,86 @@ SyntaxError: VariableAlreadyBound
 -STATEMENT MATCH p = ()-[p]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = ()-[p]->()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = ()<-[p]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = ()-[p*]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = ()-[p*]->()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH p = ()<-[p*]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p]->(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()<-[p]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p*]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p*]->(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()<-[p*]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p]-(), (), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p*]-(), (), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p]-()-[]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[p*]-()-[]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-()-[p]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH ()-[]-()-[p*]-(), p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r]-(s)-[p]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT MATCH (a)-[r]-(s)<-[p*]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 
 # Fail when matching a path variable bound to a value
 -CASE Scenario25
--SKIP
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, PRIMARY KEY(ID));
 ---- ok
 -STATEMENT CREATE REL TABLE T(FROM A TO A);
@@ -703,39 +698,39 @@ SyntaxError: VariableAlreadyBound
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT WITH 123 AS p
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT WITH 123.4 AS p
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT WITH 'foo' AS p
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT WITH [] AS p
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT WITH [10] AS p
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT WITH {x: 1} AS p
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.
 -STATEMENT WITH {x: []} AS p
            MATCH p = ()-[]-()
            RETURN p;
 ---- error
-SyntaxError: VariableAlreadyBound
+Binder exception: Variable p already exists.

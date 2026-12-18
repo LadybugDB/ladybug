@@ -1,10 +1,8 @@
 #include <unordered_set>
 
-#include "binder/binder.h"
 #include "binder/expression/expression_util.h"
 #include "binder/expression/literal_expression.h"
 #include "binder/expression/subquery_expression.h"
-#include "binder/expression_binder.h"
 #include "binder/expression_visitor.h"
 #include "planner/operator/logical_hash_join.h"
 #include "planner/operator/operator_properties.h"
@@ -450,15 +448,11 @@ void Planner::planRegularMatch(const QueryGraphCollection& queryGraphCollection,
 void Planner::appendBoundNodeNotNullFilters(const QueryGraphCollection& queryGraphCollection,
     const expression_vector& correlatedExprs, LogicalPlan& innerPlan) {
     expression_set correlated{correlatedExprs.begin(), correlatedExprs.end()};
-    Binder binder(clientContext);
-    ExpressionBinder expressionBinder(&binder, clientContext);
     for (auto& node : queryGraphCollection.getQueryNodes()) {
         if (!correlated.contains(node->getInternalID())) {
             continue;
         }
-        appendFilter(expressionBinder.bindNullOperatorExpression(ExpressionType::IS_NOT_NULL,
-                         expression_vector{node->getInternalID()}),
-            innerPlan);
+        appendNotNullFilter(node->getInternalID(), innerPlan);
     }
 }
 
