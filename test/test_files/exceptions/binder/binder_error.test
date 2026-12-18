@@ -405,6 +405,69 @@ Runtime exception: The number of rows to skip/limit must be a non-negative integ
 ---- error
 Binder exception: Variable a already exists.
 
+-LOG PathNameAlreadyBound
+-STATEMENT MATCH p = (a:person) MATCH p = (b:organisation) RETURN COUNT(*)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH (a:person) MATCH a = (b:organisation) RETURN COUNT(*)
+---- error
+Binder exception: Variable a already exists.
+-STATEMENT MATCH (:person)-[a:knows]->(:person) MATCH a = (b:organisation) RETURN COUNT(*)
+---- error
+Binder exception: Variable a already exists.
+-STATEMENT WITH 1 AS p MATCH p = (b:organisation) RETURN COUNT(*)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH p = (a:person), p = (b:organisation) RETURN COUNT(*)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH p = (p:person)-[:knows]->(:person) RETURN COUNT(*)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH p = (a:person) WHERE EXISTS { MATCH p = (b:organisation) } RETURN COUNT(*)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH p = (a:person) RETURN COUNT { MATCH p = (a)-[:knows]->() }
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH p = (a:person)-[:knows]->(b:person) CREATE p = (a)-[:knows]->(b)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH p = (a:person)-[:knows]->(b:person) MERGE p = (a)-[:knows]->(b)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH (a:person) OPTIONAL MATCH p = (p:person) RETURN COUNT(*)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH (a:person) OPTIONAL MATCH p = (a), p = (a) RETURN COUNT(*)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH P = (a:person) MATCH p = (b:organisation) RETURN COUNT(*)
+---- error
+Binder exception: Variable p already exists.
+-STATEMENT MATCH p = (a:person) WITH * MATCH p = (a)-[:knows]->() RETURN COUNT(*)
+---- error
+Binder exception: Variable p already exists.
+-LOG PathNameFreeAfterWith
+-STATEMENT MATCH p = (a:person) WITH a MATCH p = (a)-[:knows]->(:person) RETURN COUNT(*)
+---- 1
+14
+-LOG PathNameFreeOutsideSubquery
+-STATEMENT MATCH (a:person) WHERE EXISTS { MATCH p = (a)-[:knows]->() } AND EXISTS { MATCH p = (a)<-[:knows]-() } RETURN COUNT(*)
+---- 1
+4
+-STATEMENT MATCH (a:person) RETURN SUM(COUNT { MATCH p = (a)-[:knows]->() } + COUNT { MATCH p = (a)<-[:knows]-() })
+---- 1
+28
+-STATEMENT MATCH (a:person) WHERE EXISTS { MATCH p = (a)-[:knows]->() } MATCH p = (a)-[:knows]->() RETURN COUNT(*)
+---- 1
+14
+-LOG PathNameFreeInOtherUnionBranch
+-STATEMENT MATCH p = (a:person)-[:knows]->() RETURN COUNT(*) UNION ALL MATCH p = (b:organisation) RETURN COUNT(*)
+---- 2
+14
+3
+
 -LOG MinNodeID
 -STATEMENT MATCH (a:person) RETURN MIN(a)
 ---- error

@@ -89,6 +89,9 @@ QueryGraph Binder::bindPatternElement(const PatternElement& patternElement, bool
     }
     if (patternElement.hasPathName()) {
         auto pathName = patternElement.getPathName();
+        if (scope.contains(pathName)) {
+            throw BinderException(std::format("Variable {} already exists.", pathName));
+        }
         auto pathExpression = createPath(pathName, nodeAndRels);
         if (isOptionalMatch) {
             pathExpression->setOptional();
