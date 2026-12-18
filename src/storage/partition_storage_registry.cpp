@@ -304,14 +304,21 @@ void PartitionStorageRegistry::dropAll(main::ClientContext* context,
 }
 
 void PartitionStorageRegistry::dropAllNotInCatalog(main::ClientContext* context,
-    const catalog::Catalog& catalog) {
+    const catalog::Catalog& catalog, transaction_t snapshotTS, transaction_t retentionHorizon) {
     std::vector<table_id_t> dropped;
     {
-        std::shared_lock lck{mtx};
+        std::unique_lock lck{mtx};
+        std::erase_if(droppedChildrenSeen,
+            [&](const auto& seen) { return !managers.contains(seen.first); });
         const auto* txn = &transaction::DUMMY_CHECKPOINT_TRANSACTION;
         for (const auto& [tableID, sm] : managers) {
-            if (!catalog.containsTable(txn, tableID, true)) {
+            if (catalog.containsTable(txn, tableID, true)) {
+                continue;
+            }
+            const auto seenTS = droppedChildrenSeen.try_emplace(tableID, snapshotTS).first->second;
+            if (!StorageManager::mayReadDroppedStorage(retentionHorizon, seenTS)) {
                 dropped.push_back(tableID);
+                droppedChildrenSeen.erase(tableID);
             }
         }
     }

@@ -5,6 +5,7 @@
 #include <iostream>
 #include <optional>
 #include <thread>
+#include <utility>
 
 #include "common/exception/checkpoint.h"
 #include "common/exception/connection.h"
@@ -76,6 +77,9 @@ void warnAutoCheckpointFailed(WAL& wal, const std::exception& e) {
 
 Transaction* TransactionManager::beginTransaction(main::ClientContext& clientContext,
     TransactionType type) {
+    if (beforeNextBegin) {
+        std::exchange(beforeNextBegin, nullptr)();
+    }
     // Only acquire the write gate for write/recovery transactions. Read-only transactions
     // can start freely during checkpoint since they use snapshot isolation.
     std::unique_lock newTransactionLck{mtxForStartingNewTransactions, std::defer_lock};
