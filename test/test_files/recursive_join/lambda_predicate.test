@@ -1,0 +1,85 @@
+-DATASET CSV empty
+
+--
+
+# A list lambda over a literal list has a flat result while its body reads the rel property of
+# every scanned edge, so the predicate has to be decided per edge.
+-CASE ListLambdaInRelPredicate
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO A, w INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 1}), (:A {id: 2}), (:A {id: 3}), (:A {id: 4}), (:A {id: 5});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:A {id: 2}) CREATE (a)-[:E {w: 10}]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:A {id: 3}) CREATE (a)-[:E {w: 20}]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:A {id: 4}) CREATE (a)-[:E {w: 30}]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 3}), (b:A {id: 5}) CREATE (a)-[:E {w: 20}]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 3}), (b:A {id: 4}) CREATE (a)-[:E]->(b);
+---- ok
+-STATEMENT MATCH (a:A)-[e:E*1..1 (r, n | WHERE any(x IN [20] WHERE x = r.w))]->(b:A) RETURN a.id, b.id;
+---- 2
+1|3
+3|5
+-STATEMENT MATCH (a:A)-[e:E*1..1 (r, n | WHERE any(x IN [100] WHERE x = r.w))]->(b:A) RETURN a.id, b.id;
+---- 0
+-STATEMENT MATCH (a:A)-[e:E*1..2 (r, n | WHERE any(x IN [20] WHERE x = r.w))]->(b:A) RETURN a.id, b.id;
+---- 3
+1|3
+1|5
+3|5
+-STATEMENT MATCH (a:A)-[e:E*1..2 (r, n | WHERE r.w >= 20 AND size(list_filter([20, 30], x -> x = r.w)) > 0)]->(b:A) RETURN a.id, b.id;
+---- 4
+1|3
+1|4
+1|5
+3|5
+-STATEMENT MATCH (a:A)-[e:E*1..2 (r, n | WHERE none(x IN [20] WHERE x = r.w))]->(b:A) RETURN a.id, b.id;
+---- 2
+1|2
+1|4
+-STATEMENT MATCH (a:A)-[e:E* SHORTEST 1..2 (r, n | WHERE any(x IN [20] WHERE x = r.w))]->(b:A) RETURN a.id, b.id;
+---- 3
+1|3
+1|5
+3|5
+-STATEMENT MATCH (a:A)<-[e:E*1..2 (r, n | WHERE any(x IN [20] WHERE x = r.w))]-(b:A) RETURN a.id, b.id;
+---- 3
+3|1
+5|1
+5|3
+-STATEMENT MATCH p = (a:A)-[e:E*1..2 (r, n | WHERE any(x IN [20] WHERE x = r.w))]->(b:A {id: 5}) RETURN a.id, properties(rels(p), 'w');
+---- 2
+1|[20,20]
+3|[20]
+-STATEMENT MATCH (a:A)-[e:E*1..1 (r, n | WHERE CASE WHEN r.w > 15 THEN any(x IN [20] WHERE x = r.w) ELSE false END)]->(b:A) RETURN a.id, b.id;
+---- 2
+1|3
+3|5
+-STATEMENT MATCH (a:A)-[e:E*1..1 (r, n | WHERE CASE WHEN r.w > 15 THEN true ELSE any(x IN [10] WHERE x = r.w) END)]->(b:A) RETURN a.id, b.id;
+---- 4
+1|2
+1|3
+1|4
+3|5
+
+# More edges out of one node than one scan batch holds.
+-CASE ListLambdaInRelPredicateManyEdges
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO A, w INT64);
+---- ok
+-STATEMENT UNWIND range(0, 5000) AS i CREATE (:A {id: i});
+---- ok
+-STATEMENT MATCH (a:A {id: 0}), (b:A) WHERE b.id > 0 CREATE (a)-[:E {w: b.id % 7}]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 0})-[e:E*1..1 (r, n | WHERE any(x IN [3] WHERE x = r.w))]->(b:A) RETURN count(*), sum(b.id % 7);
+---- 1
+714|2142
+-STATEMENT MATCH (a:A {id: 0})-[e:E*1..1 (r, n | WHERE r.w = 3)]->(b:A) RETURN count(*), sum(b.id % 7);
+---- 1
+714|2142
