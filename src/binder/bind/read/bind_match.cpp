@@ -84,7 +84,7 @@ std::unique_ptr<BoundReadingClause> Binder::bindMatchClause(const ReadingClause&
 
 // A node that UNWIND takes out of a list is in scope as a variable, and the node a pattern binds
 // to that name is kept as its replacement.
-bool Binder::isBoundBefore(const Expression& pattern, const BinderScope& scopeBeforeClause) const {
+bool Binder::isBoundBefore(const Expression& pattern, const BinderScope& scopeBeforeClause) {
     if (scopeBeforeClause.contains(pattern)) {
         return true;
     }
@@ -92,8 +92,8 @@ bool Binder::isBoundBefore(const Expression& pattern, const BinderScope& scopeBe
         return false;
     }
     auto name = pattern.constCast<NodeExpression>().getVariableName();
-    return scopeBeforeClause.contains(name) && scope.hasNodeReplacement(name) &&
-           scope.getNodeReplacement(name).get() == &pattern;
+    return scopeBeforeClause.contains(name) && scopeBeforeClause.hasNodeReplacement(name) &&
+           scopeBeforeClause.getNodeReplacement(name).get() == &pattern;
 }
 
 // On the rows an OPTIONAL MATCH pads, its path variables are NULL. A path gets that from a node or
