@@ -83,3 +83,27 @@
 -STATEMENT MATCH (a:A {id: 0})-[e:E*1..1 (r, n | WHERE r.w = 3)]->(b:A) RETURN count(*), sum(b.id % 7);
 ---- 1
 714|2142
+
+# The list is a property of the rel: the result is unflat, and the body still has to read the
+# other rel property of the same edge.
+-CASE ListLambdaOverRelListProperty
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM A TO A, w INT64, ls INT64[]);
+---- ok
+-STATEMENT UNWIND range(0, 5000) AS i CREATE (:A {id: i});
+---- ok
+-STATEMENT MATCH (a:A {id: 0}), (b:A) WHERE b.id > 0 CREATE (a)-[:E {w: b.id % 5, ls: [b.id % 7, (b.id + 3) % 7]}]->(b);
+---- ok
+-STATEMENT MATCH (a:A {id: 0})-[e:E*1..1 (r, n | WHERE any(x IN r.ls WHERE x = r.w))]->(b:A) RETURN count(*), sum(b.id);
+---- 1
+1429|3574285
+-STATEMENT MATCH (a:A {id: 0})-[e:E*1..1 (r, n | WHERE size(list_filter(r.ls, x -> x = r.w)) > 0)]->(b:A) RETURN count(*), sum(b.id);
+---- 1
+1429|3574285
+-STATEMENT MATCH (a:A {id: 0})-[e:E*1..1 (r, n | WHERE list_contains(r.ls, r.w))]->(b:A) RETURN count(*), sum(b.id);
+---- 1
+1429|3574285
+-STATEMENT MATCH (a:A {id: 0})-[e:E]->(b:A) WHERE any(x IN e.ls WHERE x = e.w) RETURN count(*), sum(b.id);
+---- 1
+1429|3574285
