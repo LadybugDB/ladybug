@@ -79,3 +79,36 @@
 -STATEMENT MATCH p = (a)-[e*2..3 (r, n | WHERE n.ID + offset(id(r)) < 3)]->(b) RETURN p
 ---- error
 Binder exception: Cannot evaluate LESS_THAN(+(n.ID,OFFSET(r._ID)),3) because it depends on both n and r.
+-STATEMENT MATCH (a:person)-[e:knows|:studyAt*1..2 (r, n | WHERE label(r) = 'knows')]->(b) WHERE a.ID = 0 RETURN COUNT(*)
+---- 1
+12
+-STATEMENT MATCH (a:person)-[e:knows*1..2]->(b) WHERE a.ID = 0 RETURN COUNT(*)
+---- 1
+12
+-STATEMENT MATCH (a:person)-[e:knows|:studyAt*1..2 (r, n | WHERE r = r)]->(b) WHERE a.ID = 0 RETURN COUNT(*)
+---- 1
+14
+-STATEMENT MATCH (a:person)-[e:knows|:studyAt*1..2]->(b) WHERE a.ID = 0 RETURN COUNT(*)
+---- 1
+14
+-STATEMENT MATCH p = (a)-[e*2..3 (r, n | WHERE r IS NOT NULL)]->(b) RETURN p
+---- error
+Binder exception: Cannot evaluate IS_NOT_NULL(r) because it uses r as a value. A recursive pattern can only read the properties, the ID and the label of r.
+-STATEMENT MATCH p = (a)-[e*2..3 (r, n | WHERE CASE WHEN r IS NULL THEN false ELSE true END)]->(b) RETURN p
+---- error
+Binder exception: Cannot evaluate CASE WHEN IS_NULL(r) THEN False ELSE True because it uses r as a value. A recursive pattern can only read the properties, the ID and the label of r.
+-STATEMENT MATCH p = (a)-[e*2..3 (r, n | WHERE size(list_filter([1], x -> r IS NOT NULL)) = 1)]->(b) RETURN p
+---- error
+Binder exception: Cannot evaluate EQUALS(SIZE(LIST_FILTER(LIST_CREATION(1),x -> r IS NOT NULL)),1) because it uses r as a value. A recursive pattern can only read the properties, the ID and the label of r.
+-STATEMENT MATCH p = (a)-[e*2..3 (r, n | WHERE EXISTS { MATCH (x:person) WHERE all(z IN [1] WHERE r IS NULL) })]->(b) RETURN p
+---- error
+Binder exception: Cannot evaluate EXISTS { MATCH (x:person) WHERE all(z IN [1] WHERE r IS NULL) } because it uses r as a value. A recursive pattern can only read the properties, the ID and the label of r.
+-STATEMENT MATCH p = (a)-[e:knows*2..3 (r, n | WHERE n.ID > 0) {date: CASE WHEN r IS NULL THEN date('2021-06-30') ELSE date('1950-05-14') END}]->(b) RETURN p
+---- error
+Binder exception: Cannot evaluate EQUALS(r.date,CASE WHEN IS_NULL(r) THEN TO_DATE(2021-06-30) ELSE TO_DATE(1950-05-14)) because it uses r as a value. A recursive pattern can only read the properties, the ID and the label of r.
+-STATEMENT MATCH p = (a)-[e*2..3 (r, n | WHERE start_node(r) IS NOT NULL)]->(b) RETURN p
+---- error
+Binder exception: Cannot read the end nodes of r in a recursive pattern.
+-STATEMENT MATCH p = (a)-[e*2..3 (r, n | WHERE end_node(r).ID > 0)]->(b) RETURN p
+---- error
+Binder exception: Cannot read the end nodes of r in a recursive pattern.
