@@ -1293,6 +1293,191 @@ True|2
 4|True|0|1
 ]
 
+# A part that only names a node bound before the clause, written before or after the other parts,
+# in MATCH after WITH, OPTIONAL MATCH, MERGE, EXISTS and COUNT. A NULL bound node matches no pattern.
+-DEFINE_STATEMENT_BLOCK BARE_BOUND_NODE_PART [
+-LOG BareNodeBeforeOtherPart
+-STATEMENT MATCH (a:A) WITH a MATCH (a), (c:B) RETURN count(*);
+---- 1
+12
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a), (b:B) WHERE b.val = a.val RETURN a.id, b.id ORDER BY a.id;
+---- 4
+1|10
+2|
+3|10
+4|12
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (a), (c:B) WHERE c.id = 10 } AS e ORDER BY a.id;
+---- 4
+1|True
+2|True
+3|True
+4|True
+-STATEMENT MATCH (b:A) RETURN b.id, COUNT { MATCH (b), (z:B) WHERE z.val > b.val } AS c ORDER BY b.id;
+---- 4
+1|1
+2|0
+3|1
+4|0
+-LOG BareNodeAfterOtherPart
+-STATEMENT MATCH (a:A) WITH a MATCH (c:B), (a) RETURN count(*);
+---- 1
+12
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (z:B), (a) WHERE z.val > a.val } ORDER BY a.id;
+---- 4
+1|1
+2|0
+3|1
+4|0
+-LOG BareNodeWithConstantPredicate
+-STATEMENT MATCH (a:A) RETURN a.id, EXISTS { MATCH (a), (c:B) WHERE a.id = 1 AND c.id = 10 } ORDER BY a.id;
+---- 4
+1|True
+2|False
+3|False
+4|False
+-LOG BareNodeNextToPartWithOuterNode
+-STATEMENT MATCH (a:A), (b:A) WHERE a.id = 1 WITH a, b MATCH (a), (b)-[:E]->(c:A) RETURN b.id, c.id;
+---- 3
+1|2
+2|3
+3|4
+-STATEMENT MATCH (a:A), (b:A) WHERE a.id = 1 WITH a, b OPTIONAL MATCH (a), (b)-[:E]->(c:A) RETURN b.id, c.id;
+---- 4
+1|2
+2|3
+3|4
+4|
+-STATEMENT MATCH (a:A), (b:A) WHERE a.id = 1 RETURN b.id, EXISTS { MATCH (a), (b)-[:E]->(c:A) };
+---- 4
+1|True
+2|True
+3|True
+4|False
+-STATEMENT MATCH (a:A), (b:A) WHERE a.id = 1 RETURN b.id, COUNT { MATCH (a), (b)-[:E]->(c:A) };
+---- 4
+1|1
+2|1
+3|1
+4|0
+-LOG OnlyBareNodes
+# The first two pass on main too.
+-STATEMENT MATCH (a:A), (b:A) WHERE a.id = 1 WITH a, b MATCH (a), (b) RETURN count(*);
+---- 1
+4
+-STATEMENT MATCH (a:A), (b:A) WHERE a.id = 1 WITH a, b OPTIONAL MATCH (a), (b) RETURN count(*);
+---- 1
+4
+-STATEMENT MATCH (a:A), (b:A) WHERE a.id = 1 RETURN b.id, EXISTS { MATCH (a), (b) WHERE b.val = a.val };
+---- 4
+1|True
+2|False
+3|True
+4|False
+-LOG NullBareNode
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 OPTIONAL MATCH (b), (c:B) RETURN a.id, b.id, c.id;
+---- 8
+1||
+2|3|10
+2|3|11
+2|3|12
+3|4|10
+3|4|11
+3|4|12
+4||
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 OPTIONAL MATCH (c:B), (b) RETURN a.id, b.id, c.id;
+---- 8
+1||
+2|3|10
+2|3|11
+2|3|12
+3|4|10
+3|4|11
+3|4|12
+4||
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 OPTIONAL MATCH (b), (a)-[:E]->(c:A) RETURN a.id, b.id, c.id;
+---- 4
+1||
+2|3|3
+3|4|4
+4||
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 OPTIONAL MATCH (a)-[:E]->(c:A), (b) RETURN a.id, b.id, c.id;
+---- 4
+1||
+2|3|3
+3|4|4
+4||
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 WITH a, b MATCH (b), (c:B) RETURN a.id, b.id, c.id;
+---- 6
+2|3|10
+2|3|11
+2|3|12
+3|4|10
+3|4|11
+3|4|12
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 RETURN a.id, b.id, EXISTS { MATCH (b), (c:B) WHERE c.id = 10 };
+---- 4
+1||False
+2|3|True
+3|4|True
+4||False
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 RETURN a.id, b.id, COUNT { MATCH (b), (c:B) };
+---- 4
+1||0
+2|3|3
+3|4|3
+4||0
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 OPTIONAL MATCH (b), p = (a) RETURN a.id, b.id, p IS NULL;
+---- 4
+1||True
+2|3|False
+3|4|False
+4||True
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 OPTIONAL MATCH p = (a), (b) RETURN a.id, b.id, p IS NULL;
+---- 4
+1||True
+2|3|False
+3|4|False
+4||True
+-STATEMENT MATCH (a:A) OPTIONAL MATCH (a)-[:E]->(b:A) WHERE b.id > 2 OPTIONAL MATCH (a), (b), (c:B) WHERE c.id = 10 RETURN a.id, b.id, c.id;
+---- 4
+1||
+2|3|10
+3|4|10
+4||
+-LOG BareNodeInNestedSubquery
+-STATEMENT MATCH (a:A) WHERE EXISTS { MATCH (a)-[:E]->(b:A) WHERE EXISTS { MATCH (b), (c:B) WHERE c.id = 10 } } RETURN a.id;
+---- 3
+1
+2
+3
+-STATEMENT MATCH (a:A) RETURN a.id, COUNT { MATCH (a)-[:E]->(b:A) WHERE COUNT { MATCH (a), (b), (c:B) } > 2 };
+---- 4
+1|1
+2|1
+3|1
+4|0
+-LOG BareNodeInMerge
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (a:A) WHERE a.id = 1 MERGE (a), (c:B {id: 10}) RETURN c.id, c.val;
+---- 1
+10|10
+-STATEMENT MATCH (a:A) WHERE a.id = 1 MERGE (a), (c:B {id: a.id + 12}) RETURN c.id, c.val;
+---- 1
+13|
+-STATEMENT MATCH (a:A) MERGE (a), (c:B {id: a.id + 10}) ON CREATE SET c.name = 'new' ON MATCH SET c.name = 'old' RETURN a.id, c.id, c.name;
+---- 4
+1|11|old
+2|12|old
+3|13|old
+4|14|new
+-STATEMENT MATCH (c:B) RETURN count(*);
+---- 1
+5
+-STATEMENT ROLLBACK;
+---- ok
+]
+
 -DEFINE_STATEMENT_BLOCK WRITES [
 -LOG UncommittedRowsSeenBySubqueries
 -STATEMENT BEGIN TRANSACTION;
@@ -1369,6 +1554,7 @@ True|2
 -INSERT_STATEMENT_BLOCK SUBQUERY_IN_ORDER_BY
 -INSERT_STATEMENT_BLOCK HINTED_SUBQUERY
 -INSERT_STATEMENT_BLOCK COUNT_DISTINCT_LEGS
+-INSERT_STATEMENT_BLOCK BARE_BOUND_NODE_PART
 -INSERT_STATEMENT_BLOCK WRITES
 
 -CASE DecorrelationSemanticsOptimizerOff
@@ -1390,4 +1576,5 @@ True|2
 -INSERT_STATEMENT_BLOCK SUBQUERY_IN_ORDER_BY
 -INSERT_STATEMENT_BLOCK HINTED_SUBQUERY
 -INSERT_STATEMENT_BLOCK COUNT_DISTINCT_LEGS
+-INSERT_STATEMENT_BLOCK BARE_BOUND_NODE_PART
 -INSERT_STATEMENT_BLOCK WRITES

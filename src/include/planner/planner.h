@@ -500,6 +500,8 @@ public:
 
     void appendFilters(const binder::expression_vector& predicates, LogicalPlan& plan);
     void appendFilter(const std::shared_ptr<binder::Expression>& predicate, LogicalPlan& plan);
+    void appendNotNullFilter(const std::shared_ptr<binder::Expression>& expression,
+        LogicalPlan& plan);
 
     void appendTableFunctionCall(const binder::BoundTableScanInfo& info, LogicalPlan& plan);
 
