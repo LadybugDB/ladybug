@@ -8,8 +8,9 @@ Used by .github/workflows/python-wheel-workflow.yml after cibuildwheel finishes:
            but runs on the final repaired wheel so auditwheel/delocate edits are
            already baked in). If the wheel already ships a .debug file produced by
            the in-build split and the .so is already stripped, that file is reused.
-  macOS:   dsymutil into a .dSYM bundle + strip -S, regenerated from the final
-           wheel binary so it matches the shipped (delocated) .so.
+  macOS:   relocate the OpenSSL dependency + fallback rpaths, then dsymutil
+           into a .dSYM bundle + strip -S, regenerated from the final wheel
+           binary so it matches the shipped (delocated) .so.
   Windows: move *.pdb (plus *.exp/*.lib byproducts) out of the wheel; the .pyd
            itself carries no debug data when linked with /DEBUG.
 
@@ -163,39 +164,62 @@ def _split_linux(wheel_path: Path, tree: Path, symbols_dir: Path) -> None:
         shutil.move(str(dbg_out), str(dest))
 
 
+def _relocate_macos_openssl(binary: Path) -> None:
+    """Make a wheel extension's OpenSSL dependency relocatable.
+
+    CI links against the pixi/conda OpenSSL, whose @rpath dependency and
+    build-environment LC_RPATH do not exist on user machines. delocate
+    excludes libssl/libcrypto from the wheel, so rewrite the dependency to
+    @rpath and add the common Homebrew/MacPorts fallback rpaths before
+    repacking, then verify the result.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    relocate = repo_root / "scripts" / "relocate-macos-openssl.sh"
+    verify = repo_root / "scripts" / "verify-macos-openssl-rpaths.sh"
+    if not relocate.is_file() or not verify.is_file():
+        raise FileNotFoundError(
+            f"macOS OpenSSL relocation scripts not found under {repo_root}"
+        )
+    _run(["bash", str(relocate), str(binary)])
+    _run(["bash", str(verify), str(binary)])
+
+
 def _split_macos(wheel_path: Path, tree: Path, symbols_dir: Path) -> None:
     dsymutil = shutil.which("dsymutil")
     strip = shutil.which("strip")
     if dsymutil is None or strip is None:
         print("dsymutil/strip not found; leaving macOS wheel unstripped.", flush=True)
-        return
     for so in _find_extensions(tree, (".so",)):
-        stem = f"{wheel_path.stem}-{so.name}"
-        shipped = [d for d in tree.rglob("*.dSYM")]
-        if shipped and not _mach_o_has_dwarf(so):
-            # In-build split already stripped this binary; reuse its bundle.
-            for dsym in shipped:
+        if dsymutil is not None and strip is not None:
+            stem = f"{wheel_path.stem}-{so.name}"
+            shipped = [d for d in tree.rglob("*.dSYM")]
+            if shipped and not _mach_o_has_dwarf(so):
+                # In-build split already stripped this binary; reuse its bundle.
+                for dsym in shipped:
+                    dest = symbols_dir / f"{stem}.dSYM"
+                    if dest.exists():
+                        shutil.rmtree(dest) if dest.is_dir() else dest.unlink()
+                    print(f"Reusing shipped dSYM {dsym} -> {dest}", flush=True)
+                    shutil.move(str(dsym), str(dest))
+            else:
+                # Otherwise drop any stale pre-repair bundle and regenerate
+                # below so the dSYM matches the final delocated binary.
+                for stale in shipped:
+                    if stale.is_dir():
+                        shutil.rmtree(stale)
+                    elif stale.is_file():
+                        stale.unlink()
+                dsym_out = Path(tempfile.mkdtemp()) / f"{so.name}.dSYM"
+                _run([dsymutil, str(so), "-o", str(dsym_out)])
+                _run([strip, "-S", str(so)])
                 dest = symbols_dir / f"{stem}.dSYM"
                 if dest.exists():
-                    shutil.rmtree(dest) if dest.is_dir() else dest.unlink()
-                print(f"Reusing shipped dSYM {dsym} -> {dest}", flush=True)
-                shutil.move(str(dsym), str(dest))
-            continue
-        # Otherwise drop any stale pre-repair bundle and regenerate below so
-        # the dSYM matches the final delocated binary.
-        for stale in shipped:
-            if stale.is_dir():
-                shutil.rmtree(stale)
-            elif stale.is_file():
-                stale.unlink()
-        dsym_out = Path(tempfile.mkdtemp()) / f"{so.name}.dSYM"
-        _run([dsymutil, str(so), "-o", str(dsym_out)])
-        _run([strip, "-S", str(so)])
-        dest = symbols_dir / f"{stem}.dSYM"
-        if dest.exists():
-            shutil.rmtree(dest)
-        print(f"Moving {dsym_out} -> {dest}", flush=True)
-        shutil.move(str(dsym_out), str(dest))
+                    shutil.rmtree(dest)
+                print(f"Moving {dsym_out} -> {dest}", flush=True)
+                shutil.move(str(dsym_out), str(dest))
+        # Relocate after strip so the ad-hoc code signature covers the final
+        # binary, and before _repack_wheel recomputes RECORD.
+        _relocate_macos_openssl(so)
 
 
 def _split_windows(wheel_path: Path, tree: Path, symbols_dir: Path) -> None:

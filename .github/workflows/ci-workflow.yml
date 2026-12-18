@@ -195,7 +195,7 @@ jobs:
 
       - name: Setup pixi (macOS)
         if: matrix.platform == 'macos'
-        uses: prefix-dev/setup-pixi@v0.9.4
+        uses: prefix-dev/setup-pixi@a0af7a228712d6121d37aba47adf55c1332c9c2e # v0.9.4
         with:
           pixi-version: v0.68.1
           cache: false
@@ -212,8 +212,12 @@ jobs:
 
       - name: Setup ccache
         if: matrix.platform != 'windows'
-        uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639 # v1.2.20
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
         with:
+          # ccache-action expects the enum strings yes|binary|detect|no; on
+          # macOS ccache comes from the ccache-bin wheel above, so never invoke
+          # Homebrew.
+          install: ${{ matrix.platform == 'macos' && 'no' || 'detect' }}
           key: minimal-test-${{ runner.os }}-${{ github.ref }}
           max-size: 2G
           # Saved by the steps at the end of the job, which a cancelled run skips.
@@ -402,7 +406,7 @@ jobs:
           git submodule update --init extension dataset benchmark
 
       - name: Setup pixi
-        uses: prefix-dev/setup-pixi@v0.9.4
+        uses: prefix-dev/setup-pixi@a0af7a228712d6121d37aba47adf55c1332c9c2e # v0.9.4
         with:
           pixi-version: v0.68.1
           cache: false
