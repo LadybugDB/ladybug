@@ -135,8 +135,43 @@ else
   SOURCE_DESC="$(fetch_release_archive)"
 fi
 
+extract_zip() {
+  local archive="$1"
+  local dest="$2"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -o "$archive" -d "$dest"
+    return
+  fi
+  local ps_cmd=""
+  if command -v powershell.exe >/dev/null 2>&1; then
+    ps_cmd="powershell.exe"
+  elif command -v pwsh >/dev/null 2>&1; then
+    ps_cmd="pwsh"
+  fi
+  if [ -n "$ps_cmd" ]; then
+    local archive_path="$archive"
+    local dest_path="$dest"
+    if command -v cygpath >/dev/null 2>&1; then
+      archive_path="$(cygpath -w "$archive")"
+      dest_path="$(cygpath -w "$dest")"
+    fi
+    # Escape single quotes for PowerShell string literals.
+    archive_path="${archive_path//\'/\'\'}"
+    dest_path="${dest_path//\'/\'\'}"
+    "$ps_cmd" -NoProfile -NonInteractive -Command \
+      "Expand-Archive -LiteralPath '${archive_path}' -DestinationPath '${dest_path}' -Force"
+    return
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -m zipfile -e "$archive" "$dest"
+    return
+  fi
+  echo "No zip extraction tool found: install unzip or use Windows PowerShell" >&2
+  return 1
+}
+
 if [[ "$ARCHIVE" == *.zip ]]; then
-  unzip -o "$TMPDIR/$ARCHIVE" -d "$TARGET_DIR"
+  extract_zip "$TMPDIR/$ARCHIVE" "$TARGET_DIR"
 else
   tar xzf "$TMPDIR/$ARCHIVE" -C "$TARGET_DIR"
 fi
