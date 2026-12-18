@@ -79,6 +79,18 @@
 -STATEMENT MATCH p = (a)-[e*2..3 (r, n | WHERE n.ID + offset(id(r)) < 3)]->(b) RETURN p
 ---- error
 Binder exception: Cannot evaluate LESS_THAN(+(n.ID,OFFSET(r._ID)),3) because it depends on both n and r.
+-STATEMENT MATCH (a:person)-[e:knows|:studyAt*1..2 (r, n | WHERE label(r) = 'knows')]->(b) WHERE a.ID = 0 RETURN COUNT(*)
+---- 1
+12
+-STATEMENT MATCH (a:person)-[e:knows*1..2]->(b) WHERE a.ID = 0 RETURN COUNT(*)
+---- 1
+12
+-STATEMENT MATCH (a:person)-[e:knows|:studyAt*1..2 (r, n | WHERE r = r)]->(b) WHERE a.ID = 0 RETURN COUNT(*)
+---- 1
+14
+-STATEMENT MATCH (a:person)-[e:knows|:studyAt*1..2]->(b) WHERE a.ID = 0 RETURN COUNT(*)
+---- 1
+14
 -STATEMENT MATCH p = (a)-[e*2..3 (r, n | WHERE r IS NOT NULL)]->(b) RETURN p
 ---- error
 Binder exception: Cannot evaluate IS_NOT_NULL(r) because it uses r as a value. A recursive pattern can only read the properties, the ID and the label of r.
