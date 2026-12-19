@@ -180,11 +180,18 @@ TEST(TaskSchedulerTest, QueuedTasksRunInParallelOnceInlineSlotsFree) {
     while (running.load() < maxNumThreads) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    std::atomic<uint64_t> active{0}, peak{0};
+    std::atomic<uint64_t> active{0}, peak{0}, started{0};
     for (auto i = maxNumThreads; i < 2 * maxNumThreads; i++) {
         callers.emplace_back([&, conn = conns[i].get()] {
+            ++started;
             schedule(*conn, std::make_shared<CountingTask>(active, peak));
         });
+    }
+    // A thread can start long after it is created (on wasm, once Emscripten's pool of prestarted
+    // workers is used up). A caller that starts after the release finds a free slot and runs its
+    // task inline, so wait until every caller has started before giving them time to queue.
+    while (started.load() < maxNumThreads) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(peak.load(), 0u);
