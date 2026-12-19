@@ -467,6 +467,8 @@ constexpr StaticOperatorTraits getStaticOperatorTraits(LogicalOperatorType type)
         return ROW_FILTERING.with(LimitPushDownAction::COMBINE_LIMIT)
             .with(OrderByPushDownAction::STOP)
             .with(FilterPushDownAction::STOP);
+    // A QUERY_PRIMARY_KEY_LOOKUP with keepUnmatched keeps the rows without a match, with their
+    // node ID and NULL properties, so it still binds no variable to NULL.
     case LogicalOperatorType::INDEX_LOOK_UP:
     case LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP:
         return ROW_FILTERING.with(OrderByPushDownAction::STOP).with(FilterPushDownAction::STOP);
