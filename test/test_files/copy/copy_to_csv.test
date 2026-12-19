@@ -172,7 +172,7 @@ Runtime exception: Exporting query result to the 'json' file is currently not su
 ---- ok
 -STATEMENT CALL show_warnings() RETURN message, line_number, skipped_line_or_record
 ---- 1
-Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "9999-01-01 00:00:00". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])|2|2,9999-01-01 00:00:00
+Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "9999-01-01 00:00:00". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzzzzz][+-TT[:tt]])|2|2,9999-01-01 00:00:00
 -STATEMENT MATCH (t:tsNsOverflow) RETURN t.id, t.ts ORDER BY t.id
 ---- 2
 1|2020-01-02 03:04:05
