@@ -1478,6 +1478,69 @@ True|2
 ---- ok
 ]
 
+-DEFINE_STATEMENT_BLOCK TWO_OUTER_NODE_PARTS [
+-LOG TwoOuterNodeParts
+-STATEMENT MATCH (b:A), (x:A) OPTIONAL MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B) RETURN count(*);
+---- 1
+19
+-STATEMENT MATCH (b:A), (x:A) WHERE x.id = 1 OPTIONAL MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B) RETURN b.id, c.id, d.id;
+---- 7
+1|2|10
+1|2|11
+2|3|10
+2|3|11
+3|4|10
+3|4|11
+4||
+-STATEMENT MATCH (b:A), (x:A), (y:A) OPTIONAL MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B), (y)-[:E]->(e:A) RETURN count(*);
+---- 1
+73
+-STATEMENT MATCH (b:A), (x:A) OPTIONAL MATCH (b)-[:E*1..2]->(c:A), (x)-[:R]->(d:B) RETURN count(*);
+---- 1
+25
+-STATEMENT MATCH (b:A), (x:A) OPTIONAL MATCH (z:B {id: 12}), (b)-[:E]->(c:A), (x)-[:R]->(d:B) RETURN count(*), count(z);
+---- 1
+19|9
+-STATEMENT MATCH (b:A), (x:A) OPTIONAL MATCH (b)<-[:E]-(y:A) OPTIONAL MATCH (y), (b)-[:E]->(c:A), (x)-[:R]->(d:B) RETURN count(*), count(d);
+---- 1
+18|6
+-LOG TwoOuterNodePartsCrossPredicate
+-STATEMENT MATCH (b:A), (x:A) OPTIONAL MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B) WHERE d.val >= b.val RETURN count(*), count(d);
+---- 1
+16|2
+-STATEMENT MATCH (b:A), (x:A) WHERE EXISTS { MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B) WHERE d.val >= b.val } RETURN b.id, x.id;
+---- 2
+1|1
+3|1
+-STATEMENT MATCH (b:A), (x:A) WITH b, x, COUNT { MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B) WHERE d.val >= b.val } AS n WHERE n > 0 RETURN b.id, x.id, n;
+---- 2
+1|1|1
+3|1|1
+-LOG TwoOuterNodePartsNullOuterNode
+-STATEMENT MATCH (b:A) OPTIONAL MATCH (b)-[:E]->(x:A) OPTIONAL MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B) RETURN b.id, x.id, c.id, d.id;
+---- 4
+1|2||
+2|3|3|11
+3|4||
+4|||
+-LOG TwoOuterNodePartsNullOuterValue
+-STATEMENT UNWIND [1, 1, 2, NULL] AS k MATCH (b:A), (x:A) RETURN k, sum(CASE WHEN EXISTS { MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B) WHERE d.id > k + 9 } THEN 1 ELSE 0 END);
+---- 3
+1|12
+2|0
+|0
+-STATEMENT UNWIND [1, 1, 2, NULL] AS k MATCH (b:A), (x:A) OPTIONAL MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B) WHERE d.id > k + 9 RETURN k, count(*), count(d);
+---- 3
+1|32|12
+2|16|0
+|16|0
+-STATEMENT UNWIND ['x', 'y', NULL, 'x'] AS s MATCH (b:A), (x:A) OPTIONAL MATCH (b)-[:E]->(c:A), (x)-[:R]->(d:B) WHERE d.name >= s RETURN s, count(*), count(d);
+---- 3
+x|38|18
+y|16|6
+|16|0
+]
+
 -DEFINE_STATEMENT_BLOCK WRITES [
 -LOG UncommittedRowsSeenBySubqueries
 -STATEMENT BEGIN TRANSACTION;
@@ -1555,6 +1618,7 @@ True|2
 -INSERT_STATEMENT_BLOCK HINTED_SUBQUERY
 -INSERT_STATEMENT_BLOCK COUNT_DISTINCT_LEGS
 -INSERT_STATEMENT_BLOCK BARE_BOUND_NODE_PART
+-INSERT_STATEMENT_BLOCK TWO_OUTER_NODE_PARTS
 -INSERT_STATEMENT_BLOCK WRITES
 
 -CASE DecorrelationSemanticsOptimizerOff
@@ -1577,4 +1641,5 @@ True|2
 -INSERT_STATEMENT_BLOCK HINTED_SUBQUERY
 -INSERT_STATEMENT_BLOCK COUNT_DISTINCT_LEGS
 -INSERT_STATEMENT_BLOCK BARE_BOUND_NODE_PART
+-INSERT_STATEMENT_BLOCK TWO_OUTER_NODE_PARTS
 -INSERT_STATEMENT_BLOCK WRITES
