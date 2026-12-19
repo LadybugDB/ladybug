@@ -1,8 +1,11 @@
 #pragma once
 
+#include <utility>
+
 #include "common/exception/runtime.h"
 #include "common/types/int128_t.h"
 #include "common/types/interval_t.h"
+#include "common/types/temporal_arith.h"
 #include "common/types/uint128_t.h"
 #include "comparison_functions.h"
 #include "function/scalar_function.h"
@@ -18,10 +21,56 @@ struct ComparisonFunction {
             functionSet.push_back(getFunction<OP>(name, comparableType, comparableType));
         }
         functionSet.push_back(getDecimalCompare<OP>(name));
+        functionSet.push_back(getTimestampNanosCompare<OP, false /* NANOS_LEFT */>(name));
+        functionSet.push_back(getTimestampNanosCompare<OP, true /* NANOS_LEFT */>(name));
         return functionSet;
     }
 
 private:
+    // Compares a TIMESTAMP with a TIMESTAMP_NS as (microseconds, remaining nanoseconds), so the
+    // digits after the sixth still count and no TIMESTAMP has to fit the narrower nanosecond range.
+    template<typename OP, bool NANOS_LEFT>
+    struct TimestampNanosCompare {
+        static std::pair<int64_t, int64_t> toMicrosAndNanos(int64_t value, bool isNanos) {
+            if (!isNanos) {
+                return {value, 0};
+            }
+            constexpr auto nanosPerMicro = common::Interval::NANOS_PER_MICRO;
+            return {common::temporal::floorDiv(value, nanosPerMicro),
+                common::temporal::floorMod(value, nanosPerMicro)};
+        }
+
+        static void operation(const int64_t& left, const int64_t& right, uint8_t& result,
+            common::ValueVector* /*leftVector*/, common::ValueVector* /*rightVector*/) {
+            OP::operation(toMicrosAndNanos(left, NANOS_LEFT), toMicrosAndNanos(right, !NANOS_LEFT),
+                result, nullptr, nullptr);
+        }
+    };
+
+    // Uses the generic select path: the SIMD filters in selectComparison would compare the raw
+    // int64 values, which have different units here.
+    template<typename FUNC>
+    static bool TimestampNanosSelectFunction(
+        const std::vector<std::shared_ptr<common::ValueVector>>& params,
+        common::SelectionVector& selVector, void* dataPtr = nullptr) {
+        DASSERT(params.size() == 2);
+        return BinaryFunctionExecutor::select<int64_t, int64_t, FUNC,
+            BinaryFunctionExecutor::BinaryComparisonSelectWrapper>(*params[0], *params[1],
+            selVector, dataPtr);
+    }
+
+    template<typename OP, bool NANOS_LEFT>
+    static std::unique_ptr<ScalarFunction> getTimestampNanosCompare(const std::string& name) {
+        using FUNC = TimestampNanosCompare<OP, NANOS_LEFT>;
+        auto nanos = common::LogicalTypeID::TIMESTAMP_NS;
+        auto micros = common::LogicalTypeID::TIMESTAMP;
+        auto parameterTypes = NANOS_LEFT ? std::vector{nanos, micros} : std::vector{micros, nanos};
+        return std::make_unique<ScalarFunction>(name, std::move(parameterTypes),
+            common::LogicalTypeID::BOOL,
+            BinaryComparisonExecFunction<int64_t, int64_t, uint8_t, FUNC>,
+            TimestampNanosSelectFunction<FUNC>);
+    }
+
     template<typename LEFT_TYPE, typename RIGHT_TYPE, typename RESULT_TYPE, typename FUNC>
     static void BinaryComparisonExecFunction(
         const std::vector<std::shared_ptr<common::ValueVector>>& params,
