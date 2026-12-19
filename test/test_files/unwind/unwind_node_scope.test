@@ -136,3 +136,46 @@ Binder exception: Cannot bind a as node pattern.
 -STATEMENT MATCH (n:A) RETURN count(n);
 ---- 1
 2
+
+# UNWIND takes a list for a list of nodes when it is the result of collect() over a node pattern,
+# not when it has the name of such a result.
+-CASE UnwoundListNamedLikeCollectedNodes
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM A TO B);
+---- ok
+-STATEMENT CREATE (:A {id: 1})-[:R]->(:B {id: 10}), (:A {id: 2});
+---- ok
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs WITH [7, 8] AS xs UNWIND xs AS a RETURN a;
+---- 2
+7
+8
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs WITH ['p', 'q'] AS xs UNWIND xs AS a RETURN a;
+---- 2
+p
+q
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs RETURN size(xs) AS k UNION ALL WITH [7, 8] AS xs UNWIND xs AS a RETURN a AS k;
+---- 3
+2
+7
+8
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs WITH xs AS ys UNWIND ys AS a MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+# Guard, passes on main: the second collect(x) gets a new name, as the first is in scope.
+-STATEMENT MATCH (x:A) WITH x, collect(x) AS xs WITH x, xs, collect(x) AS ys UNWIND ys AS a MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+# collect() over a NODE value that is not a node pattern.
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH collect(a) AS ys UNWIND ys AS c RETURN c.id;
+---- 2
+1
+2
+-STATEMENT MATCH p = (x:A)-[:R]->(:B) WITH collect(nodes(p)[1]) AS xs UNWIND xs AS a RETURN a.id;
+---- 1
+1
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH collect(a) AS ys UNWIND ys AS c MATCH (c) RETURN c.id;
+---- error
+Binder exception: Cannot bind c as node pattern.

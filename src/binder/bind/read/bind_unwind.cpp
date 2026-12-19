@@ -51,8 +51,8 @@ std::unique_ptr<BoundReadingClause> Binder::bindUnwindClause(const ReadingClause
         alias = createVariable(aliasName, LogicalType::ANY());
     }
     std::shared_ptr<Expression> idExpr = nullptr;
-    if (scope.hasMemorizedTableIDs(boundExpression->getAlias())) {
-        auto entries = scope.getMemorizedTableEntries(boundExpression->getAlias());
+    if (scope.hasMemorizedTableIDs(boundExpression->getUniqueName())) {
+        auto entries = scope.getMemorizedTableEntries(boundExpression->getUniqueName());
         auto node = createQueryNode(aliasName, entries);
         idExpr = node->getInternalID();
         scope.addNodeReplacement(*alias, node);
