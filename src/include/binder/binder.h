@@ -282,7 +282,8 @@ public:
         const BoundProjectionList& projectionList);
 
     expression_vector bindOrderByExpressions(
-        const std::vector<std::unique_ptr<parser::ParsedExpression>>& parsedExprs);
+        const std::vector<std::unique_ptr<parser::ParsedExpression>>& parsedExprs,
+        const common::case_insensitive_map_t<std::shared_ptr<Expression>>& itemsByAlias = {});
     std::shared_ptr<Expression> bindSkipLimitExpression(const parser::ParsedExpression& expression);
 
     /*** bind graph pattern ***/
