@@ -55,7 +55,7 @@ std::unique_ptr<BoundReadingClause> Binder::bindUnwindClause(const ReadingClause
         auto entries = scope.getMemorizedTableEntries(boundExpression->getAlias());
         auto node = createQueryNode(aliasName, entries);
         idExpr = node->getInternalID();
-        scope.addNodeReplacement(node);
+        scope.addNodeReplacement(*alias, node);
     }
     return make_unique<BoundUnwindClause>(std::move(boundExpression), std::move(alias),
         std::move(idExpr));

@@ -1,0 +1,138 @@
+-DATASET CSV EMPTY
+
+--
+
+# UNWIND of a collected node list keeps a node for its alias. A pattern on the alias binds to that
+# node and joins on its ID, also after a WITH that passes the alias on. Another variable under the
+# same name, after a WITH or in another UNION branch, is not that node.
+-CASE UnwoundNodeAfterWithAndUnion
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM A TO B);
+---- ok
+-STATEMENT CREATE (:A {id: 1, flag: 1}), (:A {id: 2, flag: 0}), (:B {id: 10});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:B {id: 10}) CREATE (a)-[:R]->(b);
+---- ok
+# Guard, passes on main: the MATCH is in the query part of the UNWIND.
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a MATCH (a) RETURN a.id;
+---- 2
+1
+2
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a MATCH (a {flag: 0}) RETURN a.id;
+---- 1
+2
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a WITH a MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH * MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH DISTINCT a MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a, count(*) AS c MATCH (a)-[:R]->(b:B) RETURN a.id, c, b.id;
+---- 1
+1|1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a ORDER BY a.id DESC LIMIT 1 MATCH (a) RETURN a.id;
+---- 1
+2
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a WHERE a.flag = 0 MATCH (a) RETURN a.id;
+---- 1
+2
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a, COUNT { MATCH (a)-[:R]->(:B) } AS c MATCH (a) RETURN a.id, c;
+---- 2
+1|1
+2|0
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a OPTIONAL MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 2
+1|10
+2|
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a MATCH (A)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a AS c WITH c AS a MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a AS c, count(*) AS n WITH c AS a, n MATCH (a)-[:R]->(b:B) RETURN a.id, n, b.id;
+---- 1
+1|1|10
+# After DISTINCT or an aggregation, ORDER BY reads the projected items only. On main the count
+# ignores a, and the second key puts node 1 first.
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH DISTINCT a AS c ORDER BY COUNT { MATCH (a)-[:R]->(:B) }, c.id LIMIT 1 RETURN c.id;
+---- 1
+2
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a RETURN DISTINCT a.id AS i, a ORDER BY COUNT { MATCH (a)-[:R]->(:B) }, i LIMIT 1;
+---- 1
+2|{_ID: 0:1, _LABEL: A, id: 2, flag: 0}
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a RETURN a.id AS i, a, count(*) AS n ORDER BY COUNT { MATCH (a)-[:R]->(:B) }, i LIMIT 1;
+---- 1
+2|{_ID: 0:1, _LABEL: A, id: 2, flag: 0}|1
+# The scope saved around a subquery, a lambda or a recursive pattern keeps the node.
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a MATCH (y:A) WHERE EXISTS { MATCH (y)-[:R]->(:B) } MATCH (a)-[:R]->(b:B) RETURN a.id, y.id, b.id;
+---- 1
+1|1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a UNWIND list_transform([1, 2], y -> y + 1) AS z MATCH (a)-[:R]->(b:B) RETURN a.id, z, b.id;
+---- 2
+1|2|10
+1|3|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a MATCH (y:A)-[:R*1..2]->(b:B) MATCH (a)-[:R]->(b) RETURN a.id, y.id, b.id;
+---- 1
+1|1|10
+# Guard, passes on main: the node's ID is not a column of the WITH.
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a RETURN *;
+---- 2
+{_ID: 0:0, _LABEL: A, id: 1, flag: 1}
+{_ID: 0:1, _LABEL: A, id: 2, flag: 0}
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a.id AS a MATCH (a)-[:R]->(b:B) RETURN a, b.id;
+---- error
+Binder exception: Cannot bind a as node pattern.
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH 1 AS a MATCH (a) RETURN a;
+---- error
+Binder exception: Cannot bind a as node pattern.
+# Guard, passes on main: the variable binds as a node only under its UNWIND alias.
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a AS c MATCH (c) RETURN c.id;
+---- error
+Binder exception: Cannot bind c as node pattern.
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH count(*) AS n MATCH (y:A) WITH collect(y) AS ys UNWIND ys AS a MATCH (a)-[:R]->(b:B) RETURN a.id, b.id;
+---- 1
+1|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a RETURN 5 AS k, a.id AS id UNION ALL MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a MATCH (a)-[:R]->(b:B) RETURN 6 AS k, a.id AS id;
+---- 3
+5|1
+5|2
+6|1
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a RETURN 5 AS k UNION ALL WITH 1 AS a MATCH (a) RETURN a AS k;
+---- error
+Binder exception: Cannot bind a as node pattern.
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a MATCH (b:B {id: 10}) MERGE (a)-[:R]->(b) RETURN a.id, b.id;
+---- 2
+1|10
+2|10
+-STATEMENT MATCH (a:A)-[:R]->(b:B) RETURN a.id, b.id;
+---- 2
+1|10
+2|10
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a CREATE (a)-[:R]->(:B {id: a.id * 100});
+---- ok
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a, a AS c CREATE (a)-[:R]->(:B {id: c.id * 1000});
+---- ok
+-STATEMENT MATCH (a:A)-[:R]->(b:B) RETURN a.id, b.id;
+---- 6
+1|10
+1|100
+1|1000
+2|10
+2|200
+2|2000
+-STATEMENT MATCH (n:A) RETURN count(n);
+---- 1
+2

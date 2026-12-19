@@ -702,10 +702,10 @@ std::shared_ptr<NodeExpression> Binder::bindQueryNode(const NodePattern& nodePat
     if (scope.contains(parsedName)) { // bind to node in scope
         auto prevVariable = scope.getExpression(parsedName);
         if (!ExpressionUtil::isNodePattern(*prevVariable)) {
-            if (!scope.hasNodeReplacement(parsedName)) {
+            queryNode = scope.getNodeReplacement(parsedName);
+            if (queryNode == nullptr) {
                 throw BinderException(std::format("Cannot bind {} as node pattern.", parsedName));
             }
-            queryNode = scope.getNodeReplacement(parsedName);
             queryNode->addPropertyDataExpr(InternalKeyword::ID, queryNode->getInternalID());
         } else {
             queryNode = std::static_pointer_cast<NodeExpression>(prevVariable);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "binder/expression/expression.h"
@@ -42,16 +43,20 @@ public:
         return memorizedNodeNameToEntries.at(name);
     }
 
-    void addNodeReplacement(std::shared_ptr<NodeExpression> node) {
-        nodeReplacement.insert({node->getVariableName(), node});
+    void addNodeReplacement(const Expression& variable, std::shared_ptr<NodeExpression> node) {
+        nodeReplacement.insert({variable.getUniqueName(), std::move(node)});
+    }
+    // The node kept for variable, or nullptr.
+    std::shared_ptr<NodeExpression> getNodeReplacement(const Expression& variable) const {
+        auto it = nodeReplacement.find(variable.getUniqueName());
+        return it == nodeReplacement.end() ? nullptr : it->second;
     }
     bool hasNodeReplacement(const std::string& name) const {
-        return nodeReplacement.contains(name);
+        return getNodeReplacement(name) != nullptr;
     }
-    std::shared_ptr<NodeExpression> getNodeReplacement(const std::string& name) const {
-        DASSERT(hasNodeReplacement(name));
-        return nodeReplacement.at(name);
-    }
+    // The node kept for the variable in scope under name, or nullptr. A pattern binds the
+    // variable as that node only under its UNWIND alias, which is the name of the node.
+    std::shared_ptr<NodeExpression> getNodeReplacement(const std::string& name) const;
 
     // Recursive rels bound by the patterns of the current query part, named or not. LENGTH()
     // reads a bound rel's length instead of the path's rels.
@@ -69,7 +74,7 @@ private:
     BinderScope(const BinderScope& other)
         : expressions{other.expressions}, nameToExprIdx{other.nameToExprIdx},
           memorizedNodeNameToEntries{other.memorizedNodeNameToEntries},
-          recursiveRels{other.recursiveRels} {}
+          nodeReplacement{other.nodeReplacement}, recursiveRels{other.recursiveRels} {}
 
 private:
     // Expressions in scope. Order should be preserved.
@@ -81,8 +86,10 @@ private:
     common::case_insensitive_map_t<std::vector<catalog::TableCatalogEntry*>>
         memorizedNodeNameToEntries;
     // A node pattern may not always be bound as a node expression, e.g. in the above query,
-    // (new_a) is bound as a variable rather than node expression.
-    common::case_insensitive_map_t<std::shared_ptr<NodeExpression>> nodeReplacement;
+    // (new_a) is bound as a variable rather than node expression. The node UNWIND keeps for it is
+    // keyed by the unique name of that variable, so a later variable under the same name, in this
+    // query or in another UNION branch, does not bind to it.
+    std::unordered_map<std::string, std::shared_ptr<NodeExpression>> nodeReplacement;
     std::unordered_set<std::string> recursiveRels;
 };
 
