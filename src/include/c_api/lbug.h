@@ -1635,7 +1635,8 @@ LBUG_C_API lbug_state lbug_timestamp_to_tm(lbug_timestamp_t timestamp, struct tm
  * @brief Convert tm struct to timestamp_ns value.
  * @param tm The tm struct to convert.
  * @param[out] out_result The output parameter that will hold the timestamp_ns value.
- * @return The state indicating the success or failure of the operation.
+ * @return The state indicating the success or failure of the operation. Fails for a value
+ * outside the TIMESTAMP_NS range (1677-09-21 00:12:44 to 2262-04-11 23:47:16).
  */
 LBUG_C_API lbug_state lbug_timestamp_ns_from_tm(struct tm tm, lbug_timestamp_ns_t* out_result);
 /**

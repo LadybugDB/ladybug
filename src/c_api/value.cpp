@@ -1,7 +1,5 @@
 #include "common/types/value/value.h"
 
-#include <climits>
-
 #include "c_api/helpers.h"
 #include "c_api/lbug.h"
 #include "common/constants.h"
@@ -1642,27 +1640,28 @@ void lbug_destroy_blob(uint8_t* blob) {
     LBUG_C_API_GUARD_END_VOID
 }
 
-static int64_t epoch_seconds_from_tm(struct tm tm) {
-#ifdef _WIN32
-    return convertTmToTime(tm);
-#else
-    return timegm(&tm);
-#endif
-}
-
-// timegm returns -1 both on failure and for 1969-12-31 23:59:59. Only a real -1 has a
-// previous second that converts to -2, whatever the input fields look like.
-static bool try_epoch_seconds_from_tm(const struct tm& tm, int64_t& seconds) {
-    seconds = epoch_seconds_from_tm(tm);
-    if (seconds != -1) {
-        return true;
+// Seconds since the epoch for tm read as UTC, carrying out-of-range fields like timegm. Not
+// timegm: the Windows and Emscripten conversions cover only part of the DATE range. With int
+// fields |seconds| < 1e17.
+static int64_t epoch_seconds_from_tm(const struct tm& tm) {
+    constexpr int64_t TM_YEAR_BASE = 1900;
+    constexpr int64_t DAYS_FROM_0000_03_01_TO_EPOCH = 719468;
+    // Counts days from 0000-03-01 with years starting in March, so a leap day is the last day
+    // of its year.
+    int64_t year = int64_t{tm.tm_year} + TM_YEAR_BASE +
+                   temporal::floorDiv(tm.tm_mon, Interval::MONTHS_PER_YEAR);
+    int64_t monthFromMarch = temporal::floorMod(int64_t{tm.tm_mon} + 10, Interval::MONTHS_PER_YEAR);
+    if (monthFromMarch >= 10) {
+        year--;
     }
-    if (tm.tm_sec == INT_MIN) {
-        return false;
-    }
-    struct tm previous = tm;
-    previous.tm_sec--;
-    return epoch_seconds_from_tm(previous) == -2;
+    int64_t era = temporal::floorDiv(year, Date::YEAR_INTERVAL);
+    int64_t yearOfEra = year - era * Date::YEAR_INTERVAL;
+    int64_t dayOfEra = yearOfEra * Interval::DAYS_PER_YEAR + yearOfEra / 4 - yearOfEra / 100 +
+                       (153 * monthFromMarch + 2) / 5;
+    int64_t days = era * Date::DAYS_PER_YEAR_INTERVAL + dayOfEra - DAYS_FROM_0000_03_01_TO_EPOCH +
+                   (int64_t{tm.tm_mday} - 1);
+    return days * Interval::SECS_PER_DAY + int64_t{tm.tm_hour} * Interval::SECS_PER_HOUR +
+           int64_t{tm.tm_min} * Interval::SECS_PER_MINUTE + tm.tm_sec;
 }
 
 static bool try_scale_epoch_seconds(int64_t seconds, int64_t unitsPerSecond, int64_t& result) {
@@ -1765,9 +1764,8 @@ lbug_state lbug_timestamp_to_tm(lbug_timestamp_t timestamp, struct tm* out_resul
 
 lbug_state lbug_timestamp_ns_from_tm(struct tm tm, lbug_timestamp_ns_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    int64_t seconds = 0;
-    if (!try_epoch_seconds_from_tm(tm, seconds) ||
-        !try_scale_epoch_seconds(seconds, Interval::NANOS_PER_SEC, out_result->value)) {
+    if (!try_scale_epoch_seconds(epoch_seconds_from_tm(tm), Interval::NANOS_PER_SEC,
+            out_result->value)) {
         return LbugError;
     }
     return LbugSuccess;
@@ -1776,8 +1774,8 @@ lbug_state lbug_timestamp_ns_from_tm(struct tm tm, lbug_timestamp_ns_t* out_resu
 
 lbug_state lbug_timestamp_ms_from_tm(struct tm tm, lbug_timestamp_ms_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    int64_t seconds = 0;
-    if (!try_epoch_seconds_from_tm(tm, seconds) || !is_in_timestamp_range(seconds) ||
+    int64_t seconds = epoch_seconds_from_tm(tm);
+    if (!is_in_timestamp_range(seconds) ||
         !try_scale_epoch_seconds(seconds, Interval::MSECS_PER_SEC, out_result->value)) {
         return LbugError;
     }
@@ -1787,8 +1785,8 @@ lbug_state lbug_timestamp_ms_from_tm(struct tm tm, lbug_timestamp_ms_t* out_resu
 
 lbug_state lbug_timestamp_sec_from_tm(struct tm tm, lbug_timestamp_sec_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    int64_t seconds = 0;
-    if (!try_epoch_seconds_from_tm(tm, seconds) || !is_in_timestamp_range(seconds)) {
+    int64_t seconds = epoch_seconds_from_tm(tm);
+    if (!is_in_timestamp_range(seconds)) {
         return LbugError;
     }
     out_result->value = seconds;
@@ -1798,8 +1796,8 @@ lbug_state lbug_timestamp_sec_from_tm(struct tm tm, lbug_timestamp_sec_t* out_re
 
 lbug_state lbug_timestamp_tz_from_tm(struct tm tm, lbug_timestamp_tz_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    int64_t seconds = 0;
-    if (!try_epoch_seconds_from_tm(tm, seconds) || !is_in_timestamp_range(seconds) ||
+    int64_t seconds = epoch_seconds_from_tm(tm);
+    if (!is_in_timestamp_range(seconds) ||
         !try_scale_epoch_seconds(seconds, Interval::MICROS_PER_SEC, out_result->value)) {
         return LbugError;
     }
@@ -1809,8 +1807,8 @@ lbug_state lbug_timestamp_tz_from_tm(struct tm tm, lbug_timestamp_tz_t* out_resu
 
 lbug_state lbug_timestamp_from_tm(struct tm tm, lbug_timestamp_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    int64_t seconds = 0;
-    if (!try_epoch_seconds_from_tm(tm, seconds) || !is_in_timestamp_range(seconds) ||
+    int64_t seconds = epoch_seconds_from_tm(tm);
+    if (!is_in_timestamp_range(seconds) ||
         !try_scale_epoch_seconds(seconds, Interval::MICROS_PER_SEC, out_result->value)) {
         return LbugError;
     }
@@ -1839,11 +1837,7 @@ lbug_state lbug_date_to_tm(lbug_date_t date, struct tm* out_result) {
 
 lbug_state lbug_date_from_tm(struct tm tm, lbug_date_t* out_result) {
     LBUG_C_API_GUARD_BEGIN
-    int64_t seconds = 0;
-    if (!try_epoch_seconds_from_tm(tm, seconds)) {
-        return LbugError;
-    }
-    int64_t days = temporal::floorDiv(seconds, Interval::SECS_PER_DAY);
+    int64_t days = temporal::floorDiv(epoch_seconds_from_tm(tm), Interval::SECS_PER_DAY);
     if (days < Date::MIN_DAYS || days > Date::MAX_DAYS) {
         return LbugError;
     }
