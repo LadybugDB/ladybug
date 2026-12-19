@@ -76,32 +76,31 @@ LogicalPlan Planner::planQueryGraphCollectionInNewContext(
     return plan;
 }
 
-static int32_t getConnectedQueryGraphIdx(const QueryGraphCollection& queryGraphCollection,
-    const QueryGraphPlanningInfo& info, const std::vector<bool>& skipGraph) {
-    for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
-        if (skipGraph[i]) {
-            continue;
-        }
-        auto queryGraph = queryGraphCollection.getQueryGraph(i);
-        for (auto& queryNode : queryGraph->getQueryNodes()) {
-            if (info.containsCorrExpr(*queryNode->getInternalID())) {
-                return i;
-            }
+[[maybe_unused]] static bool hasAllExpressions(const Schema& schema,
+    const expression_vector& expressions) {
+    return std::ranges::all_of(expressions,
+        [&](const auto& expression) { return schema.isExpressionInScope(*expression); });
+}
+
+static bool containsCorrelatedNode(const QueryGraph& queryGraph,
+    const QueryGraphPlanningInfo& info) {
+    for (auto& queryNode : queryGraph.getQueryNodes()) {
+        if (info.containsCorrExpr(*queryNode->getInternalID())) {
+            return true;
         }
     }
-    return -1;
+    return false;
 }
 
 LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryGraphCollection,
     const QueryGraphPlanningInfo& info) {
     DASSERT(queryGraphCollection.getNumQueryGraphs() > 0);
     auto& corrExprs = info.corrExprs;
-    // CORRELATED planning plans every query graph but the one that carries the ExpressionsScan in
-    // isolation, so a graph of only correlated nodes and no rels (e.g. `(n3)` in OPTIONAL MATCH
-    // where n3 is from the outer plan) would be a full node-table scan that multiplies cardinality
-    // (#697). Such graphs are skipped; the ExpressionsScan provides their nodes, so it is planned
-    // with a graph that is not skipped, or on its own. UNNEST_CORRELATED planning joins the plan
-    // back on every correlated node ID, so it needs these graphs planned.
+    // In CORRELATED planning a graph of only correlated nodes and no rels (e.g. `(n3)` in OPTIONAL
+    // MATCH where n3 is from the outer plan) would only repeat the ExpressionsScan (#697). Such
+    // graphs are skipped; the ExpressionsScan provides their nodes, so it is planned with a graph
+    // that is not skipped, or on its own. UNNEST_CORRELATED planning joins the plan back on every
+    // correlated node ID, so it needs these graphs planned.
     std::vector<bool> skipGraph(queryGraphCollection.getNumQueryGraphs(), false);
     bool anyNonSkipped = false;
     for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
@@ -126,16 +125,11 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
     if (!anyNonSkipped && queryGraphCollection.getNumQueryGraphs() > 0) {
         skipGraph[0] = false;
     }
-    // Pick a query graph to plan ExpressionsScan. If -1 is returned, we fall back to cross
-    // product.
-    int32_t queryGraphIdxToPlanExpressionsScan = -1;
-    if (info.subqueryType == SubqueryPlanningType::CORRELATED) {
-        queryGraphIdxToPlanExpressionsScan =
-            getConnectedQueryGraphIdx(queryGraphCollection, info, skipGraph);
-    }
-
     std::unordered_set<uint32_t> evaluatedPredicatesIndices;
     std::vector<LogicalPlan> planPerQueryGraph;
+    // Whether each plan reads the outer rows from an ExpressionsScan, which yields every correlated
+    // expression once per distinct outer row.
+    std::vector<bool> readsCorrExprs;
     for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
         if (skipGraph[i]) {
             continue;
@@ -180,33 +174,44 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
             plan = planQueryGraph(*queryGraph, newInfo);
         } break;
         case SubqueryPlanningType::CORRELATED: {
-            if (i == (uint32_t)queryGraphIdxToPlanExpressionsScan) {
-                // Plan ExpressionsScan with current query graph.
-                plan = planQueryGraph(*queryGraph, newInfo);
-            } else {
-                // Plan current query graph as an isolated query graph.
+            // A graph with a correlated node reads it from its own ExpressionsScan; any other
+            // graph is planned in isolation.
+            if (!containsCorrelatedNode(*queryGraph, info)) {
                 newInfo.subqueryType = SubqueryPlanningType::NONE;
-                plan = planQueryGraph(*queryGraph, newInfo);
             }
+            plan = planQueryGraph(*queryGraph, newInfo);
         } break;
         default:
             UNREACHABLE_CODE;
         }
         planPerQueryGraph.push_back(std::move(plan));
+        readsCorrExprs.push_back(newInfo.subqueryType == SubqueryPlanningType::CORRELATED);
     }
-    // Fail to plan ExpressionsScan with any query graph. Plan it independently and fall back to
-    // cross product.
+    // No graph reads the outer rows. Plan an ExpressionsScan on its own.
     if (info.subqueryType == SubqueryPlanningType::CORRELATED &&
-        queryGraphIdxToPlanExpressionsScan == -1) {
+        std::ranges::none_of(readsCorrExprs, [](bool reads) { return reads; })) {
         auto plan = LogicalPlan();
         appendExpressionsScan(corrExprs, plan);
         appendDistinct(corrExprs, plan);
         planPerQueryGraph.push_back(std::move(plan));
+        readsCorrExprs.push_back(true);
     }
-    // Take cross products
+    // Take cross products, except between plans that both read the outer rows: a cross product
+    // would pair one outer row with another, so they are joined on every correlated expression,
+    // NULL matching NULL as in the join back to the outer rows. Each side reads the distinct outer
+    // rows, so a row only joins rows produced from the same outer row.
     auto plan = planPerQueryGraph[0].copy();
+    auto planReadsCorrExprs = readsCorrExprs[0];
     for (auto i = 1u; i < planPerQueryGraph.size(); ++i) {
-        appendCrossProduct(plan, planPerQueryGraph[i], plan);
+        if (planReadsCorrExprs && readsCorrExprs[i]) {
+            DASSERT(hasAllExpressions(*plan.getSchema(), corrExprs) &&
+                    hasAllExpressions(*planPerQueryGraph[i].getSchema(), corrExprs));
+            appendHashJoin(corrExprs, JoinType::INNER, plan, planPerQueryGraph[i], plan);
+            plan.getLastOperator()->cast<LogicalHashJoin>().setMatchNullKeys(true);
+        } else {
+            appendCrossProduct(plan, planPerQueryGraph[i], plan);
+        }
+        planReadsCorrExprs = planReadsCorrExprs || readsCorrExprs[i];
     }
     // In correlated planning the ExpressionsScan replays NULL outer nodes too, and the join back
     // matches NULL keys, but a NULL node matches no pattern. A pattern that is one bare graph needs
