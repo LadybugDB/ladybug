@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <unordered_set>
 #include <utility>
 
@@ -273,14 +274,38 @@ public:
 
 } // namespace
 
+// Names are case-insensitive but string literals are not, so whole keys are compared with
+// everything outside quotes in lower case.
+static std::string wholeKeyText(const std::string& text) {
+    auto result = text;
+    char quote = 0;
+    for (auto i = 0u; i < result.size(); ++i) {
+        auto c = result[i];
+        if (quote != 0) {
+            if (c == '\\') {
+                ++i;
+            } else if (c == quote) {
+                quote = 0;
+            }
+        } else if (c == '\'' || c == '"') {
+            quote = c;
+        } else {
+            result[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+    }
+    return result;
+}
+
 // After aggregation or DISTINCT, ORDER BY sees only the projected items: under their aliases, or
 // their texts when unaliased (items expanded from * or a.* under their names). An aliased item is
-// also reachable by its text (RETURN count(*) AS c ORDER BY count(*)), unless the text reads a name
-// this projection re-aliases: in RETURN c + 1 AS k, count(*) AS c ORDER BY c + 1, c is count(*).
-// Aliases take precedence over texts.
-void Binder::addOrderByNamesToScope(const BoundProjectionList& projectionList) {
+// also reachable by its text (RETURN count(*) AS c ORDER BY count(*)). Aliases take precedence over
+// texts. A text that reads a name this projection re-aliases names its item only as a whole key,
+// so it is returned instead of put in scope: after RETURN c + 1 AS k, count(*) AS c, the key c + 1
+// is k, while c in the key 0 - (c + 1) is count(*).
+std::unordered_map<std::string, std::shared_ptr<Expression>> Binder::addOrderByNamesToScope(
+    const BoundProjectionList& projectionList) {
     auto& [exprs, aliases, parsedItems] = projectionList;
-    std::unordered_set<std::string> projectionAliases;
+    case_insensitve_set_t projectionAliases;
     for (auto i = 0u; i < exprs.size(); ++i) {
         auto* parsed = parsedItems[i];
         if (parsed == nullptr) {
@@ -292,6 +317,7 @@ void Binder::addOrderByNamesToScope(const BoundProjectionList& projectionList) {
             addToScope(parsed->toString(), exprs[i]);
         }
     }
+    std::unordered_map<std::string, std::shared_ptr<Expression>> itemsByWholeKey;
     for (auto i = 0u; i < exprs.size(); ++i) {
         auto* parsed = parsedItems[i];
         if (parsed == nullptr || !parsed->hasAlias() || scope.contains(parsed->toString())) {
@@ -301,10 +327,12 @@ void Binder::addOrderByNamesToScope(const BoundProjectionList& projectionList) {
         collector.visit(parsed);
         if (std::ranges::any_of(collector.names,
                 [&](const std::string& name) { return projectionAliases.contains(name); })) {
+            itemsByWholeKey.insert({wholeKeyText(parsed->toString()), exprs[i]});
             continue;
         }
         addToScope(parsed->toString(), exprs[i]);
     }
+    return itemsByWholeKey;
 }
 
 BoundProjectionBody Binder::bindProjectionBody(const parser::ProjectionBody& projectionBody,
@@ -360,9 +388,10 @@ BoundProjectionBody Binder::bindProjectionBody(const parser::ProjectionBody& pro
         expression_vector orderByExprs;
         if (boundProjectionBody.hasAggregateExpressions() || boundProjectionBody.isDistinct()) {
             scope.clear();
-            addOrderByNamesToScope(projectionList);
+            auto itemsByWholeKey = addOrderByNamesToScope(projectionList);
             expressionBinder.config.bindOrderByAfterAggregate = true;
-            orderByExprs = bindOrderByExpressions(projectionBody.getOrderByExpressions());
+            orderByExprs =
+                bindOrderByExpressions(projectionBody.getOrderByExpressions(), itemsByWholeKey);
             expressionBinder.config.bindOrderByAfterAggregate = false;
         } else {
             // An item without an alias has an empty one, which is also the name of an anonymous
@@ -409,10 +438,13 @@ static bool isOrderByKeyTypeSupported(const LogicalType& dataType) {
 }
 
 expression_vector Binder::bindOrderByExpressions(
-    const std::vector<std::unique_ptr<ParsedExpression>>& parsedExprs) {
+    const std::vector<std::unique_ptr<ParsedExpression>>& parsedExprs,
+    const std::unordered_map<std::string, std::shared_ptr<Expression>>& itemsByWholeKey) {
     expression_vector exprs;
     for (auto& parsedExpr : parsedExprs) {
-        auto expr = expressionBinder.bindExpression(*parsedExpr);
+        auto item = itemsByWholeKey.find(wholeKeyText(parsedExpr->toString()));
+        auto expr = item != itemsByWholeKey.end() ? item->second :
+                                                    expressionBinder.bindExpression(*parsedExpr);
         if (!isOrderByKeyTypeSupported(expr->dataType)) {
             throw BinderException(std::format("Cannot order by {}. Order by {} is not supported.",
                 expr->toString(), expr->dataType.toString()));

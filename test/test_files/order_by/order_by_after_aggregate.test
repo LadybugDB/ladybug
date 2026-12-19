@@ -38,12 +38,13 @@
 12|1
 
 -CASE OrderByTextReadingAProjectionAlias
-# In ORDER BY, c is the alias count(*), so c + 1 is count(*) + 1, not the item k.
+# A key that is an item's text sorts on that item, even when the text reads a name the projection
+# re-aliases.
 -STATEMENT UNWIND [1, 1, 2] AS c RETURN c + 1 AS k, count(*) AS c ORDER BY c + 1
 -CHECK_ORDER
 ---- 2
-3|1
 2|2
+3|1
 
 -CASE OrderByWithStarProjection
 -STATEMENT UNWIND [1, 2] AS x UNWIND [3, 4] AS y RETURN *, count(*) AS c ORDER BY c
@@ -100,3 +101,52 @@ a
 3|0.111587
 2|0.650728
 1|0.910543
+
+-CASE OrderByWholeKeyReadingAProjectionAlias
+# Inside a larger key, c is the alias count(*).
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN c + 1 AS k, count(*) AS c ORDER BY 0 - (c + 1)
+-CHECK_ORDER
+---- 2
+2|2
+3|1
+# Names are case-insensitive, so C re-aliases c.
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN c + 1 AS k, count(*) AS C ORDER BY 0 - (c + 1)
+-CHECK_ORDER
+---- 2
+2|2
+3|1
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN c + 1 AS k, count(*) AS C ORDER BY C + 1
+-CHECK_ORDER
+---- 2
+2|2
+3|1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT -x AS x ORDER BY -x
+-CHECK_ORDER
+---- 3
+-3
+-2
+-1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT -x AS x ORDER BY -x + 0
+-CHECK_ORDER
+---- 3
+-1
+-2
+-3
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT -x AS x, x + 1 AS k ORDER BY x + 1
+-CHECK_ORDER
+---- 3
+-1|2
+-2|3
+-3|4
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT x AS y, -x AS x ORDER BY x
+-CHECK_ORDER
+---- 3
+3|-3
+2|-2
+1|-1
+# String literals keep their case, so the key s = 'A' is not the item s = 'a'.
+-STATEMENT UNWIND ['a', 'b'] AS s RETURN DISTINCT s AS t, s = 'a' AS k, 'A' AS s ORDER BY s = 'A', t
+-CHECK_ORDER
+---- 2
+a|True|A
+b|False|A
