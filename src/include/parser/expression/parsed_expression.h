@@ -63,6 +63,11 @@ public:
 
     std::string toString() const { return rawName; }
 
+    // How tightly the parser's operator for this expression binds. Raw names of larger expressions
+    // put an operand in parentheses when it binds more loosely than its position needs.
+    void setPrecedence(uint8_t value) { precedence = value; }
+    uint8_t getPrecedence() const { return precedence; }
+
     virtual std::unique_ptr<ParsedExpression> copy() const {
         return std::make_unique<ParsedExpression>(type, alias, rawName, copyVector(children));
     }
@@ -92,6 +97,7 @@ protected:
     std::string alias;
     std::string rawName;
     parsed_expr_vector children;
+    uint8_t precedence = UINT8_MAX;
 };
 
 using options_t = std::unordered_map<std::string, std::unique_ptr<parser::ParsedExpression>>;

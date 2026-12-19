@@ -43,6 +43,37 @@ Zhang|Noura
 ---- 1
 10
 
+-CASE ExportImportParenthesizedExpressions
+-SKIP_WASM
+-STATEMENT CREATE NODE TABLE T(id INT64 PRIMARY KEY, v INT64 DEFAULT (1 + 2) * 3, w INT64 DEFAULT -(2 - 5), u INT64 DEFAULT 10 - ((4 - 1)));
+---- ok
+-STATEMENT CREATE MACRO addOneThenDouble(a) AS (a + 1) * 2;
+---- ok
+-STATEMENT CALL show_macros() RETURN *;
+---- 1
+ADDONETHENDOUBLE|CREATE MACRO `ADDONETHENDOUBLE` (a) AS (a + 1) * 2;
+-STATEMENT CALL table_info('T') RETURN *;
+---- 4
+0|id|INT64|NULL|True
+1|v|INT64|(1 + 2) * 3|False
+2|w|INT64|-(2 - 5)|False
+3|u|INT64|10 - (4 - 1)|False
+-STATEMENT Export Database "${LBUG_EXPORT_DB_DIRECTORY}_case10/demo-db"
+---- 1
+Exported database successfully.
+-IMPORT_DATABASE "${LBUG_EXPORT_DB_DIRECTORY}_case10/demo-db"
+-STATEMENT IMPORT DATABASE "${LBUG_EXPORT_DB_DIRECTORY}_case10/demo-db"
+---- 1
+Imported database successfully.
+-STATEMENT CREATE (:T {id: 1});
+---- ok
+-STATEMENT MATCH (t:T) RETURN t.v, t.w, t.u;
+---- 1
+9|3|7
+-STATEMENT RETURN addOneThenDouble(1);
+---- 1
+4
+
 -CASE ExportImportDatabaseWithCSVOption
 -SKIP_WASM
 -STATEMENT Export Database "${LBUG_EXPORT_DB_DIRECTORY}_case2/demo-db2" (format="csv", header=true)

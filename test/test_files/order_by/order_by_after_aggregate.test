@@ -45,6 +45,72 @@
 3|1
 2|2
 
+-CASE OrderByTextKeepsParentheses
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT x, (x - 2) * x AS k ORDER BY x - 2 * x
+-CHECK_ORDER
+---- 3
+3|3
+2|0
+1|-1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT x, x - 2 * x AS k ORDER BY (x - 2) * x
+-CHECK_ORDER
+---- 3
+1|-1
+2|-2
+3|-3
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT x, (x - 2) * x AS k ORDER BY (x - 2) * x DESC
+-CHECK_ORDER
+---- 3
+3|3
+2|0
+1|-1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT (x + 1) ORDER BY x + 1 DESC
+-CHECK_ORDER
+---- 3
+4
+3
+2
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT x + 1 ORDER BY (x + 1) DESC
+-CHECK_ORDER
+---- 3
+4
+3
+2
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT (x) ORDER BY x DESC
+-CHECK_ORDER
+---- 3
+3
+2
+1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN (x) % 2, count(*) AS n ORDER BY x % 2
+-CHECK_ORDER
+---- 2
+0|1
+1|2
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT (x + 1) + 2 ORDER BY x + 1 + 2 DESC
+-CHECK_ORDER
+---- 3
+6
+5
+4
+-STATEMENT UNWIND [[1, 2], [3, 4]] AS l RETURN DISTINCT (l)[1] ORDER BY l[1] DESC
+-CHECK_ORDER
+---- 2
+3
+1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT x, x - (x - x) AS k ORDER BY x - x - x
+-CHECK_ORDER
+---- 3
+3|3
+2|2
+1|1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT x, x - x - x AS k ORDER BY x - (x - x)
+-CHECK_ORDER
+---- 3
+1|-1
+2|-2
+3|-3
+
 -CASE OrderByWithStarProjection
 -STATEMENT UNWIND [1, 2] AS x UNWIND [3, 4] AS y RETURN *, count(*) AS c ORDER BY c
 ---- 4
