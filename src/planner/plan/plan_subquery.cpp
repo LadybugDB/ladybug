@@ -194,6 +194,33 @@ static bool hasCrossVariableJoin(const std::vector<expression_pair>& joinConditi
     return false;
 }
 
+// The join back to the outer rows matches NULL keys, but a NULL node matches nothing. A bound node
+// written as its own part next to other parts is skipped or read from the ExpressionsScan alone
+// (see planQueryGraphCollection), so in every clause nothing else drops it when NULL, and it is
+// dropped before the leg's predicates see it. A pattern that is one bare part needs no filter here:
+// EXISTS and COUNT filter every bound node after the leg, and in OPTIONAL MATCH the part adds
+// nothing to the row, a path over a NULL node is NULL, and the binder rejects such a MERGE.
+static expression_vector getBarePartNodeIDs(const QueryGraphCollection& queryGraphCollection,
+    const expression_vector& correlatedExprs) {
+    expression_vector nodeIDs;
+    if (queryGraphCollection.getNumQueryGraphs() == 1) {
+        return nodeIDs;
+    }
+    expression_set correlated{correlatedExprs.begin(), correlatedExprs.end()};
+    for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
+        auto queryGraph = queryGraphCollection.getQueryGraph(i);
+        if (queryGraph->getNumQueryRels() > 0) {
+            continue;
+        }
+        for (auto& node : queryGraph->getQueryNodes()) {
+            if (correlated.contains(node->getInternalID())) {
+                nodeIDs.push_back(node->getInternalID());
+            }
+        }
+    }
+    return nodeIDs;
+}
+
 CorrelatedOptionalLegDecision CorrelatedOptionalLegDecision::forClause(CorrelatedClause clause,
     bool isMergeCheck, bool hasHint) {
     CorrelatedOptionalLegDecision decision;
@@ -260,9 +287,11 @@ CorrelatedLegPlan Planner::planCorrelatedLeg(CorrelatedOptionalLegDecision decis
         info.subqueryType = SubqueryPlanningType::CORRELATED;
         info.corrExprs = correlatedExprs;
         info.predicates = predicates;
+        info.notNullNodeIDs = getBarePartNodeIDs(queryGraphCollection, correlatedExprs);
         leg.innerPlan = planQueryGraphCollectionInNewContext(queryGraphCollection, info);
         if (decision.clause != CorrelatedClause::OPTIONAL_MATCH) {
-            appendBoundNodeNotNullFilters(queryGraphCollection, correlatedExprs, leg.innerPlan);
+            appendBoundNodeNotNullFilters(queryGraphCollection, correlatedExprs,
+                info.notNullNodeIDs, leg.innerPlan);
         }
     }
     for (auto& expr : correlatedExprs) {
@@ -444,10 +473,13 @@ void Planner::planRegularMatch(const QueryGraphCollection& queryGraphCollection,
 // The join back to the outer rows matches NULL keys, which is right for a correlated value. A
 // node that the subquery matches again is different: a NULL one matches nothing.
 void Planner::appendBoundNodeNotNullFilters(const QueryGraphCollection& queryGraphCollection,
-    const expression_vector& correlatedExprs, LogicalPlan& innerPlan) {
+    const expression_vector& correlatedExprs, const expression_vector& filteredNodeIDs,
+    LogicalPlan& innerPlan) {
     expression_set correlated{correlatedExprs.begin(), correlatedExprs.end()};
+    expression_set filtered{filteredNodeIDs.begin(), filteredNodeIDs.end()};
     for (auto& node : queryGraphCollection.getQueryNodes()) {
-        if (!correlated.contains(node->getInternalID())) {
+        if (!correlated.contains(node->getInternalID()) ||
+            filtered.contains(node->getInternalID())) {
             continue;
         }
         appendNotNullFilter(node->getInternalID(), innerPlan);
