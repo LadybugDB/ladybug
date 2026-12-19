@@ -1394,7 +1394,7 @@ TEST_F(CApiValueTest, GetStructFieldValue) {
     ASSERT_EQ(lbug_data_type_get_id(&fieldType), LBUG_TIMESTAMP_NS);
     lbug_timestamp_ns_t timestamp_ns;
     ASSERT_EQ(lbug_value_get_timestamp_ns(&fieldValue, &timestamp_ns), LbugSuccess);
-    ASSERT_EQ(timestamp_ns.value, 1297442662123456000);
+    ASSERT_EQ(timestamp_ns.value, 1297442662123456700);
     lbug_data_type_destroy(&fieldType);
 
     ASSERT_EQ(lbug_value_get_struct_field_value(&value, 5, &fieldValue), LbugSuccess);

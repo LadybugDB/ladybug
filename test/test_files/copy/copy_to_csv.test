@@ -178,6 +178,17 @@ Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "9999-0
 1|2020-01-02 03:04:05
 3|2021-06-01 12:00:00
 
+-CASE CopyTimestampNsNanoseconds
+-STATEMENT CREATE NODE TABLE tsNs(id INT64, ts TIMESTAMP_NS, PRIMARY KEY(id));
+---- ok
+-STATEMENT COPY (RETURN 1, CAST('2020-01-02 03:04:05.123456789' AS TIMESTAMP_NS)) TO "${DATABASE_PATH}/ts_ns.csv" (HEADER=false)
+---- ok
+-STATEMENT COPY tsNs FROM "${DATABASE_PATH}/ts_ns.csv" (HEADER=false)
+---- ok
+-STATEMENT MATCH (t:tsNs) RETURN t.ts, t.ts = CAST('2020-01-02 03:04:05.123456789' AS TIMESTAMP_NS)
+---- 1
+2020-01-02 03:04:05.123456789|True
+
 -CASE CopyIntervalOverflowIgnoreErrors
 -STATEMENT CREATE NODE TABLE intervalOverflow(id INT64, it INTERVAL, PRIMARY KEY(id));
 ---- ok
