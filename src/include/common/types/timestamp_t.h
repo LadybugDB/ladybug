@@ -133,9 +133,10 @@ public:
         const std::string& typeID = "TIMESTAMP") {
         // NB: str may be null with len 0 (empty-string storage); std::string(nullptr, 0)
         // is UB, so guard inline here to avoid pulling string_utils.h into the public header tree.
+        const std::string fraction = typeID == "TIMESTAMP_NS" ? "zzzzzzzzz" : "zzzzzz";
         return "Error occurred during parsing " + typeID + ". Given: \"" +
                (str == nullptr ? std::string{} : std::string(str, len)) +
-               "\". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])";
+               "\". Expected format: (YYYY-MM-DD hh:mm:ss[." + fraction + "][+-TT[:tt]])";
     }
 
     LBUG_API static timestamp_t getCurrentTimestamp();

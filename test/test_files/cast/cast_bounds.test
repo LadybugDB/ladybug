@@ -129,13 +129,13 @@ True
 # One nanosecond past each end. Guard: main rejects the first one too; it accepted the second without its last three digits.
 -STATEMENT RETURN CAST('1677-09-21 00:12:43.145224191' AS TIMESTAMP_NS)
 ---- error
-Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "1677-09-21 00:12:43.145224191". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "1677-09-21 00:12:43.145224191". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzzzzz][+-TT[:tt]])
 -STATEMENT RETURN CAST('2262-04-11 23:47:16.854775808' AS TIMESTAMP_NS)
 ---- error
-Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "2262-04-11 23:47:16.854775808". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "2262-04-11 23:47:16.854775808". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzzzzz][+-TT[:tt]])
 -STATEMENT RETURN CAST('9999-01-01 00:00:00' AS TIMESTAMP_NS)
 ---- error
-Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "9999-01-01 00:00:00". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "9999-01-01 00:00:00". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzzzzz][+-TT[:tt]])
 -STATEMENT RETURN CAST(CAST('9999-01-01 00:00:00' AS TIMESTAMP) AS TIMESTAMP_NS)
 ---- error
 Overflow exception: Value 253370764800000000 * 1000 is not within INT64 range.
@@ -198,10 +198,10 @@ Overflow exception: Timestamp value is out of range
 -LOG TimestampNsOutOfRange
 -STATEMENT RETURN CAST('294247-01-10 04:00:54.775807-01' AS TIMESTAMP_NS);
 ---- error
-Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "294247-01-10 04:00:54.775807-01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "294247-01-10 04:00:54.775807-01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzzzzz][+-TT[:tt]])
 -STATEMENT RETURN CAST('294247-01-10 05:00:54.775807+01' AS TIMESTAMP_NS);
 ---- error
-Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "294247-01-10 05:00:54.775807+01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])
+Conversion exception: Error occurred during parsing TIMESTAMP_NS. Given: "294247-01-10 05:00:54.775807+01". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzzzzz][+-TT[:tt]])
 -STATEMENT WITH CAST('294247-01-10 04:00:54.775807-01' AS UNION(ns TIMESTAMP_NS, s STRING)) AS u RETURN u, union_tag(u);
 ---- 1
 294247-01-10 04:00:54.775807-01|s
