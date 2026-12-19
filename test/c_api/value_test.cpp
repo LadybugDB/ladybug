@@ -2886,9 +2886,11 @@ TEST(CApiTemporalConversionTest, TimestampToTmNegativeValueFloorDivision) {
 }
 
 // The tests below use years outside 1601..30827 or unnormalized fields, which the Windows
-// conversion (SystemTimeToFileTime) rejects.
+// conversion (SystemTimeToFileTime) rejects. The first three also expect dates more than
+// 100,000,000 days from 1970-01-01 to convert, which Emscripten's timegm (JS Date.UTC)
+// cannot do.
 TEST(CApiTemporalConversionTest, DateFromTmOutsideDateRange) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
     GTEST_SKIP();
 #endif
     lbug_date_t date;
@@ -2902,7 +2904,7 @@ TEST(CApiTemporalConversionTest, DateFromTmOutsideDateRange) {
 }
 
 TEST(CApiTemporalConversionTest, TimestampTzAndMsOverflowFromTm) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
     GTEST_SKIP();
 #endif
     lbug_timestamp_tz_t tz;
@@ -2914,7 +2916,7 @@ TEST(CApiTemporalConversionTest, TimestampTzAndMsOverflowFromTm) {
 }
 
 TEST(CApiTemporalConversionTest, TimestampFromTmOutsideTimestampRange) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
     GTEST_SKIP();
 #endif
     lbug_timestamp_t ts;
