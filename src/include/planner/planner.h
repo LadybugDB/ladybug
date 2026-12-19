@@ -45,6 +45,8 @@ struct QueryGraphPlanningInfo {
     SubqueryPlanningType subqueryType = SubqueryPlanningType::NONE;
     binder::expression_vector corrExprs;
     cardinality_t corrExprsCard = 0;
+    // Correlated node IDs whose NULL rows are dropped before the remaining predicates.
+    binder::expression_vector notNullNodeIDs;
     // Join hint info.
     std::shared_ptr<binder::BoundJoinHintNode> hint = nullptr;
 
@@ -247,7 +249,8 @@ public:
         std::shared_ptr<binder::BoundJoinHintNode> hint);
     void planSubquery(const std::shared_ptr<binder::Expression>& subquery, LogicalPlan& outerPlan);
     void appendBoundNodeNotNullFilters(const binder::QueryGraphCollection& queryGraphCollection,
-        const binder::expression_vector& correlatedExprs, LogicalPlan& innerPlan);
+        const binder::expression_vector& correlatedExprs,
+        const binder::expression_vector& filteredNodeIDs, LogicalPlan& innerPlan);
     void planSubqueryIfNecessary(std::shared_ptr<binder::Expression> expression, LogicalPlan& plan);
     // Decorrelates a leg with correlated expressions: computes the decision's analysis inputs
     // from the leg, plans the inner side of the strategy it decides and, for the replay shape
