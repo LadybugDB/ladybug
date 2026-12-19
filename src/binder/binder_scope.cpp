@@ -1,5 +1,7 @@
 #include "binder/binder_scope.h"
 
+#include "common/string_utils.h"
+
 namespace lbug {
 namespace binder {
 
@@ -16,6 +18,18 @@ void BinderScope::replaceExpression(const std::string& oldName, const std::strin
     expressions[idx] = std::move(expression);
     nameToExprIdx.erase(oldName);
     nameToExprIdx.insert({newName, idx});
+}
+
+std::shared_ptr<NodeExpression> BinderScope::getNodeReplacement(const std::string& name) const {
+    if (!contains(name)) {
+        return nullptr;
+    }
+    auto node = getNodeReplacement(*getExpression(name));
+    if (node == nullptr ||
+        !common::StringUtils::caseInsensitiveEquals(node->getVariableName(), name)) {
+        return nullptr;
+    }
+    return node;
 }
 
 void BinderScope::clear() {

@@ -262,11 +262,6 @@ std::shared_ptr<Expression> ExpressionBinder::bindAggregateFunctionExpression(
     if (function.paramRewriteFunc) {
         function.paramRewriteFunc(children);
     }
-    if (functionName == CollectFunction::name && parsedExpression.hasAlias() &&
-        children[0]->getDataType().getLogicalTypeID() == LogicalTypeID::NODE) {
-        auto& node = children[0]->constCast<NodeExpression>();
-        binder->scope.memorizeTableEntries(parsedExpression.getAlias(), node.getEntries());
-    }
     auto uniqueExpressionName =
         AggregateFunctionExpression::getUniqueName(function.name, children, function.isDistinct);
     if (children.empty()) {
@@ -283,6 +278,11 @@ std::shared_ptr<Expression> ExpressionBinder::bindAggregateFunctionExpression(
             entry->second = binder->getUniqueExpressionName(uniqueExpressionName);
         }
         uniqueExpressionName = entry->second;
+    }
+    // A NODE value can also be a variable or a function result, which have no tables.
+    if (functionName == CollectFunction::name && ExpressionUtil::isNodePattern(*children[0])) {
+        auto& node = children[0]->constCast<NodeExpression>();
+        binder->scope.memorizeTableEntries(uniqueExpressionName, node.getEntries());
     }
     std::unique_ptr<FunctionBindData> bindData;
     if (function.bindFunc) {

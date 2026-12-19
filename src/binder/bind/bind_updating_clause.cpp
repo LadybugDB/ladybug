@@ -3,6 +3,7 @@
 #include "binder/expression/literal_expression.h"
 #include "binder/expression/property_expression.h"
 #include "binder/expression/scalar_function_expression.h"
+#include "binder/expression/variable_expression.h"
 #include "binder/query/query_graph_label_analyzer.h"
 #include "binder/query/updating_clause/bound_delete_clause.h"
 #include "binder/query/updating_clause/bound_insert_clause.h"
@@ -63,8 +64,11 @@ static std::unordered_set<std::string> populatePatternsScope(const BinderScope& 
             ExpressionUtil::isRelPattern(*expression)) {
             result.insert(expression->toString());
         } else if (expression->expressionType == ExpressionType::VARIABLE) {
-            if (scope.hasNodeReplacement(expression->toString())) {
-                result.insert(expression->toString());
+            // The alias of a variable is the last name a projection gave it, so look it up under
+            // its own name.
+            auto name = expression->constCast<VariableExpression>().getVariableName();
+            if (scope.hasNodeReplacement(name)) {
+                result.insert(name);
             }
         }
     }
