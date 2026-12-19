@@ -2885,14 +2885,7 @@ TEST(CApiTemporalConversionTest, TimestampToTmNegativeValueFloorDivision) {
     ASSERT_EQ(tm.tm_sec, 59);
 }
 
-// The tests below use years outside 1601..30827 or unnormalized fields, which the Windows
-// conversion (SystemTimeToFileTime) rejects. The first three also expect dates more than
-// 100,000,000 days from 1970-01-01 to convert, which Emscripten's timegm (JS Date.UTC)
-// cannot do.
 TEST(CApiTemporalConversionTest, DateFromTmOutsideDateRange) {
-#if defined(_WIN32) || defined(__EMSCRIPTEN__)
-    GTEST_SKIP();
-#endif
     lbug_date_t date;
     ASSERT_EQ(lbug_date_from_tm(makeTm(294247, 12, 31, 23, 59, 59), &date), LbugSuccess);
     ASSERT_EQ(date.days, Date::MAX_DAYS);
@@ -2904,9 +2897,6 @@ TEST(CApiTemporalConversionTest, DateFromTmOutsideDateRange) {
 }
 
 TEST(CApiTemporalConversionTest, TimestampTzAndMsOverflowFromTm) {
-#if defined(_WIN32) || defined(__EMSCRIPTEN__)
-    GTEST_SKIP();
-#endif
     lbug_timestamp_tz_t tz;
     ASSERT_EQ(lbug_timestamp_tz_from_tm(makeTm(294247, 1, 10, 4, 0, 54), &tz), LbugSuccess);
     ASSERT_EQ(tz.value, 9223372036854000000);
@@ -2916,9 +2906,6 @@ TEST(CApiTemporalConversionTest, TimestampTzAndMsOverflowFromTm) {
 }
 
 TEST(CApiTemporalConversionTest, TimestampFromTmOutsideTimestampRange) {
-#if defined(_WIN32) || defined(__EMSCRIPTEN__)
-    GTEST_SKIP();
-#endif
     lbug_timestamp_t ts;
     lbug_timestamp_tz_t tz;
     lbug_timestamp_ms_t ms;
@@ -2940,9 +2927,6 @@ TEST(CApiTemporalConversionTest, TimestampFromTmOutsideTimestampRange) {
 }
 
 TEST(CApiTemporalConversionTest, FromTmUnnormalizedEpochMinusOneSecond) {
-#ifdef _WIN32
-    GTEST_SKIP();
-#endif
     // 1970-01-01 00:00:-1 normalizes to 1969-12-31 23:59:59.
     auto tm = makeTm(1970, 1, 1, 0, 0, -1);
     lbug_timestamp_t timestamp;
@@ -2957,26 +2941,13 @@ TEST(CApiTemporalConversionTest, FromTmSecondSixtyBeforeEpoch) {
     auto tm = makeTm(1969, 12, 31, 23, 59, 60);
     lbug_timestamp_t timestamp;
     lbug_date_t date;
-#ifdef _WIN32
-    // The Windows conversion rejects a 60th second, and the failure is not taken for the
-    // second before the epoch.
-    ASSERT_EQ(lbug_timestamp_from_tm(tm, &timestamp), LbugError);
-    ASSERT_EQ(lbug_date_from_tm(tm, &date), LbugError);
-#else
     ASSERT_EQ(lbug_timestamp_from_tm(tm, &timestamp), LbugSuccess);
     ASSERT_EQ(timestamp.value, 0);
     ASSERT_EQ(lbug_date_from_tm(tm, &date), LbugSuccess);
     ASSERT_EQ(date.days, 0);
-#endif
 }
 
-TEST(CApiTemporalConversionTest, FromTmInvalidInputStillErrors) {
-#ifdef _WIN32
-    GTEST_SKIP();
-#endif
-    // timegm returns -1 because the normalized year does not fit an int.
-    auto tm = makeTm(1900, 13, 1, 0, 0, 0);
-    tm.tm_year = INT_MAX;
+static void expectEveryFromTmFails(struct tm tm) {
     lbug_timestamp_ns_t ns;
     ASSERT_EQ(lbug_timestamp_ns_from_tm(tm, &ns), LbugError);
     lbug_timestamp_ms_t ms;
@@ -2989,6 +2960,92 @@ TEST(CApiTemporalConversionTest, FromTmInvalidInputStillErrors) {
     ASSERT_EQ(lbug_timestamp_from_tm(tm, &timestamp), LbugError);
     lbug_date_t date;
     ASSERT_EQ(lbug_date_from_tm(tm, &date), LbugError);
+}
+
+TEST(CApiTemporalConversionTest, FromTmInvalidInputStillErrors) {
+    // The normalized year does not fit an int, so it is far outside every range.
+    auto tm = makeTm(1900, 13, 1, 0, 0, 0);
+    tm.tm_year = INT_MAX;
+    expectEveryFromTmFails(tm);
+}
+
+TEST(CApiTemporalConversionTest, FromTmExtremeFieldsError) {
+    for (int value : {INT_MAX, INT_MIN}) {
+        struct tm tm {};
+        tm.tm_year = tm.tm_mon = tm.tm_mday = tm.tm_hour = tm.tm_min = tm.tm_sec = value;
+        expectEveryFromTmFails(tm);
+    }
+}
+
+// Extreme fields that cancel out still convert.
+TEST(CApiTemporalConversionTest, FromTmExtremeDayCarriesIntoYears) {
+    constexpr int days400Years = Date::DAYS_PER_YEAR_INTERVAL;
+    constexpr int cycles = INT_MAX / days400Years;
+    auto tm = makeTm(2024 - cycles * Date::YEAR_INTERVAL, 3, 1 + cycles * days400Years, 0, 0, 0);
+    lbug_date_t date;
+    ASSERT_EQ(lbug_date_from_tm(tm, &date), LbugSuccess);
+    ASSERT_EQ(date.days, Date::fromDate(2024, 3, 1).days);
+}
+
+// Every day of these years, including years 0..99, which some libc conversions read as
+// 1900..1999.
+TEST(CApiTemporalConversionTest, DateFromTmMatchesDateFromDate) {
+    for (int year : {Date::MIN_YEAR, -1001, -1, 0, 1, 4, 50, 99, 100, 1600, 1899, 1900, 1969, 1970,
+             2000, 2024, 2100, 30828, 275761, Date::MAX_YEAR}) {
+        for (int month = 1; month <= 12; month++) {
+            for (int day = 1; day <= Date::monthDays(year, month); day++) {
+                lbug_date_t date;
+                ASSERT_EQ(lbug_date_from_tm(makeTm(year, month, day, 0, 0, 0), &date), LbugSuccess);
+                ASSERT_EQ(date.days, Date::fromDate(year, month, day).days)
+                    << year << "-" << month << "-" << day;
+            }
+        }
+    }
+}
+
+TEST(CApiTemporalConversionTest, TimestampFromTmTwoDigitYear) {
+    lbug_timestamp_sec_t sec;
+    ASSERT_EQ(lbug_timestamp_sec_from_tm(makeTm(50, 3, 1, 12, 30, 15), &sec), LbugSuccess);
+    ASSERT_EQ(sec.value, int64_t{Date::fromDate(50, 3, 1).days} * Interval::SECS_PER_DAY +
+                             12 * Interval::SECS_PER_HOUR + 30 * Interval::SECS_PER_MINUTE + 15);
+    lbug_timestamp_t timestamp;
+    ASSERT_EQ(lbug_timestamp_from_tm(makeTm(99, 12, 31, 23, 59, 59), &timestamp), LbugSuccess);
+    ASSERT_EQ(timestamp.value,
+        (int64_t{Date::fromDate(100, 1, 1).days} * Interval::SECS_PER_DAY - 1) *
+            Interval::MICROS_PER_SEC);
+}
+
+// Out-of-range fields carry over into the next larger field, as timegm does.
+TEST(CApiTemporalConversionTest, FromTmCarriesOverUnnormalizedFields) {
+    auto secondsAt = [](int year, int month, int day) {
+        return int64_t{Date::fromDate(year, month, day).days} * Interval::SECS_PER_DAY;
+    };
+    struct Case {
+        struct tm tm;
+        int64_t expected;
+    };
+    const Case cases[] = {
+        {makeTm(2024, 0, 15, 0, 0, 0), secondsAt(2023, 12, 15)},
+        {makeTm(2024, 13, 15, 0, 0, 0), secondsAt(2025, 1, 15)},
+        {makeTm(2024, -11, 1, 0, 0, 0), secondsAt(2023, 1, 1)},
+        {makeTm(2024, -12, 1, 0, 0, 0), secondsAt(2022, 12, 1)},
+        {makeTm(2024, 3, 0, 0, 0, 0), secondsAt(2024, 2, 29)},
+        {makeTm(2023, 3, 0, 0, 0, 0), secondsAt(2023, 2, 28)},
+        {makeTm(2024, 2, 30, 0, 0, 0), secondsAt(2024, 3, 1)},
+        {makeTm(2024, 1, 367, 0, 0, 0), secondsAt(2025, 1, 1)},
+        {makeTm(2024, 1, -365, 0, 0, 0), secondsAt(2022, 12, 31)},
+        {makeTm(2024, 1, 1, -1, 0, 0), secondsAt(2023, 12, 31) + 23 * 3600},
+        {makeTm(2024, 1, 1, 0, -1, 0), secondsAt(2023, 12, 31) + 86340},
+        {makeTm(2024, 1, 1, 0, 0, 86400), secondsAt(2024, 1, 2)},
+        {makeTm(2024, 1, 1, 0, 0, -86401), secondsAt(2023, 12, 30) + 86399},
+    };
+    for (const auto& c : cases) {
+        lbug_timestamp_sec_t sec;
+        ASSERT_EQ(lbug_timestamp_sec_from_tm(c.tm, &sec), LbugSuccess);
+        ASSERT_EQ(sec.value, c.expected)
+            << c.tm.tm_year + 1900 << " " << c.tm.tm_mon << " " << c.tm.tm_mday << " "
+            << c.tm.tm_hour << " " << c.tm.tm_min << " " << c.tm.tm_sec;
+    }
 }
 
 TEST(CApiValueTestEmptyDB, NullHandleReturnsErrorNotCrash) {
