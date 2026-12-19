@@ -83,7 +83,9 @@ private:
     // A node might be popped out of scope. But we may need to retain its table ID information.
     // E.g. MATCH (a:person) WITH collect(a) AS list_a UNWIND list_a AS new_a MATCH (new_a)-[]->()
     // It will be more performant if we can retain the information that new_a has label person.
-    common::case_insensitive_map_t<std::vector<catalog::TableCatalogEntry*>>
+    // Keyed by the unique name of the collect expression, so that another list under the name
+    // list_a is not taken for a list of nodes.
+    std::unordered_map<std::string, std::vector<catalog::TableCatalogEntry*>>
         memorizedNodeNameToEntries;
     // A node pattern may not always be bound as a node expression, e.g. in the above query,
     // (new_a) is bound as a variable rather than node expression. The node UNWIND keeps for it is
