@@ -22,9 +22,6 @@ namespace function {
 
 namespace {
 
-// Ladybug stores DATE and TIMESTAMP values relative to the Unix epoch.
-const int64_t EPOCH_ANCHOR_MICROS = 0;
-
 struct TimeBucketBindData final : FunctionBindData {
     explicit TimeBucketBindData(std::vector<LogicalType> paramTypes, LogicalType resultType,
         interval_t interval)
@@ -70,14 +67,45 @@ static interval_t multiplyInterval(const interval_t& interval, int64_t multiplie
         static_cast<int64_t>(micros)};
 }
 
-static timestamp_t calendarBucket(timestamp_t value, const interval_t& interval) {
-    const timestamp_t anchor{EPOCH_ANCHOR_MICROS};
-    auto candidate = [&](int64_t index) { return anchor + multiplyInterval(interval, index); };
+// A DATE interval's micros are whole days. As micros they overflow int64 for some starts that are
+// still in the DATE range, so they are added as days.
+static date_t dateBucketStart(const interval_t& interval, int64_t index) {
+    using temporal::Kind;
+    const auto months = temporal::mul<int64_t>(interval.months, index, Kind::DATE);
+    const auto days = int64_t{interval.days} + interval.micros / Interval::MICROS_PER_DAY;
+    return date_t{0} + interval_t{temporal::narrow32(months, Kind::DATE), 0, 0} +
+           temporal::mul<int64_t>(days, index, Kind::DATE);
+}
+
+// T is date_t or timestamp_t; both count from the Unix epoch, so T{0} anchors every bucket.
+template<typename T>
+static T bucketStart(const interval_t& interval, int64_t index) {
+    if constexpr (std::is_same_v<T, date_t>) {
+        return dateBucketStart(interval, index);
+    } else {
+        return T{0} + multiplyInterval(interval, index);
+    }
+}
+
+// bindFunc rejects negative fields and calendar widths have months, so every overflow here is a
+// bucket start after every value for a positive index and before every value for a negative one.
+template<typename T>
+static bool startsAtOrBefore(T value, const interval_t& interval, int64_t index) {
+    try {
+        return bucketStart<T>(interval, index) <= value;
+    } catch (const OverflowException&) {
+        return index < 0;
+    }
+}
+
+template<typename T>
+static T calendarBucket(T value, const interval_t& interval) {
+    auto atOrBefore = [&](int64_t index) { return startsAtOrBefore(value, interval, index); };
     int64_t low = 0;
     int64_t high = 0;
-    if (value >= anchor) {
+    if (value >= T{0}) {
         high = 1;
-        while (candidate(high) <= value) {
+        while (atOrBefore(high)) {
             low = high;
             if (high > std::numeric_limits<int32_t>::max() / 2) {
                 throw OverflowException("time_bucket calendar bucket is out of range.");
@@ -86,7 +114,7 @@ static timestamp_t calendarBucket(timestamp_t value, const interval_t& interval)
         }
     } else {
         low = -1;
-        while (candidate(low) > value) {
+        while (!atOrBefore(low)) {
             high = low;
             if (low < std::numeric_limits<int32_t>::min() / 2) {
                 throw OverflowException("time_bucket calendar bucket is out of range.");
@@ -96,13 +124,13 @@ static timestamp_t calendarBucket(timestamp_t value, const interval_t& interval)
     }
     while (high - low > 1) {
         const auto mid = low + (high - low) / 2;
-        if (candidate(mid) <= value) {
+        if (atOrBefore(mid)) {
             low = mid;
         } else {
             high = mid;
         }
     }
-    return candidate(low);
+    return bucketStart<T>(interval, low);
 }
 
 static timestamp_t bucketTimestamp(timestamp_t value, const interval_t& interval) {
@@ -137,12 +165,20 @@ static void validateFixedBucket(int64_t bucket) {
     }
 }
 
+// Buckets in days: the DATE range ends almost a year after the TIMESTAMP range.
 static date_t bucketDate(date_t value, const interval_t& interval) {
     if (interval.micros % Interval::MICROS_PER_DAY != 0) {
         throw BinderException("time_bucket DATE interval must be a whole number of days.");
     }
-    const auto timestamp = Timestamp::fromDateTime(value, dtime_t{0});
-    return Timestamp::getDate(bucketTimestamp(timestamp, interval));
+    if (interval.months != 0) {
+        return calendarBucket(value, interval);
+    }
+    const auto width = fixedDurationMicros(interval) / Interval::MICROS_PER_DAY;
+    const auto bucket = temporal::floorDiv(value.days, width) * width;
+    if (bucket < Date::MIN_DAYS) {
+        temporal::throwOutOfRange(temporal::Kind::DATE);
+    }
+    return date_t{static_cast<int32_t>(bucket)};
 }
 
 template<typename T>

@@ -150,10 +150,10 @@ Overflow exception: Timestamp value is out of range
 Overflow exception: time_bucket result is out of range.
 -STATEMENT RETURN time_bucket(interval('106751991 days'), date('1969-01-01'));
 ---- error
-Overflow exception: Timestamp value is out of range
+Overflow exception: Date value is out of range
 -STATEMENT RETURN time_bucket(interval('5 days'), date('1970-01-01') - 106751981);
 ---- error
-Overflow exception: Timestamp value is out of range
+Overflow exception: Date value is out of range
 # Calendar buckets: 1970 - 292277 years is MIN_YEAR; the 1000-year bucket holding MIN_YEAR starts in -291030.
 -STATEMENT RETURN time_bucket(interval('292277 years'), CAST(date('1970-01-01') - 106751981 AS TIMESTAMP));
 ---- 1
