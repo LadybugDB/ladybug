@@ -43,6 +43,9 @@ public:
         dtime_t& result);
     LBUG_API static bool tryConvertTime(const char* buf, uint64_t len, uint64_t& pos,
         dtime_t& result);
+    // Also returns the seventh to ninth fractional digits in nanos (0-999).
+    LBUG_API static bool tryConvertTime(const char* buf, uint64_t len, uint64_t& pos,
+        dtime_t& result, int32_t& nanos);
 
     // Convert a time object to a string in the format "hh:mm:ss"
     LBUG_API static std::string toString(dtime_t time);
@@ -58,7 +61,8 @@ public:
         int32_t milliseconds);
 
 private:
-    static bool tryConvertInternal(const char* buf, uint64_t len, uint64_t& pos, dtime_t& result);
+    static bool tryConvertInternal(const char* buf, uint64_t len, uint64_t& pos, dtime_t& result,
+        int32_t& nanos);
     static dtime_t fromTimeInternal(int32_t hour, int32_t minute, int32_t second,
         int32_t microseconds = 0);
 };

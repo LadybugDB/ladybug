@@ -1,6 +1,7 @@
 #include "common/type_utils.h"
 
 #include "common/exception/runtime.h"
+#include "common/types/temporal_arith.h"
 #include "common/vector/value_vector.h"
 #include <format>
 
@@ -138,7 +139,24 @@ std::string TypeUtils::toString(const date_t& val, void* /*valueVector*/) {
 
 template<>
 std::string TypeUtils::toString(const timestamp_ns_t& val, void* /*valueVector*/) {
-    return toString(Timestamp::fromEpochNanoSeconds(val.value));
+    const auto seconds = temporal::floorDiv(val.value, Interval::NANOS_PER_SEC);
+    auto nanos = temporal::floorMod(val.value, Interval::NANOS_PER_SEC);
+    auto result = toString(timestamp_t{seconds * Interval::MICROS_PER_SEC});
+    if (nanos != 0) {
+        // A point and nine digits, of which the trailing zeros are dropped.
+        constexpr auto NANO_DIGITS = 9;
+        char fraction[NANO_DIGITS + 1];
+        fraction[0] = '.';
+        for (auto i = NANO_DIGITS; i > 0; --i, nanos /= 10) {
+            fraction[i] = static_cast<char>('0' + nanos % 10);
+        }
+        size_t length = NANO_DIGITS + 1;
+        while (fraction[length - 1] == '0') {
+            --length;
+        }
+        result.append(fraction, length);
+    }
+    return result;
 }
 
 template<>

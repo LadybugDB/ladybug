@@ -97,6 +97,10 @@ public:
 
     LBUG_API static bool tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& result);
 
+    // Like tryConvertTimestamp, but in nanoseconds since the epoch and keeping nine fractional
+    // digits. Fails if the value is outside the int64 range; result is then unspecified.
+    LBUG_API static bool tryConvertTimestampNanos(const char* str, uint64_t len, int64_t& result);
+
     // Extract the date and time from a given timestamp object.
     LBUG_API static void convert(timestamp_t timestamp, date_t& out_date, dtime_t& out_time);
 
