@@ -236,7 +236,6 @@ CorrelatedLegPlan Planner::planCorrelatedLeg(CorrelatedOptionalLegDecision decis
     auto info = QueryGraphPlanningInfo();
     info.hint = std::move(hint);
     info.corrExprsCard = outerPlan.getCardinality();
-    info.unwoundNodeIDs = unwoundNodeIDs;
     CorrelatedLegPlan leg;
     leg.decision = decision;
     const auto strategy = decision.decide();
@@ -322,6 +321,10 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
     const expression_vector& predicates, std::shared_ptr<Expression> mark,
     std::shared_ptr<Expression> matchedFlag, LogicalPlan& leftPlan,
     std::shared_ptr<BoundJoinHintNode> hint) {
+    if (!leftPlan.isEmpty()) {
+        appendUnwoundNodeProperties(queryGraphCollection, predicates, false /* onlyRead */,
+            leftPlan);
+    }
     expression_vector legPredicates = predicates;
     auto decision = CorrelatedOptionalLegDecision::forClause(CorrelatedClause::OPTIONAL_MATCH,
         mark != nullptr /* isMergeCheck */, hint != nullptr);
@@ -377,6 +380,7 @@ void Planner::appendMatchedFlag(const std::shared_ptr<Expression>& matchedFlag, 
 void Planner::planRegularMatch(const QueryGraphCollection& queryGraphCollection,
     const expression_vector& predicates, LogicalPlan& leftPlan,
     std::shared_ptr<BoundJoinHintNode> hint) {
+    appendUnwoundNodeProperties(queryGraphCollection, predicates, false /* onlyRead */, leftPlan);
     // Correlated subqueries and OPTIONAL MATCH use dedicated join planning paths. Extending this
     // lookup to them requires a rewrite that preserves their Mark/Left Join semantics.
     if (tryPlanQueryPrimaryKeyLookup(queryGraphCollection, predicates, leftPlan)) {
@@ -430,7 +434,6 @@ void Planner::planRegularMatch(const QueryGraphCollection& queryGraphCollection,
         info.subqueryType = SubqueryPlanningType::UNNEST_CORRELATED;
         info.corrExprs = joinNodeIDs;
         info.corrExprsCard = leftPlan.getCardinality();
-        info.unwoundNodeIDs = unwoundNodeIDs;
         auto rightPlan = planQueryGraphCollectionInNewContext(queryGraphCollection, info);
         if (leftPlan.hasUpdate()) {
             appendHashJoin(joinNodeIDs, JoinType::INNER, rightPlan, leftPlan, leftPlan);
@@ -469,6 +472,8 @@ static CorrelatedClause getCorrelatedClause(SubqueryType subqueryType) {
 void Planner::planSubquery(const std::shared_ptr<Expression>& expression, LogicalPlan& outerPlan) {
     DASSERT(expression->expressionType == ExpressionType::SUBQUERY);
     auto subquery = expression->ptrCast<SubqueryExpression>();
+    appendUnwoundNodeProperties(*subquery->getQueryGraphCollection(), expression_vector{expression},
+        true /* onlyRead */, outerPlan);
     auto correlatedExprs = getDependentExprs(expression, *outerPlan.getSchema());
     auto predicates = subquery->getPredicatesSplitOnAnd();
     if (correlatedExprs.empty()) {

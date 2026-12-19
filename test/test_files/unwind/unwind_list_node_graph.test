@@ -1,0 +1,37 @@
+-DATASET CSV empty
+
+--
+
+# Under USE GRAPH, the graph's tables are the session's own tables, so the properties of their
+# unwound nodes are fetched as for the main database's tables. The main database's A has the same
+# table ID and other values.
+-CASE UnwoundNodeOfNamedGraph
+-SKIP_FSM_LEAK_CHECK
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 100, flag: 100}), (:A {id: 200, flag: 200});
+---- ok
+-STATEMENT CREATE GRAPH unwind_graph;
+---- ok
+-STATEMENT USE GRAPH unwind_graph;
+---- ok
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM A TO A);
+---- ok
+-STATEMENT CREATE (:A {id: 1, flag: 1}), (:A {id: 2, flag: 2});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (b:A {id: 2}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[1]
+2|[2]
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a OPTIONAL MATCH p = (a)-[:R]->(b) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[1,2]
+2|
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a RETURN a.id, EXISTS { MATCH (a {flag: 2}) };
+---- 2
+1|False
+2|True

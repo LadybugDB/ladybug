@@ -1,9 +1,19 @@
+#include <algorithm>
+
+#include "binder/expression/property_expression.h"
 #include "binder/expression_visitor.h"
 #include "binder/query/reading_clause/bound_load_from.h"
 #include "binder/query/reading_clause/bound_match_clause.h"
 #include "binder/query/reading_clause/bound_table_function_call.h"
 #include "binder/query/reading_clause/bound_unwind_clause.h"
+#include "catalog/catalog.h"
+#include "catalog/catalog_entry/node_table_catalog_entry.h"
+#include "main/client_context.h"
+#include "planner/operator/logical_hash_join.h"
+#include "planner/operator/scan/logical_query_primary_key_lookup.h"
 #include "planner/planner.h"
+#include "storage/storage_manager.h"
+#include "transaction/transaction.h"
 
 using namespace lbug::binder;
 using namespace lbug::common;
@@ -62,6 +72,126 @@ void Planner::planUnwindClause(const BoundReadingClause& boundReadingClause, Log
     auto& unwindClause = boundReadingClause.constCast<BoundUnwindClause>();
     if (unwindClause.getIDExpr() != nullptr) {
         unwoundNodeIDs.insert(unwindClause.getIDExpr());
+    }
+}
+
+static bool hasOnlyNativeTables(const main::ClientContext& context, const NodeExpression& node) {
+    auto entries = node.getEntries();
+    return !entries.empty() && std::ranges::all_of(entries, [&](const auto* entry) {
+        return storage::StorageManager::tryGetNativeNodeTable(context, *entry) != nullptr;
+    });
+}
+
+// A node that UNWIND creates has the catalog entries of its tables but no database names, so the
+// scan of getNodePropertyScanPlan resolves each table by its ID, in this database first. That is
+// reliable only if every entry is a node table of this database's own catalog, not one of an
+// attached database, and is not read through a scan function.
+static bool hasOnlyLocalTables(const main::ClientContext& context, const NodeExpression& node) {
+    auto* catalog = catalog::Catalog::Get(context);
+    auto* transaction = transaction::Transaction::Get(context);
+    auto entries = node.getEntries();
+    return !entries.empty() && std::ranges::all_of(entries, [&](const auto* entry) {
+        const auto tableID = entry->getTableID();
+        if (entry->getType() != catalog::CatalogEntryType::NODE_TABLE_ENTRY ||
+            !catalog->containsTable(transaction, tableID) ||
+            catalog->getTableCatalogEntry(transaction, tableID) != entry) {
+            return false;
+        }
+        const auto& nodeEntry = entry->template constCast<catalog::NodeTableCatalogEntry>();
+        return !nodeEntry.getScanFunction().has_value() &&
+               nodeEntry.getReferencedEntry() == nullptr;
+    });
+}
+
+// Whether a write runs between the operator that put the expression into scope and this one.
+static bool isWrittenSinceRead(const LogicalOperator& op, const Expression& expression) {
+    if (LogicalOperatorUtils::isUpdate(op.getOperatorType())) {
+        return true;
+    }
+    for (auto i = 0u; i < op.getNumChildren(); ++i) {
+        auto child = op.getChild(i);
+        if (child->getSchema()->isExpressionInScope(expression) &&
+            isWrittenSinceRead(*child, expression)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A node that UNWIND takes out of a list arrives with its ID alone. Before a clause matches it, its
+// properties are fetched into the outer rows, so the clause and every later one read them from
+// there, as for a node an earlier MATCH scanned. A subquery returns none of them, so it fetches
+// only the ones it reads. A write after the fetch can leave the rows of one node with values read
+// before different writes, so the ones the clause reads are then dropped and fetched again. After a
+// write, the outer rows are accumulated first, so the fetch reads the writes.
+void Planner::appendUnwoundNodeProperties(const QueryGraphCollection& queryGraphCollection,
+    const expression_vector& clauseExpressions, bool onlyRead, LogicalPlan& plan) {
+    auto collector = PropertyExprCollector();
+    for (auto& expression : clauseExpressions) {
+        collector.visit(expression);
+    }
+    auto readProperties = collector.getPropertyExprs();
+    expression_set read{readProperties.begin(), readProperties.end()};
+    const auto afterWrites = plan.hasUpdate();
+    for (auto& node : queryGraphCollection.getQueryNodes()) {
+        auto nodeID = node->getInternalID();
+        auto& schema = *plan.getSchema();
+        if (!unwoundNodeIDs.contains(nodeID) || !schema.isExpressionInScope(*nodeID)) {
+            continue;
+        }
+        if (!hasOnlyLocalTables(*clientContext, *node)) {
+            continue;
+        }
+        expression_vector properties;
+        expression_set stale;
+        for (auto& property : getProperties(*node)) {
+            if (property->constCast<PropertyExpression>().isInternalID()) {
+                continue;
+            }
+            if (!schema.isExpressionInScope(*property)) {
+                if (!onlyRead || read.contains(property)) {
+                    properties.push_back(property);
+                }
+            } else if (read.contains(property) &&
+                       isWrittenSinceRead(*plan.getLastOperator(), *property)) {
+                stale.insert(property);
+                properties.push_back(property);
+            }
+        }
+        if (properties.empty()) {
+            continue;
+        }
+        if (!stale.empty()) {
+            expression_vector kept;
+            for (auto& expression : schema.getExpressionsInScope()) {
+                if (!stale.contains(expression)) {
+                    kept.push_back(expression);
+                }
+            }
+            appendProjection(kept, plan);
+        }
+        if (afterWrites) {
+            tryAppendAccumulate(plan);
+        }
+        if (hasOnlyNativeTables(*clientContext, *node)) {
+            appendFlattens(LogicalQueryPrimaryKeyLookup::getGroupsPosToFlatten(nodeID,
+                               true /* batchKeys */, *plan.getSchema()),
+                plan);
+            auto lookup = std::make_shared<LogicalQueryPrimaryKeyLookup>(node->getTableIDs(),
+                nodeID, properties, nodeID, plan.getSchema()->getGroupPos(*nodeID),
+                plan.getLastOperator(), true /* batchKeys */, true /* keepUnmatched */);
+            lookup->computeFactorizedSchema();
+            lookup->setCardinality(plan.getCardinality());
+            plan.setLastOperator(std::move(lookup));
+            continue;
+        }
+        cardinalityEstimator.init(*node);
+        auto scanPlan = getNodePropertyScanPlan(*node);
+        appendHashJoin(expression_vector{nodeID}, JoinType::LEFT, plan, scanPlan, plan);
+        if (afterWrites) {
+            plan.getLastOperator()->cast<LogicalHashJoin>().getSIPInfoUnsafe().direction =
+                SIPDirection::PROBE_TO_BUILD;
+        }
     }
 }
 

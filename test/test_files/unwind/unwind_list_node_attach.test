@@ -1,0 +1,31 @@
+-DATASET CSV empty
+-ATTACH_DATASET attach_db
+--
+
+# Guard: a node that UNWIND takes out of a list of attached-database nodes keeps no database name,
+# so its properties are not fetched. A path or a subquery's property map over it must fail rather
+# than read the rows of the main database's table with the same table ID.
+-CASE UnwoundNodeOfAttachedDatabase
+-SKIP_FSM_LEAK_CHECK
+-STATEMENT CREATE NODE TABLE Person(name STRING, PRIMARY KEY(name));
+---- ok
+-STATEMENT CREATE (:Person {name: 'x'}), (:Person {name: 'y'}), (:Person {name: 'z'});
+---- ok
+-STATEMENT ATTACH '${DATABASE_PATH}/attach_target.lbdb' AS db1 (DBTYPE lbug);
+---- ok
+-STATEMENT MATCH (x:db1.Person) WITH collect(x) AS xs UNWIND xs AS a RETURN a.name
+---- 3
+a
+b
+c
+-STATEMENT MATCH (x:db1.Person) WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.name, properties(nodes(p), 'name')
+---- error
+Cannot evaluate expression with type PROPERTY.
+-STATEMENT MATCH (x:db1.Person) WITH collect(x) AS xs UNWIND xs AS a RETURN a.name, EXISTS { MATCH (a {name: 'b'}) }
+---- error
+Cannot evaluate expression with type PROPERTY.
+-STATEMENT USE db1
+---- ok
+-STATEMENT MATCH (x:Person) WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.name, properties(nodes(p), 'name')
+---- error
+Cannot evaluate expression with type PROPERTY.

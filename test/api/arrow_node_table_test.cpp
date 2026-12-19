@@ -354,3 +354,40 @@ TEST_F(ArrowNodeTableTest, FieldOfNullStructIsNull) {
     ASSERT_TRUE(row->getValue(1)->getValue<bool>());
     ASSERT_TRUE(row->getValue(2)->isNull());
 }
+
+// The properties of an unwound node of an Arrow-backed table come from a join with a scan of it.
+TEST_F(ArrowNodeTableTest, PropertiesOfUnwoundNodes) {
+    std::vector<int32_t> ids = {1, 2, 3};
+    std::vector<int32_t> flags = {1, 0, 1};
+    ArrowSchemaWrapper schema;
+    createStructSchema(&schema, 2);
+    createSchema<int32_t>(schema.children[0], "id");
+    createSchema<int32_t>(schema.children[1], "flag");
+    std::vector<ArrowArrayWrapper> arrays;
+    arrays.push_back(
+        createStructArray(ids.size(), {[&](ArrowArray* a) { createInt32Array(a, ids); },
+                                          [&](ArrowArray* a) { createInt32Array(a, flags); }}));
+    auto result = ArrowTableSupport::createViewFromArrowTable(*conn, "t4", std::move(schema),
+        std::move(arrays));
+    ASSERT_TRUE(result.queryResult->isSuccess()) << result.queryResult->getErrorMessage();
+
+    auto rows = [&](const std::string& clauses) {
+        auto queryResult =
+            conn->query("MATCH (x:t4) WITH collect(x) AS xs UNWIND xs AS a " + clauses);
+        if (!queryResult->isSuccess()) {
+            return queryResult->getErrorMessage();
+        }
+        std::string out;
+        while (queryResult->hasNext()) {
+            out += queryResult->getNext()->toString();
+        }
+        return out;
+    };
+    EXPECT_EQ(rows("MATCH p = (a) RETURN a.id, properties(nodes(p), 'flag') ORDER BY a.id"),
+        "1|[1]\n2|[0]\n3|[1]\n");
+    EXPECT_EQ(rows("MATCH (a {flag: 1}) RETURN a.id ORDER BY a.id"), "1\n3\n");
+    EXPECT_EQ(rows("OPTIONAL MATCH p = (a) WHERE a.flag = 1 RETURN a.id, p IS NULL ORDER BY a.id"),
+        "1|False\n2|True\n3|False\n");
+    EXPECT_EQ(rows("RETURN a.id, EXISTS { MATCH (a {flag: 1}) } ORDER BY a.id"),
+        "1|True\n2|False\n3|True\n");
+}

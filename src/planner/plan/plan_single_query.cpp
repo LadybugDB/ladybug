@@ -41,6 +41,7 @@ LogicalPlan Planner::planSingleQuery(const NormalizedSingleQuery& singleQuery) {
         propertyExprCollection.addProperties(property.getVariableName(), expr);
     }
     context.resetState();
+    unwoundNodeIDs.clear();
     auto plan = LogicalPlan();
     for (auto i = 0u; i < singleQuery.getNumQueryParts(); ++i) {
         planQueryPart(*singleQuery.getQueryPart(i), hasLimitFrom(singleQuery, i), plan);

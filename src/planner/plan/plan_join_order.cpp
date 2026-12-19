@@ -329,8 +329,7 @@ void Planner::planBaseTableScans(const QueryGraphPlanningInfo& info) {
                 // predicate is applied as a filter. An ID-only scan would silently drop it
                 // (level-1 filter emission only sees full node scans), producing wrong
                 // results for unnested EXISTS/OPTIONAL subqueries.
-                if (hasConstantPredicate(*queryNode, info.predicates) ||
-                    info.needsPropertyScan(*queryNode, getProperties(*queryNode))) {
+                if (hasConstantPredicate(*queryNode, info.predicates)) {
                     planNodeScan(nodePos);
                 } else {
                     planNodeIDScan(nodePos);
@@ -373,27 +372,8 @@ void Planner::planCorrelatedExpressionsScan(const QueryGraphPlanningInfo& info) 
     plan.getLastOperator()->setCardinality(info.corrExprsCard);
     auto predicates = getNewlyMatchedExprs(context.getEmptySubqueryGraph(), newSubgraph,
         context.getWhereExpressions());
-    // A predicate on an unwound node reads properties that only the scans below produce.
-    std::vector<std::shared_ptr<NodeExpression>> nodesToScan;
-    for (auto nodePos = 0u; nodePos < queryGraph->getNumQueryNodes(); ++nodePos) {
-        auto queryNode = queryGraph->getQueryNode(nodePos);
-        if (info.containsCorrExpr(*queryNode->getInternalID()) &&
-            info.needsPropertyScan(*queryNode, getProperties(*queryNode))) {
-            nodesToScan.push_back(queryNode);
-        }
-    }
-    if (nodesToScan.empty()) {
-        appendFilters(predicates, plan);
-        appendDistinct(corrExprs, plan);
-    } else {
-        appendDistinct(corrExprs, plan);
-        for (auto& queryNode : nodesToScan) {
-            auto scanPlan = getNodePropertyScanPlan(*queryNode);
-            appendHashJoin({queryNode->getInternalID()}, JoinType::INNER, scanPlan, plan, scanPlan);
-            plan = std::move(scanPlan);
-        }
-        appendFilters(predicates, plan);
-    }
+    appendFilters(predicates, plan);
+    appendDistinct(corrExprs, plan);
     context.addPlan(newSubgraph, std::move(plan));
 }
 
