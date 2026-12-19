@@ -366,13 +366,17 @@ BoundProjectionBody Binder::bindProjectionBody(const parser::ProjectionBody& pro
             expressionBinder.config.bindOrderByAfterAggregate = false;
         } else {
             // An item without an alias has an empty one, which is also the name of an anonymous
-            // pattern element.
+            // pattern element. A key that names an alias is that item, also when the alias reuses a
+            // name bound before the projection.
+            case_insensitive_map_t<std::shared_ptr<Expression>> itemsByAlias;
             for (auto i = 0u; i < aliases.size(); ++i) {
                 if (!aliases[i].empty()) {
                     addToScope(aliases[i], projectionExprs[i]);
+                    itemsByAlias.insert({aliases[i], projectionExprs[i]});
                 }
             }
-            orderByExprs = bindOrderByExpressions(projectionBody.getOrderByExpressions());
+            orderByExprs =
+                bindOrderByExpressions(projectionBody.getOrderByExpressions(), itemsByAlias);
         }
         boundProjectionBody.setOrderByExpressions(std::move(orderByExprs),
             projectionBody.getSortOrders());
@@ -408,11 +412,24 @@ static bool isOrderByKeyTypeSupported(const LogicalType& dataType) {
     }
 }
 
+static std::shared_ptr<Expression> getItemNamedByKey(const ParsedExpression& key,
+    const case_insensitive_map_t<std::shared_ptr<Expression>>& itemsByAlias) {
+    if (key.getExpressionType() != ExpressionType::VARIABLE) {
+        return nullptr;
+    }
+    auto item = itemsByAlias.find(key.constCast<ParsedVariableExpression>().getVariableName());
+    return item == itemsByAlias.end() ? nullptr : item->second;
+}
+
 expression_vector Binder::bindOrderByExpressions(
-    const std::vector<std::unique_ptr<ParsedExpression>>& parsedExprs) {
+    const std::vector<std::unique_ptr<ParsedExpression>>& parsedExprs,
+    const case_insensitive_map_t<std::shared_ptr<Expression>>& itemsByAlias) {
     expression_vector exprs;
     for (auto& parsedExpr : parsedExprs) {
-        auto expr = expressionBinder.bindExpression(*parsedExpr);
+        auto expr = getItemNamedByKey(*parsedExpr, itemsByAlias);
+        if (expr == nullptr) {
+            expr = expressionBinder.bindExpression(*parsedExpr);
+        }
         if (!isOrderByKeyTypeSupported(expr->dataType)) {
             throw BinderException(std::format("Cannot order by {}. Order by {} is not supported.",
                 expr->toString(), expr->dataType.toString()));
