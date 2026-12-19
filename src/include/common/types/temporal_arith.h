@@ -79,7 +79,7 @@ inline int32_t narrow32(int64_t v, Kind kind) {
     return static_cast<int32_t>(v);
 }
 
-// floorDiv and floorMod require b > 0. Every caller passes a positive constant.
+// floorDiv and floorMod require b > 0.
 inline int64_t floorDiv(int64_t a, int64_t b) {
     DASSERT(b > 0);
     int64_t quotient = a / b;

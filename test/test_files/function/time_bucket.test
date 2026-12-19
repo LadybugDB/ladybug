@@ -72,3 +72,51 @@
            RETURN time_bucket(interval('0 seconds'), ts)
 ---- error
 Binder exception: time_bucket interval must be positive.
+
+-CASE TimeBucketFarFromEpoch
+-LOG CalendarWidthTimestamp
+-STATEMENT RETURN time_bucket(interval('1 month'), timestamp('176000-01-01 00:00:00')), time_bucket(interval('1 month'), timestamp('177000-01-01 00:00:00')), time_bucket(interval('1 year'), timestamp('294247-01-10 04:00:54.775807'))
+---- 1
+176000-01-01 00:00:00|177000-01-01 00:00:00|294247-01-01 00:00:00
+-STATEMENT RETURN time_bucket(interval('1 month'), CAST(date('1970-01-01') - 63000000 AS TIMESTAMP)), time_bucket(interval('1 month'), CAST(date('1970-01-01') - 64000000 AS TIMESTAMP)), time_bucket(interval('1 month'), CAST(make_date(-290307, 1, 1) AS TIMESTAMP))
+---- 1
+170520-11-01 (BC) 00:00:00|173258-12-01 (BC) 00:00:00|290308-01-01 (BC) 00:00:00
+-STATEMENT RETURN time_bucket(interval('1 month 1 day'), timestamp('200000-01-15 00:00:00')), time_bucket(interval('1 month 1 day'), CAST(make_date(-290000, 3, 1) AS TIMESTAMP) + interval('12 hours'))
+---- 1
+199999-12-16 00:00:00|290001-02-01 (BC) 00:00:00
+-STATEMENT WITH timestamp('177000-01-15 12:00:00') AS ts
+           RETURN time_bucket(interval('1 month'), CAST(ts AS TIMESTAMP_SEC)), time_bucket(interval('1 month'), CAST(ts AS TIMESTAMP_MS)), time_bucket(interval('1 month'), CAST(ts AS TIMESTAMP_TZ))
+---- 1
+177000-01-01 00:00:00|177000-01-01 00:00:00|177000-01-01 00:00:00+00
+-LOG CalendarWidthDate
+-STATEMENT RETURN time_bucket(interval('1 month'), date('200000-01-15')), time_bucket(interval('1 year'), date('294247-12-31')), time_bucket(interval('1 month 1 day'), date('294247-12-31')), time_bucket(interval('1 month'), make_date(-290307, 1, 1))
+---- 1
+200000-01-01|294247-01-01|294247-12-19|290308-01-01 (BC)
+-STATEMENT RETURN time_bucket(interval('1 month 1281023904 hours'), date('294247-03-10')), time_bucket(interval('1 month 1281023904 hours'), date('294247-12-31'))
+---- 1
+148108-08-07|294247-03-11
+-LOG FixedWidthDate
+-STATEMENT RETURN time_bucket(interval('1 day'), date('294247-12-31')), time_bucket(interval('7 days'), date('294247-12-31')), time_bucket(interval('1 day'), make_date(-290307, 1, 1))
+---- 1
+294247-12-31|294247-12-30|290308-01-01 (BC)
+-LOG BucketStartsBeforeTheDateRange
+# Guard: main gives the same error for the calendar width.
+-STATEMENT RETURN time_bucket(interval('5 months'), make_date(-290307, 1, 1))
+---- error
+Overflow exception: Date value is out of range
+-STATEMENT RETURN time_bucket(interval('10 days'), make_date(-290307, 1, 1))
+---- error
+Overflow exception: Date value is out of range
+-LOG DateMatchesTimestamp
+-STATEMENT UNWIND [make_date(-290000, 7, 4), date('1969-12-31'), date('1970-01-01'), date('2024-02-29'), date('294247-01-10')] AS d
+           RETURN d,
+                  time_bucket(interval('1 month'), d) = CAST(time_bucket(interval('1 month'), CAST(d AS TIMESTAMP)) AS DATE),
+                  time_bucket(interval('13 months'), d) = CAST(time_bucket(interval('13 months'), CAST(d AS TIMESTAMP)) AS DATE),
+                  time_bucket(interval('1 month 1 day'), d) = CAST(time_bucket(interval('1 month 1 day'), CAST(d AS TIMESTAMP)) AS DATE),
+                  time_bucket(interval('3 days'), d) = CAST(time_bucket(interval('3 days'), CAST(d AS TIMESTAMP)) AS DATE)
+---- 5
+290001-07-04 (BC)|True|True|True|True
+1969-12-31|True|True|True|True
+1970-01-01|True|True|True|True
+2024-02-29|True|True|True|True
+294247-01-10|True|True|True|True
