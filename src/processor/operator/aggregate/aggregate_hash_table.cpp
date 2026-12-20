@@ -12,6 +12,7 @@
 #include "common/types/types.h"
 #include "common/utils.h"
 #include "common/vector/value_vector.h"
+#include "function/comparison/comparison_functions.h"
 #include "processor/operator/aggregate/aggregate_input.h"
 #include "processor/result/factorized_table.h"
 #include "processor/result/factorized_table_schema.h"
@@ -72,25 +73,36 @@ void AggregateHashTable::merge(FactorizedTable&& table) {
     resizeHashTableIfNecessary(table.getNumTuples());
 
     uint64_t startTupleIdx = 0;
+    if (hasNonDistinctAgg) {
+        if (!entriesToUpdateAggState) {
+            entriesToUpdateAggState = std::make_unique<uint8_t*[]>(DEFAULT_VECTOR_CAPACITY);
+        }
+        if (!srcEntriesToMerge) {
+            srcEntriesToMerge = std::make_unique<uint8_t*[]>(DEFAULT_VECTOR_CAPACITY);
+        }
+    }
     while (startTupleIdx < table.getNumTuples()) {
         auto numTuplesToScan =
             std::min(table.getNumTuples() - startTupleIdx, DEFAULT_VECTOR_CAPACITY);
         findHashSlots(table, startTupleIdx, numTuplesToScan);
-        for (size_t funcIdx = 0; funcIdx < aggregateFunctions.size(); funcIdx++) {
-            auto& aggregateFunction = aggregateFunctions[funcIdx];
-            // Use the schema column offset (columns are 8-byte aligned) rather than a
-            // packed sum of state sizes.
-            auto aggregateStateOffset =
-                getTableSchema()->getColOffset(aggStateColIdxInFT + funcIdx);
-            // We'll update the distinct state at the end.
-            // The distinct data gets merged separately, and only after the main data so that
-            // we can guarantee that there is a group available in teh hash table for any given
-            // distinct tuple.
-            if (!aggregateFunction.isDistinct) {
-                for (auto i = 0u; i < numTuplesToScan; i++) {
-                    aggregateFunction.combineState(hashSlotsToUpdateAggState[i]->getEntry() +
-                                                       aggregateStateOffset,
-                        table.getTuple(startTupleIdx + i) + aggregateStateOffset,
+        if (hasNonDistinctAgg) {
+            for (auto i = 0u; i < numTuplesToScan; i++) {
+                entriesToUpdateAggState[i] = hashSlotsToUpdateAggState[i]->getEntry();
+                srcEntriesToMerge[i] = table.getTuple(startTupleIdx + i);
+            }
+            for (size_t funcIdx = 0; funcIdx < aggregateFunctions.size(); funcIdx++) {
+                auto& aggregateFunction = aggregateFunctions[funcIdx];
+                // Use the schema column offset (columns are 8-byte aligned) rather than a
+                // packed sum of state sizes.
+                auto aggregateStateOffset =
+                    getTableSchema()->getColOffset(aggStateColIdxInFT + funcIdx);
+                // We'll update the distinct state at the end.
+                // The distinct data gets merged separately, and only after the main data so that
+                // we can guarantee that there is a group available in teh hash table for any given
+                // distinct tuple.
+                if (!aggregateFunction.isDistinct) {
+                    aggregateFunction.combineStates(entriesToUpdateAggState.get(),
+                        srcEntriesToMerge.get(), numTuplesToScan, aggregateStateOffset,
                         factorizedTable->getInMemOverflowBuffer());
                 }
             }
@@ -201,8 +213,10 @@ void AggregateHashTable::initializeFT(const std::vector<AggregateFunction>& aggF
     aggStateColOffsetInFT = tableSchema.getColOffset(aggStateColIdxInFT);
 
     aggregateFunctions.reserve(aggFuncs.size());
+    hasNonDistinctAgg = false;
     for (auto i = 0u; i < aggFuncs.size(); i++) {
         auto& aggFunc = aggFuncs[i];
+        hasNonDistinctAgg |= !aggFunc.isDistinct;
         aggregateFunctions.push_back(aggFunc.copy());
     }
     hashColIdxInFT = tableSchema.getNumColumns() - 1;
@@ -223,6 +237,9 @@ void AggregateHashTable::initializeHashTable(uint64_t numEntriesToAllocate) {
 
 void AggregateHashTable::initializeTmpVectors() {
     hashSlotsToUpdateAggState = std::make_unique<HashSlot*[]>(DEFAULT_VECTOR_CAPACITY);
+    if (hasNonDistinctAgg) {
+        entriesToUpdateAggState = std::make_unique<uint8_t*[]>(DEFAULT_VECTOR_CAPACITY);
+    }
     tmpValueIdxes = std::make_unique<uint64_t[]>(DEFAULT_VECTOR_CAPACITY);
     entryIdxesToInitialize = std::make_unique<uint64_t[]>(DEFAULT_VECTOR_CAPACITY);
     mayMatchIdxes = std::make_unique<uint64_t[]>(DEFAULT_VECTOR_CAPACITY);
@@ -264,16 +281,123 @@ uint64_t AggregateHashTable::matchFTEntries(std::span<const ValueVector*> keyVec
     return numNoMatches;
 }
 
+template<typename T>
+static uint64_t matchFTPrimitiveColumn(const FactorizedTable& dstTable,
+    const FactorizedTable& srcTable, uint64_t startOffset, uint32_t colIdx, uint32_t colOffset,
+    uint32_t nullMapOffset, HashSlot* const* hashSlots, uint64_t* mayMatchIdxes,
+    uint64_t numMayMatches, uint64_t* noMatchIdxes, uint64_t& numNoMatches) {
+    uint64_t mayMatchIdx = 0;
+    for (auto i = 0u; i < numMayMatches; i++) {
+        const auto idx = mayMatchIdxes[i];
+        const auto* dstEntry = hashSlots[idx]->getEntry();
+        const auto isEntryKeyNull = dstTable.isNonOverflowColNull(dstEntry + nullMapOffset, colIdx);
+        const auto isSrcEntryKeyNull = srcTable.isNonOverflowColNull(startOffset + idx, colIdx);
+        if (isEntryKeyNull && isSrcEntryKeyNull) {
+            mayMatchIdxes[mayMatchIdx++] = idx;
+            continue;
+        }
+        if (isEntryKeyNull != isSrcEntryKeyNull) {
+            noMatchIdxes[numNoMatches++] = idx;
+            continue;
+        }
+        T val1;
+        T val2;
+        memcpy(&val1, srcTable.getTuple(startOffset + idx) + colOffset, sizeof(T));
+        memcpy(&val2, dstEntry + colOffset, sizeof(T));
+        if (Equals::operation(val1, val2)) {
+            mayMatchIdxes[mayMatchIdx++] = idx;
+        } else {
+            noMatchIdxes[numNoMatches++] = idx;
+        }
+    }
+    return mayMatchIdx;
+}
+
 uint64_t AggregateHashTable::matchFTEntries(const FactorizedTable& srcTable, uint64_t startOffset,
     uint64_t numMayMatches, uint64_t numNoMatches) {
+    const auto nullMapOffset = getTableSchema()->getNullMapOffset();
     for (auto colIdx = 0u; colIdx < keyTypes.size(); colIdx++) {
         auto colOffset = getTableSchema()->getColOffset(colIdx);
+        bool handled = true;
+        switch (keyTypes[colIdx].getPhysicalType()) {
+        case PhysicalTypeID::INT64:
+            numMayMatches = matchFTPrimitiveColumn<int64_t>(*factorizedTable, srcTable, startOffset,
+                colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::INT32:
+            numMayMatches = matchFTPrimitiveColumn<int32_t>(*factorizedTable, srcTable, startOffset,
+                colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::UINT64:
+            numMayMatches = matchFTPrimitiveColumn<uint64_t>(*factorizedTable, srcTable,
+                startOffset, colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::UINT32:
+            numMayMatches = matchFTPrimitiveColumn<uint32_t>(*factorizedTable, srcTable,
+                startOffset, colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::INT16:
+            numMayMatches = matchFTPrimitiveColumn<int16_t>(*factorizedTable, srcTable, startOffset,
+                colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::INT8:
+            numMayMatches = matchFTPrimitiveColumn<int8_t>(*factorizedTable, srcTable, startOffset,
+                colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::UINT16:
+            numMayMatches = matchFTPrimitiveColumn<uint16_t>(*factorizedTable, srcTable,
+                startOffset, colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::UINT8:
+            numMayMatches = matchFTPrimitiveColumn<uint8_t>(*factorizedTable, srcTable, startOffset,
+                colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::BOOL:
+            numMayMatches = matchFTPrimitiveColumn<bool>(*factorizedTable, srcTable, startOffset,
+                colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::DOUBLE:
+            numMayMatches = matchFTPrimitiveColumn<double>(*factorizedTable, srcTable, startOffset,
+                colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::FLOAT:
+            numMayMatches = matchFTPrimitiveColumn<float>(*factorizedTable, srcTable, startOffset,
+                colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::INTERNAL_ID:
+            numMayMatches = matchFTPrimitiveColumn<internalID_t>(*factorizedTable, srcTable,
+                startOffset, colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        case PhysicalTypeID::STRING:
+            numMayMatches = matchFTPrimitiveColumn<string_t>(*factorizedTable, srcTable,
+                startOffset, colIdx, colOffset, nullMapOffset, hashSlotsToUpdateAggState.get(),
+                mayMatchIdxes.get(), numMayMatches, noMatchIdxes.get(), numNoMatches);
+            break;
+        default:
+            handled = false;
+            break;
+        }
+        if (handled) {
+            continue;
+        }
         uint64_t mayMatchIdx = 0;
         for (auto i = 0u; i < numMayMatches; i++) {
             auto idx = mayMatchIdxes[i];
             auto& slot = *hashSlotsToUpdateAggState[idx];
-            auto isEntryKeyNull = factorizedTable->isNonOverflowColNull(
-                slot.getEntry() + getTableSchema()->getNullMapOffset(), colIdx);
+            auto isEntryKeyNull =
+                factorizedTable->isNonOverflowColNull(slot.getEntry() + nullMapOffset, colIdx);
             auto isSrcEntryKeyNull = srcTable.isNonOverflowColNull(startOffset + idx, colIdx);
             if (isEntryKeyNull && isSrcEntryKeyNull) {
                 mayMatchIdxes[mayMatchIdx++] = idx;
@@ -341,18 +465,128 @@ void AggregateHashTable::initializeFTEntries(const FactorizedTable& sourceTable,
     }
 }
 
+template<typename T>
+static uint64_t matchUnFlatPrimitiveColumn(const FactorizedTable& table, const ValueVector* vector,
+    uint32_t colIdx, uint32_t colOffset, uint32_t nullMapOffset, HashSlot* const* hashSlots,
+    uint64_t* mayMatchIdxes, uint64_t numMayMatches, uint64_t* noMatchIdxes,
+    uint64_t& numNoMatches) {
+    const auto* keyData = reinterpret_cast<const T*>(vector->getData());
+    uint64_t mayMatchIdx = 0;
+    if (vector->hasNoNullsGuarantee()) {
+        for (auto i = 0u; i < numMayMatches; i++) {
+            const auto idx = mayMatchIdxes[i];
+            const auto* entry = hashSlots[idx]->getEntry();
+            if (table.isNonOverflowColNull(entry + nullMapOffset, colIdx)) {
+                noMatchIdxes[numNoMatches++] = idx;
+                continue;
+            }
+            T entryVal;
+            memcpy(&entryVal, entry + colOffset, sizeof(T));
+            uint8_t eq = 0;
+            Equals::operation(keyData[idx], entryVal, eq, nullptr, nullptr);
+            if (eq) {
+                mayMatchIdxes[mayMatchIdx++] = idx;
+            } else {
+                noMatchIdxes[numNoMatches++] = idx;
+            }
+        }
+    } else {
+        for (auto i = 0u; i < numMayMatches; i++) {
+            const auto idx = mayMatchIdxes[i];
+            const auto isKeyNull = vector->isNull(idx);
+            const auto* entry = hashSlots[idx]->getEntry();
+            const auto isEntryNull = table.isNonOverflowColNull(entry + nullMapOffset, colIdx);
+            if (isKeyNull && isEntryNull) {
+                mayMatchIdxes[mayMatchIdx++] = idx;
+                continue;
+            }
+            if (isKeyNull != isEntryNull) {
+                noMatchIdxes[numNoMatches++] = idx;
+                continue;
+            }
+            T entryVal;
+            memcpy(&entryVal, entry + colOffset, sizeof(T));
+            uint8_t eq = 0;
+            Equals::operation(keyData[idx], entryVal, eq, nullptr, nullptr);
+            if (eq) {
+                mayMatchIdxes[mayMatchIdx++] = idx;
+            } else {
+                noMatchIdxes[numNoMatches++] = idx;
+            }
+        }
+    }
+    return mayMatchIdx;
+}
+
 uint64_t AggregateHashTable::matchUnFlatVecWithFTColumn(const ValueVector* vector,
     uint64_t numMayMatches, uint64_t& numNoMatches, uint32_t colIdx) {
     DASSERT(!vector->state->isFlat());
     auto& schema = *getTableSchema();
     auto colOffset = schema.getColOffset(colIdx);
+    auto nullMapOffset = schema.getNullMapOffset();
+    switch (vector->dataType.getPhysicalType()) {
+    case PhysicalTypeID::INT64:
+        return matchUnFlatPrimitiveColumn<int64_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::INT32:
+        return matchUnFlatPrimitiveColumn<int32_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::UINT64:
+        return matchUnFlatPrimitiveColumn<uint64_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::UINT32:
+        return matchUnFlatPrimitiveColumn<uint32_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::INT16:
+        return matchUnFlatPrimitiveColumn<int16_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::INT8:
+        return matchUnFlatPrimitiveColumn<int8_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::UINT16:
+        return matchUnFlatPrimitiveColumn<uint16_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::UINT8:
+        return matchUnFlatPrimitiveColumn<uint8_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::BOOL:
+        return matchUnFlatPrimitiveColumn<bool>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::DOUBLE:
+        return matchUnFlatPrimitiveColumn<double>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::FLOAT:
+        return matchUnFlatPrimitiveColumn<float>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::INTERNAL_ID:
+        return matchUnFlatPrimitiveColumn<internalID_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    case PhysicalTypeID::STRING:
+        return matchUnFlatPrimitiveColumn<string_t>(*factorizedTable, vector, colIdx, colOffset,
+            nullMapOffset, hashSlotsToUpdateAggState.get(), mayMatchIdxes.get(), numMayMatches,
+            noMatchIdxes.get(), numNoMatches);
+    default:
+        break;
+    }
     uint64_t mayMatchIdx = 0;
     if (vector->hasNoNullsGuarantee()) {
         for (auto i = 0u; i < numMayMatches; i++) {
             auto idx = mayMatchIdxes[i];
             auto& slot = *hashSlotsToUpdateAggState[idx];
-            auto isEntryKeyNull = factorizedTable->isNonOverflowColNull(
-                slot.getEntry() + schema.getNullMapOffset(), colIdx);
+            auto isEntryKeyNull =
+                factorizedTable->isNonOverflowColNull(slot.getEntry() + nullMapOffset, colIdx);
             if (isEntryKeyNull) {
                 noMatchIdxes[numNoMatches++] = idx;
                 continue;
@@ -368,8 +602,8 @@ uint64_t AggregateHashTable::matchUnFlatVecWithFTColumn(const ValueVector* vecto
             auto idx = mayMatchIdxes[i];
             auto isKeyVectorNull = vector->isNull(idx);
             auto& slot = *hashSlotsToUpdateAggState[idx];
-            auto isEntryKeyNull = factorizedTable->isNonOverflowColNull(
-                slot.getEntry() + schema.getNullMapOffset(), colIdx);
+            auto isEntryKeyNull =
+                factorizedTable->isNonOverflowColNull(slot.getEntry() + nullMapOffset, colIdx);
             if (isKeyVectorNull && isEntryKeyNull) {
                 mayMatchIdxes[mayMatchIdx++] = idx;
                 continue;
@@ -473,7 +707,7 @@ uint8_t* AggregateHashTable::createEntryInDistinctHT(
 }
 
 void AggregateHashTable::increaseSlotIdx(uint64_t& slotIdx) const {
-    slotIdx = (slotIdx + 1) % maxNumHashSlots;
+    slotIdx = (slotIdx + 1) & bitmask;
 }
 
 void AggregateHashTable::initTmpHashSlotsAndIdxes(const FactorizedTable& sourceTable,
@@ -614,6 +848,21 @@ void AggregateHashTable::updateAggState(const std::vector<ValueVector*>& keyVect
 void AggregateHashTable::updateAggStates(const std::vector<ValueVector*>& keyVectors,
     const std::vector<AggregateInput>& aggregateInputs, uint64_t resultSetMultiplicity,
     const DataChunkState* leadingState) {
+    if (!leadingState->isFlat() && hasNonDistinctAgg) {
+        const auto& selVector = leadingState->getSelVector();
+        const auto selSize = selVector.getSelSize();
+        if (selVector.isUnfiltered()) {
+            for (sel_t i = 0; i < selSize; ++i) {
+                entriesToUpdateAggState[i] = hashSlotsToUpdateAggState[i]->getEntry();
+            }
+        } else {
+            const auto& selected = selVector.getSelectedPositions();
+            for (sel_t i = 0; i < selSize; ++i) {
+                const auto pos = selected[i];
+                entriesToUpdateAggState[pos] = hashSlotsToUpdateAggState[pos]->getEntry();
+            }
+        }
+    }
     for (auto i = 0u; i < aggregateFunctions.size(); i++) {
         if (!aggregateFunctions[i].isDistinct) {
             auto multiplicity = resultSetMultiplicity;
@@ -668,8 +917,12 @@ void AggregateHashTable::resizeHashTableIfNecessary(uint32_t maxNumDistinctHashK
     if (factorizedTable->getNumTuples() + maxNumDistinctHashKeys > maxNumHashSlots ||
         static_cast<double>(factorizedTable->getNumTuples()) + maxNumDistinctHashKeys >
             static_cast<double>(maxNumHashSlots) / DEFAULT_HT_LOAD_FACTOR) {
-        resize(std::max(factorizedTable->getNumTuples() + maxNumDistinctHashKeys, maxNumHashSlots) *
-               DEFAULT_HT_LOAD_FACTOR);
+        // Round up to a power of two so BaseHashTable::getSlotIdxForHash and increaseSlotIdx can
+        // mask with `& bitmask` instead of 64-bit modulo (at least 2x growth per resize).
+        const auto targetSlots = static_cast<uint64_t>(
+            std::max(factorizedTable->getNumTuples() + maxNumDistinctHashKeys, maxNumHashSlots) *
+            DEFAULT_HT_LOAD_FACTOR);
+        resize(nextPowerOfTwo(targetSlots));
     }
 }
 
@@ -681,11 +934,8 @@ void AggregateHashTable::updateNullAggVectorState(const DataChunkState& keyState
                                              aggStateOffset,
             nullptr, multiplicity, 0 /* dummy pos */, factorizedTable->getInMemOverflowBuffer());
     } else {
-        keyState.getSelVector().forEach([&](auto pos) {
-            aggregateFunction.updatePosState(
-                hashSlotsToUpdateAggState[pos]->getEntry() + aggStateOffset, nullptr, multiplicity,
-                0 /* dummy pos */, factorizedTable->getInMemOverflowBuffer());
-        });
+        aggregateFunction.updateStates(entriesToUpdateAggState.get(), aggStateOffset, nullptr,
+            &keyState.getSelVector(), multiplicity, factorizedTable->getInMemOverflowBuffer());
     }
 }
 
@@ -717,20 +967,15 @@ void AggregateHashTable::updateFlatKeyUnFlatAggVectorState(
     const std::vector<ValueVector*>& flatKeyVectors, AggregateFunction& aggregateFunction,
     ValueVector* aggVector, uint64_t multiplicity, uint32_t aggStateOffset) {
     auto groupByKeyPos = flatKeyVectors[0]->state->getSelVector()[0];
-    aggVector->forEachNonNull([&](auto pos) {
-        aggregateFunction.updatePosState(hashSlotsToUpdateAggState[groupByKeyPos]->getEntry() +
-                                             aggStateOffset,
-            aggVector, multiplicity, pos, factorizedTable->getInMemOverflowBuffer());
-    });
+    aggregateFunction.updateAllState(hashSlotsToUpdateAggState[groupByKeyPos]->getEntry() +
+                                         aggStateOffset,
+        aggVector, multiplicity, factorizedTable->getInMemOverflowBuffer());
 }
 
 void AggregateHashTable::updateBothUnFlatSameDCAggVectorState(AggregateFunction& aggregateFunction,
     ValueVector* aggVector, uint64_t multiplicity, uint32_t aggStateOffset) {
-    aggVector->forEachNonNull([&](auto pos) {
-        aggregateFunction.updatePosState(hashSlotsToUpdateAggState[pos]->getEntry() +
-                                             aggStateOffset,
-            aggVector, multiplicity, pos, factorizedTable->getInMemOverflowBuffer());
-    });
+    aggregateFunction.updateStates(entriesToUpdateAggState.get(), aggStateOffset, aggVector,
+        &aggVector->state->getSelVector(), multiplicity, factorizedTable->getInMemOverflowBuffer());
 }
 
 void AggregateHashTable::updateBothUnFlatDifferentDCAggVectorState(

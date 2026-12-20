@@ -70,6 +70,7 @@ protected:
         ~HashTableQueue() { clear(); }
 
         void appendTuple(std::span<uint8_t> tuple);
+        void appendTuples(std::span<const uint8_t* const> tuples, uint32_t numBytesPerTuple);
 
         void mergeInto(AggregateHashTable& hashTable);
 

@@ -56,6 +56,13 @@ struct BaseCountFunction {
         addToCount(state_, getCount(otherState_));
     }
 
+    static void combineStates(uint8_t* const* dstStates, uint8_t* const* srcStates,
+        uint64_t numTuples, uint32_t stateOffset, common::InMemOverflowBuffer* /*overflowBuffer*/) {
+        for (uint64_t i = 0; i < numTuples; ++i) {
+            addToCount(dstStates[i] + stateOffset, getCount(srcStates[i] + stateOffset));
+        }
+    }
+
     static void finalize(uint8_t* /*state_*/) {}
 };
 
