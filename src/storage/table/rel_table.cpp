@@ -69,10 +69,13 @@ void RelTableScanState::setToTable(const Transaction* transaction, Table* table_
     csrOffsetColumn = table->cast<RelTable>().getCSROffsetColumn(direction);
     csrLengthColumn = table->cast<RelTable>().getCSRLengthColumn(direction);
     nodeGroupIdx = INVALID_NODE_GROUP_IDX;
-    if (const auto localRelTable = transaction->getLocalStorage()->getLocalTable(*table)) {
-        auto localTableColumnIDs = LocalRelTable::rewriteLocalColumnIDs(direction, columnIDs);
-        localTableScanState = std::make_unique<LocalRelTableScanState>(*this,
-            localRelTable->ptrCast<LocalRelTable>(), localTableColumnIDs);
+    if (const auto localStorage = transaction->getLocalStorage();
+        localStorage != nullptr) {
+        if (const auto localRelTable = localStorage->getLocalTable(*table)) {
+            auto localTableColumnIDs = LocalRelTable::rewriteLocalColumnIDs(direction, columnIDs);
+            localTableScanState = std::make_unique<LocalRelTableScanState>(*this,
+                localRelTable->ptrCast<LocalRelTable>(), localTableColumnIDs);
+        }
     }
 }
 
