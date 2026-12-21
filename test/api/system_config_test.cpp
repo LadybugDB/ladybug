@@ -1,3 +1,8 @@
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 #include "api_test/api_test.h"
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
@@ -292,4 +297,58 @@ TEST_F(SystemConfigTest, testResultSetReuseDoesNotOutliveDatabase) {
         ASSERT_EQ(result->getNext()->toString(),
             "graphIdentitySchemaVersion|qualified-scope-id-v2\n");
     }
+}
+
+// Regression test for https://github.com/LadybugDB/ladybug/issues/2004: every application
+// thread that ran a query kept its ResultSet cached until the database closed, so threads that
+// ran a query and stayed alive pinned the buffer pool until later queries failed. The threads
+// are kept alive until every query has run so each one has a distinct id (joined threads can
+// otherwise reuse an id under glibc).
+TEST_F(SystemConfigTest, testResultSetPoolReleasesThreadSlots) {
+    systemConfig->readOnly = false;
+    systemConfig->bufferPoolSize = 64 * 1024 * 1024;
+    auto db = std::make_unique<Database>(databasePath, *systemConfig);
+    {
+        auto con = std::make_unique<Connection>(db.get());
+        assertQuery(*con->query("CREATE NODE TABLE N(id INT64 PRIMARY KEY, s STRING)"));
+        assertQuery(*con->query(
+            "UNWIND range(1, 5000) AS i CREATE (:N {id: i, s: repeat('x', 400)})"));
+    }
+    constexpr int numThreads = 150;
+    std::mutex mtx;
+    std::condition_variable cv;
+    int turn = 0;
+    bool release = false;
+    int successes = 0;
+    std::vector<std::thread> threads;
+    threads.reserve(numThreads);
+    for (auto i = 0; i < numThreads; ++i) {
+        threads.emplace_back([&, i] {
+            std::unique_lock lk{mtx};
+            cv.wait(lk, [&] { return turn == i; });
+            lk.unlock();
+            bool ok = false;
+            {
+                auto con = std::make_unique<Connection>(db.get());
+                ok = con->query("MATCH (n:N) RETURN n.id, n.s ORDER BY n.id")->isSuccess();
+            }
+            lk.lock();
+            if (ok) {
+                successes++;
+            }
+            turn++;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        });
+    }
+    {
+        std::unique_lock lk{mtx};
+        cv.wait(lk, [&] { return turn == numThreads; });
+        release = true;
+        cv.notify_all();
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    ASSERT_EQ(successes, numThreads);
 }
