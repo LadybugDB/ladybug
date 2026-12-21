@@ -1,5 +1,6 @@
 import json
 import os
+import re
 
 import pytest
 
@@ -550,12 +551,21 @@ def test_json_mode_factorized_result(temp_db, mode) -> None:
     rows = json_mode_rows(temp_db, mode, "MATCH (a:A)-[:S]->(c) RETURN a, c.id AS dst;")
     assert sorted((row["a"]["id"], row["dst"]) for row in rows) == expected
 
-    # Two unflat groups combine as a cross product.
-    rows = json_mode_rows(
-        temp_db, mode, "UNWIND [1, 2] AS x UNWIND [10, 20, 30] AS y RETURN x, y;"
+    # Two unflat groups combine as a cross product, in the row order of csv mode.
+    query = "UNWIND [1, 2] AS x UNWIND [10, 20, 30] AS y RETURN x, y;"
+    rows = [(row["x"], row["y"]) for row in json_mode_rows(temp_db, mode, query)]
+    assert sorted(rows) == [(x, y) for x in (1, 2) for y in (10, 20, 30)]
+    csv_result = (
+        ShellTest()
+        .add_argument(temp_db)
+        .add_argument("--no_progress_bar")
+        .add_argument("-m")
+        .add_argument("csv")
+        .statement(query)
+        .run()
     )
-    expected = [(x, y) for x in (1, 2) for y in (10, 20, 30)]
-    assert sorted((row["x"], row["y"]) for row in rows) == expected
+    csv_rows = re.findall(r"^(\d+),(\d+)$", csv_result.stdout, re.MULTILINE)
+    assert rows == [(int(x), int(y)) for x, y in csv_rows]
 
 
 @pytest.mark.parametrize(
