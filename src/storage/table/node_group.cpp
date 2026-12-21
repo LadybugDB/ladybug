@@ -227,8 +227,9 @@ void NodeGroup::refreshScanStateIfCheckpointed(const SharedLock& lock,
 }
 
 NodeGroupScanResult NodeGroup::scan(const Transaction* transaction, TableScanState& state) const {
-    // TODO(Guodong): Move the locked part of figuring out the chunked group to initScan.
-    const auto lock = chunkedGroups.lock();
+    // Use a shared lock so multiple worker threads scanning sub-node-group morsels of the same
+    // NodeGroup can read concurrently instead of serializing on chunkedGroups.
+    const auto lock = chunkedGroups.sharedLock();
     refreshScanStateIfCheckpointed(lock, state);
     auto& nodeGroupScanState = *state.nodeGroupScanState;
     if (nodeGroupScanState.chunkedGroupIdx >= chunkedGroups.getNumGroups(lock)) {
