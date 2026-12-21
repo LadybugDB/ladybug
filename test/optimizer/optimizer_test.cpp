@@ -1942,6 +1942,36 @@ TEST_F(OptimizerTest, CountExtendChainWithParameterIndexScan) {
     ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 1);
 }
 
+TEST_F(OptimizerTest, CountExtendChainStartsWhereStoredDirectionAllows) {
+    for (auto query : {"CREATE NODE TABLE dir_a(id INT64 PRIMARY KEY);",
+             "CREATE REL TABLE dir_k(FROM dir_a TO dir_a);",
+             "CREATE REL TABLE dir_kf(FROM dir_a TO dir_a) WITH (storage_direction = 'fwd');",
+             "UNWIND range(1, 4) AS i CREATE (:dir_a {id: i});",
+             "MATCH (a:dir_a), (b:dir_a) WHERE a.id = 1 AND b.id IN [2, 3] "
+             "CREATE (a)-[:dir_k]->(b);",
+             "MATCH (a:dir_a), (b:dir_a) WHERE b.id = a.id + 1 CREATE (a)-[:dir_kf]->(b);"}) {
+        ASSERT_TRUE(conn->query(query)->isSuccess()) << query;
+    }
+    auto check = [&](const std::string& pattern, bool chain, int64_t expected) {
+        auto query = "MATCH " + pattern + " RETURN count(*);";
+        EXPECT_EQ(hasOperatorType(getRoot(query)->getLastOperator().get(),
+                      planner::LogicalOperatorType::COUNT_EXTEND_CHAIN),
+            chain)
+            << pattern;
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << pattern << ": " << result->getErrorMessage();
+        EXPECT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), expected) << pattern;
+        auto exists = conn->query("MATCH " + pattern + " RETURN count(*) > 0;");
+        ASSERT_TRUE(exists->isSuccess()) << pattern << ": " << exists->getErrorMessage();
+        EXPECT_TRUE(exists->getNext()->getValue(0)->getValue<bool>()) << pattern;
+    };
+    // dir_kf can only be scanned from its source: the first two chains can only start at a, and
+    // the third at neither end.
+    check("(a:dir_a)-[:dir_kf]->(n:dir_a)<-[:dir_k]-(c:dir_a)", true, 2);
+    check("(c:dir_a)-[:dir_k]->(n:dir_a)<-[:dir_kf]-(a:dir_a)", true, 2);
+    check("(a:dir_a)-[:dir_kf]->(n:dir_a)<-[:dir_kf]-(c:dir_a)", false, 3);
+}
+
 // CREATE INDEX refuses icebug-disk tables, but a database created before that check can hold an
 // ART index on one. It is built from the table's node groups, not from its parquet rows, so filters
 // on its column must still scan the table.

@@ -1,5 +1,7 @@
 #include "optimizer/count_rel_table_optimizer.h"
 
+#include <optional>
+
 #include "binder/binder.h"
 #include "binder/expression/aggregate_function_expression.h"
 #include "binder/expression/case_expression.h"
@@ -757,90 +759,113 @@ std::shared_ptr<LogicalOperator> CountRelTableOptimizer::tryRewriteExtendChainCo
 
     // Order the path starting at a degree-1 endpoint. At each interior node exactly one
     // incident edge is already used, so the next unused incident edge continues the path.
-    std::string start;
-    for (auto& [name, degree] : degrees) {
-        if (degree == 1) {
-            start = name;
-            break;
-        }
-    }
-    if (start.empty()) {
-        return op;
-    }
-    std::vector<std::string> ordered;
-    ordered.push_back(start);
-    auto current = start;
-    for (auto step = 0u; step < edges.size(); ++step) {
-        auto found = false;
+    auto orderPath = [&](const std::string& start) -> std::vector<std::string> {
         for (auto& edge : edges) {
-            if (edge.used) {
-                continue;
-            }
-            if (edge.u == current) {
-                edge.used = true;
-                current = edge.v;
-                found = true;
-                break;
-            }
-            if (edge.v == current) {
-                edge.used = true;
-                current = edge.u;
-                found = true;
-                break;
-            }
+            edge.used = false;
         }
-        if (!found) {
-            return op;
+        std::vector<std::string> ordered;
+        ordered.push_back(start);
+        auto current = start;
+        for (auto step = 0u; step < edges.size(); ++step) {
+            auto found = false;
+            for (auto& edge : edges) {
+                if (edge.used) {
+                    continue;
+                }
+                if (edge.u == current) {
+                    edge.used = true;
+                    current = edge.v;
+                    found = true;
+                    break;
+                }
+                if (edge.v == current) {
+                    edge.used = true;
+                    current = edge.u;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return {};
+            }
+            ordered.push_back(current);
         }
-        ordered.push_back(current);
-    }
+        return ordered;
+    };
 
     // Build the hop specs. For each hop the scan direction is the rel direction keyed by the
     // hop's from-node: FWD when the from-node is the rel's src side, BWD when it is the dst.
-    std::vector<CountChainHop> hops;
-    hops.reserve(ordered.size() - 1);
-    for (auto j = 0u; j + 1 < ordered.size(); ++j) {
-        const auto& xName = ordered[j];
-        const auto& yName = ordered[j + 1];
-        auto x = chainNodes.at(xName);
-        auto y = chainNodes.at(yName);
-        const LogicalExtend* extend = nullptr;
-        for (auto& edge : edges) {
-            if ((edge.u == xName && edge.v == yName) || (edge.u == yName && edge.v == xName)) {
-                extend = edge.extend;
-                break;
+    auto buildHops =
+        [&](const std::vector<std::string>& ordered) -> std::optional<std::vector<CountChainHop>> {
+        std::vector<CountChainHop> hops;
+        hops.reserve(ordered.size() - 1);
+        for (auto j = 0u; j + 1 < ordered.size(); ++j) {
+            const auto& xName = ordered[j];
+            const auto& yName = ordered[j + 1];
+            auto x = chainNodes.at(xName);
+            auto y = chainNodes.at(yName);
+            const LogicalExtend* extend = nullptr;
+            for (auto& edge : edges) {
+                if ((edge.u == xName && edge.v == yName) || (edge.u == yName && edge.v == xName)) {
+                    extend = edge.extend;
+                    break;
+                }
             }
-        }
-        DASSERT(extend != nullptr);
-        auto rel = extend->getRel();
-        auto* relGroupEntry = rel->getEntry(0)->ptrCast<RelGroupCatalogEntry>();
-        const auto extendFromSource = extend->extendFromSourceNode();
-        const auto xIsBound = xName == extend->getBoundNode()->getUniqueName();
-        const auto fromIsSrc = xIsBound ? extendFromSource : !extendFromSource;
-        const auto scanDirection = fromIsSrc ? RelDataDirection::FWD : RelDataDirection::BWD;
-        const auto xTableID = x->getTableIDs()[0];
-        const auto yTableID = y->getTableIDs()[0];
-        CountChainHop hop;
-        auto matched = false;
-        for (auto& info : relGroupEntry->getRelEntryInfos()) {
-            const auto fromTableID =
-                fromIsSrc ? info.nodePair.srcTableID : info.nodePair.dstTableID;
-            const auto toTableID = fromIsSrc ? info.nodePair.dstTableID : info.nodePair.srcTableID;
-            if (fromTableID == xTableID && toTableID == yTableID) {
-                hop.relScans.push_back(
-                    {info.oid, scanDirection, fromTableID, toTableID, relGroupEntry->getName()});
-                matched = true;
+            DASSERT(extend != nullptr);
+            auto rel = extend->getRel();
+            auto* relGroupEntry = rel->getEntry(0)->ptrCast<RelGroupCatalogEntry>();
+            const auto extendFromSource = extend->extendFromSourceNode();
+            const auto xIsBound = xName == extend->getBoundNode()->getUniqueName();
+            const auto fromIsSrc = xIsBound ? extendFromSource : !extendFromSource;
+            const auto storage = relGroupEntry->getStorageDirection();
+            if (storage != ExtendDirection::BOTH &&
+                storage != (fromIsSrc ? ExtendDirection::FWD : ExtendDirection::BWD)) {
+                return std::nullopt;
             }
+            const auto scanDirection = fromIsSrc ? RelDataDirection::FWD : RelDataDirection::BWD;
+            const auto xTableID = x->getTableIDs()[0];
+            const auto yTableID = y->getTableIDs()[0];
+            CountChainHop hop;
+            for (auto& info : relGroupEntry->getRelEntryInfos()) {
+                const auto fromTableID =
+                    fromIsSrc ? info.nodePair.srcTableID : info.nodePair.dstTableID;
+                const auto toTableID =
+                    fromIsSrc ? info.nodePair.dstTableID : info.nodePair.srcTableID;
+                if (fromTableID == xTableID && toTableID == yTableID) {
+                    hop.relScans.push_back({info.oid, scanDirection, fromTableID, toTableID,
+                        relGroupEntry->getName()});
+                }
+            }
+            if (hop.relScans.empty()) {
+                return std::nullopt;
+            }
+            hops.push_back(std::move(hop));
         }
-        if (!matched) {
-            return op;
-        }
-        hops.push_back(std::move(hop));
-    }
+        return hops;
+    };
 
-    auto result = std::make_shared<LogicalCountExtendChain>(std::move(hops), aggExpr);
-    result->computeFlatSchema();
-    return result;
+    // Both endpoints give the same count, but a rel table stored in one direction can only be
+    // scanned from one of them.
+    std::vector<std::string> endpoints;
+    for (auto& [name, degree] : degrees) {
+        if (degree == 1) {
+            endpoints.push_back(name);
+        }
+    }
+    for (auto& start : endpoints) {
+        auto ordered = orderPath(start);
+        if (ordered.empty()) {
+            continue;
+        }
+        auto hops = buildHops(ordered);
+        if (hops.has_value()) {
+            auto result =
+                std::make_shared<LogicalCountExtendChain>(std::move(hops.value()), aggExpr);
+            result->computeFlatSchema();
+            return result;
+        }
+    }
+    return op;
 }
 
 bool CountRelTableOptimizer::isSimpleCount(LogicalOperator* op) const {
