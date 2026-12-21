@@ -926,6 +926,41 @@ TEST_F(ApiTest, RepeatedAggregateCachedPlanWithChangingGroupCount) {
     ASSERT_TRUE(cachedPlanExists(conn.get(), *distinctLimit));
 }
 
+// Re-executing a parallel hash join through the cached physical plan exercises
+// JoinHashTable::resetForReuse() and HashJoinFinalize::copy() across multi-block, empty, and
+// single-block build sizes.
+TEST_F(ApiTest, RepeatedParallelHashJoinCachedPlanExecution) {
+    conn->setMaxNumThreadForExec(4);
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE JL(id INT64, k INT64, PRIMARY KEY(id))")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE JR(id INT64, k INT64, PRIMARY KEY(id))")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("COPY JL FROM (UNWIND range(0, 9999) AS i RETURN i, i % 5000)")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("COPY JR FROM (UNWIND range(0, 19999) AS i RETURN i, i % 5000)")->isSuccess());
+    auto joinStmt =
+        conn->prepare("MATCH (a:JL), (b:JR) WHERE a.k = b.k AND b.id >= $lo AND b.id < $hi "
+                      "RETURN COUNT(*)");
+    ASSERT_TRUE(joinStmt->isSuccess()) << joinStmt->getErrorMessage();
+    // Multi-block build (20k), empty build (0), single-block build (100), and multi-block again.
+    const std::vector<std::tuple<int64_t, int64_t, int64_t>> cases = {
+        {0, 20000, 40000},
+        {0, 0, 0},
+        {0, 100, 200},
+        {0, 20000, 40000},
+    };
+    for (const auto& [lo, hi, expected] : cases) {
+        auto result = conn->execute(joinStmt.get(), std::make_pair(std::string("lo"), lo),
+            std::make_pair(std::string("hi"), hi));
+        ASSERT_TRUE(result->isSuccess()) << lo << ".." << hi << ": " << result->getErrorMessage();
+        ASSERT_EQ(std::vector<std::string>{std::to_string(expected)},
+            TestHelper::convertResultToString(*result))
+            << lo << ".." << hi;
+    }
+    ASSERT_TRUE(cachedPlanExists(conn.get(), *joinStmt));
+}
+
 // An execution that fails after the aggregate flushed tuples into its partition queues must not
 // leave them to the next execution. With 100,000 keys, the thread-local tables fill up and flush
 // into the queues before the cast fails on the last row.

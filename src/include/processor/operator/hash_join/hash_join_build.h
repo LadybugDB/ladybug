@@ -82,9 +82,10 @@ public:
     HashJoinBuild(PhysicalOperatorType operatorType,
         std::shared_ptr<HashJoinSharedState> sharedState, HashJoinBuildInfo info,
         std::unique_ptr<PhysicalOperator> child, uint32_t id,
-        std::unique_ptr<OPPrintInfo> printInfo)
+        std::unique_ptr<OPPrintInfo> printInfo, bool deferBuildHashSlots = false)
         : Sink{operatorType, std::move(child), id, std::move(printInfo)},
-          sharedState{std::move(sharedState)}, info{std::move(info)} {}
+          sharedState{std::move(sharedState)}, info{std::move(info)},
+          deferBuildHashSlots{deferBuildHashSlots} {}
 
     std::shared_ptr<HashJoinSharedState> getSharedState() const { return sharedState; }
 
@@ -98,7 +99,7 @@ public:
 
     std::unique_ptr<PhysicalOperator> copy() override {
         return make_unique<HashJoinBuild>(operatorType, sharedState, info.copy(),
-            children[0]->copy(), id, printInfo->copy());
+            children[0]->copy(), id, printInfo->copy(), deferBuildHashSlots);
     }
 
 protected:
@@ -112,6 +113,7 @@ private:
 protected:
     std::shared_ptr<HashJoinSharedState> sharedState;
     HashJoinBuildInfo info;
+    bool deferBuildHashSlots = false;
 
     std::vector<common::ValueVector*> keyVectors;
     // State of unFlat key(s). If all keys are flat, it points to any flat key state.
@@ -119,6 +121,53 @@ protected:
     std::vector<common::ValueVector*> payloadVectors;
 
     std::unique_ptr<JoinHashTable> hashTable; // local state
+};
+
+class HashJoinFinalize final : public Sink {
+    static constexpr PhysicalOperatorType type_ = PhysicalOperatorType::HASH_JOIN_FINALIZE;
+
+public:
+    HashJoinFinalize(std::shared_ptr<HashJoinSharedState> sharedState, physical_op_id id,
+        std::unique_ptr<OPPrintInfo> printInfo)
+        : Sink{type_, id, std::move(printInfo)}, sharedState{std::move(sharedState)} {}
+
+    HashJoinFinalize(std::shared_ptr<HashJoinSharedState> sharedState,
+        std::unique_ptr<PhysicalOperator> child, physical_op_id id,
+        std::unique_ptr<OPPrintInfo> printInfo)
+        : Sink{type_, std::move(child), id, std::move(printInfo)},
+          sharedState{std::move(sharedState)} {}
+
+    bool isSource() const override { return true; }
+
+    uint64_t getNumTupleDataBlocks() const {
+        return sharedState->getHashTable()->getNumTupleDataBlocks();
+    }
+
+    void executeInternal(ExecutionContext* /*context*/) override {
+        auto* ht = sharedState->getHashTable();
+        if (ht->getNumTupleDataBlocks() <= 1) {
+            return;
+        }
+        ht->buildHashSlotsParallel();
+    }
+
+    // Shallow clone for worker threads in ProcessorTask::run(): HashJoinFinalize is a source and
+    // never executes its child build subtree, so cloning children per thread would waste work.
+    std::unique_ptr<PhysicalOperator> copyForTask() const {
+        return make_unique<HashJoinFinalize>(sharedState, id, printInfo->copy());
+    }
+
+    // Full tree copy (used by physical-plan caching) must preserve the child build pipeline.
+    std::unique_ptr<PhysicalOperator> copy() override {
+        if (children.empty()) {
+            return copyForTask();
+        }
+        return make_unique<HashJoinFinalize>(sharedState, children[0]->copy(), id,
+            printInfo->copy());
+    }
+
+private:
+    std::shared_ptr<HashJoinSharedState> sharedState;
 };
 
 } // namespace processor

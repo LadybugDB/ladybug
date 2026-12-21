@@ -66,9 +66,14 @@ void HashJoinBuild::initGlobalStateInternal(ExecutionContext* /*context*/) {
 }
 
 void HashJoinBuild::finalizeInternal(ExecutionContext* /*context*/) {
-    auto numTuples = sharedState->getHashTable()->getNumEntries();
-    sharedState->getHashTable()->allocateHashSlots(numTuples);
-    sharedState->getHashTable()->buildHashSlots();
+    auto* ht = sharedState->getHashTable();
+    auto numTuples = ht->getNumEntries();
+    ht->allocateHashSlots(numTuples);
+    if (deferBuildHashSlots && ht->getNumTupleDataBlocks() > 1) {
+        ht->resetBuildProgress();
+    } else {
+        ht->buildHashSlots();
+    }
 }
 
 void HashJoinBuild::executeInternal(ExecutionContext* context) {
