@@ -58,6 +58,7 @@ std::string JsonPrinter::printBody(QueryResult& queryResult, MemoryManager& mm) 
     auto types = queryResult.getColumnDataTypes();
     std::vector<std::shared_ptr<ValueVector>> vectors;
     std::vector<ValueVector*> scanVectors;
+    std::vector<uint32_t> columnIdxes;
     std::vector<uint32_t> columnGroups;
     uint32_t numGroups = 0;
     DASSERT(names.size() <= table.getTableSchema()->getNumColumns());
@@ -68,6 +69,7 @@ std::string JsonPrinter::printBody(QueryResult& queryResult, MemoryManager& mm) 
         state->getSelVectorUnsafe().setToUnfiltered(DEFAULT_VECTOR_CAPACITY);
         vectors.push_back(std::make_shared<ValueVector>(types[i].copy(), &mm, std::move(state)));
         scanVectors.push_back(vectors.back().get());
+        columnIdxes.push_back(i);
         columnGroups.push_back(table.getTableSchema()->getColumn(i)->getGroupID());
         DASSERT(columnGroups.back() != processor::INVALID_DATA_CHUNK_POS);
         numGroups = std::max(numGroups, columnGroups.back() + 1);
@@ -77,7 +79,8 @@ std::string JsonPrinter::printBody(QueryResult& queryResult, MemoryManager& mm) 
     std::string result;
     uint64_t numRowsPrinted = 0;
     for (uint64_t tupleIdx = 0; tupleIdx < table.getNumTuples(); tupleIdx++) {
-        table.scan(scanVectors, tupleIdx, 1 /* numTuplesToScan */);
+        auto tuple = table.getTuple(tupleIdx);
+        table.lookup(scanVectors, columnIdxes, &tuple, 0 /* startPos */, 1 /* numTuplesToRead */);
         groupSizes.assign(numGroups, 1);
         for (auto i = 0u; i < vectors.size(); i++) {
             groupSizes[columnGroups[i]] = vectors[i]->state->getSelVector().getSelSize();
