@@ -172,6 +172,42 @@ a|True|A
 ---- 2
 2|2
 3|1
+# An unaliased item is matched the same way.
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN c + 1, count(*) AS c ORDER BY `c` + 1
+-CHECK_ORDER
+---- 2
+2|2
+3|1
+-STATEMENT UNWIND ['a', 'b'] AS s RETURN DISTINCT s AS t, s = 'a', 'A' AS s ORDER BY s='a', t
+-CHECK_ORDER
+---- 2
+b|False|A
+a|True|A
+# Guard: an item that is only a re-aliased name, even backtick-quoted, leaves a key naming it to the
+# alias.
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN `c` AS k, count(*) AS c ORDER BY c
+-CHECK_ORDER
+---- 2
+2|1
+1|2
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT `x` AS y, -x AS x ORDER BY `x`
+-CHECK_ORDER
+---- 3
+3|-3
+2|-2
+1|-1
+# Guard: a key whose text is an alias reads the alias, however the item is spelled. Another
+# spelling of the key is the item.
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN `c` + 1 AS k, count(*) AS c, -c AS `c + 1` ORDER BY c + 1
+-CHECK_ORDER
+---- 2
+3|1|-2
+2|2|-1
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN c + 1 AS k, count(*) AS c, -c AS `c + 1` ORDER BY `c` + 1
+-CHECK_ORDER
+---- 2
+2|2|-1
+3|1|-2
 # Keys and items are compared as trees, so a key that only reads like an item is not that item.
 -STATEMENT UNWIND [1, 1, 2] AS c RETURN (c + 1) * 2 AS k, count(*) AS c ORDER BY c + (1 * 2)
 -CHECK_ORDER

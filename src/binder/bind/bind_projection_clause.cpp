@@ -398,9 +398,13 @@ static std::optional<std::string> wholeKey(const ParsedExpression& expr) {
 // After aggregation or DISTINCT, ORDER BY sees only the projected items: under their aliases, or
 // their texts when unaliased (items expanded from * or a.* under their names). An aliased item is
 // also reachable by its text (RETURN count(*) AS c ORDER BY count(*)). Aliases take precedence over
-// texts. An item that reads a name this projection re-aliases is reachable only as a whole key with
-// the same tree (wholeKey), so it is returned instead of put in scope: after
-// RETURN c + 1 AS k, count(*) AS c, the key c + 1 is k, while c in the key 0 - (c + 1) is count(*).
+// texts. An item that reads a name this projection re-aliases, aliased or not, is returned to be
+// matched as a whole key with the same tree (wholeKey), and an aliased one's text is not put in
+// scope: after RETURN c + 1 AS k, count(*) AS c, the key c + 1 is k, while c in the key
+// 0 - (c + 1) is count(*).
+// An item that is only such a name, quoted or parenthesized (the parser drops parentheses), is not
+// returned: the key c is the alias. A key whose text is a name in scope reads that name before any
+// whole key is tried.
 std::unordered_map<std::string, std::shared_ptr<Expression>> Binder::addOrderByNamesToScope(
     const BoundProjectionList& projectionList) {
     auto& [exprs, aliases, parsedItems] = projectionList;
@@ -419,19 +423,21 @@ std::unordered_map<std::string, std::shared_ptr<Expression>> Binder::addOrderByN
     std::unordered_map<std::string, std::shared_ptr<Expression>> itemsByWholeKey;
     for (auto i = 0u; i < exprs.size(); ++i) {
         auto* parsed = parsedItems[i];
-        if (parsed == nullptr || !parsed->hasAlias() || scope.contains(parsed->toString())) {
+        if (parsed == nullptr) {
             continue;
         }
         VariableNameCollector collector;
         collector.visit(parsed);
         if (std::ranges::any_of(collector.names,
                 [&](const std::string& name) { return projectionAliases.contains(name); })) {
-            if (auto key = wholeKey(*parsed)) {
-                itemsByWholeKey.insert({*key, exprs[i]});
+            if (parsed->getExpressionType() != ExpressionType::VARIABLE) {
+                if (auto key = wholeKey(*parsed)) {
+                    itemsByWholeKey.insert({*key, exprs[i]});
+                }
             }
-            continue;
+        } else if (!scope.contains(parsed->toString())) {
+            addToScope(parsed->toString(), exprs[i]);
         }
-        addToScope(parsed->toString(), exprs[i]);
     }
     return itemsByWholeKey;
 }
@@ -543,7 +549,7 @@ expression_vector Binder::bindOrderByExpressions(
     const std::unordered_map<std::string, std::shared_ptr<Expression>>& itemsByWholeKey) {
     expression_vector exprs;
     for (auto& parsedExpr : parsedExprs) {
-        auto key = wholeKey(*parsedExpr);
+        auto key = scope.contains(parsedExpr->toString()) ? std::nullopt : wholeKey(*parsedExpr);
         auto item = key ? itemsByWholeKey.find(*key) : itemsByWholeKey.end();
         auto expr = item != itemsByWholeKey.end() ? item->second :
                                                     expressionBinder.bindExpression(*parsedExpr);
