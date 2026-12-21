@@ -274,23 +274,51 @@ public:
 
 } // namespace
 
-// Names are case-insensitive but string literals are not, so whole keys are compared with
-// everything outside quotes in lower case.
+static char toLower(char c) {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+}
+
+static bool isWordChar(char c) {
+    auto byte = static_cast<unsigned char>(c);
+    return std::isalnum(byte) || c == '_' || byte >= 0x80;
+}
+
+// Raw names keep the source text of some subexpressions, such as comparisons, so whole keys are
+// compared in a canonical form: names (backtick-quoted ones too) in lower case, since names are
+// case-insensitive, and whitespace kept only where it separates two words. String literals are
+// kept as written.
 static std::string wholeKeyText(const std::string& text) {
-    auto result = text;
+    std::string result;
     char quote = 0;
-    for (auto i = 0u; i < result.size(); ++i) {
-        auto c = result[i];
-        if (quote != 0) {
-            if (c == '\\') {
-                ++i;
+    for (auto i = 0u; i < text.size(); ++i) {
+        auto c = text[i];
+        if (quote == '\'' || quote == '"') {
+            result += c;
+            if (c == '\\' && i + 1 < text.size()) {
+                result += text[++i];
             } else if (c == quote) {
                 quote = 0;
             }
-        } else if (c == '\'' || c == '"') {
+        } else if (quote == '`') {
+            result += toLower(c);
+            if (c == '`') {
+                quote = 0;
+            }
+        } else if (c == '\'' || c == '"' || c == '`') {
             quote = c;
+            result += c;
+        } else if (std::isspace(static_cast<unsigned char>(c))) {
+            auto next = i + 1;
+            while (next < text.size() && std::isspace(static_cast<unsigned char>(text[next]))) {
+                ++next;
+            }
+            if (!result.empty() && next < text.size() && isWordChar(result.back()) &&
+                isWordChar(text[next])) {
+                result += ' ';
+            }
+            i = next - 1;
         } else {
-            result[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            result += toLower(c);
         }
     }
     return result;

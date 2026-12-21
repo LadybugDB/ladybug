@@ -150,3 +150,15 @@ a
 ---- 2
 a|True|A
 b|False|A
+# Spacing outside string literals does not matter.
+-STATEMENT UNWIND ['a', 'b'] AS s RETURN DISTINCT s AS t, s = 'a' AS k, 'A' AS s ORDER BY s='a', t
+-CHECK_ORDER
+---- 2
+b|False|A
+a|True|A
+# A quote inside a backtick-quoted name does not start a string literal.
+-STATEMENT UNWIND [1, 1, 1, 2] AS c WITH c AS `a'b`, c RETURN -`a'b` - c AS k, count(*) AS c ORDER BY -`a'b` - C
+-CHECK_ORDER
+---- 2
+-4|1
+-2|3
