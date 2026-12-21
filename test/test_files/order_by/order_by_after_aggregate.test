@@ -243,14 +243,14 @@ Binder exception: Variable CAFÉ is not in scope.
 
 -CASE OrderByWholeKeyPropertyNameCase
 -SKIP_FSM_LEAK_CHECK
-# Guard: an ANY graph reads a property by its exact name, so n.AB is not n.Ab and the key is not the
-# item.
 -STATEMENT CREATE GRAPH g ANY
 ---- ok
 -STATEMENT USE GRAPH g
 ---- ok
 -STATEMENT CREATE (:U {Ab: 1, v: 1}), (:U {Ab: 2, v: 2})
 ---- ok
+# Guard: an ANY graph reads a property by its exact name, so n.AB is not n.Ab and the key is not the
+# item.
 -STATEMENT MATCH (n:U) RETURN n.Ab, n.AB
 ---- 2
 1|
@@ -258,3 +258,14 @@ Binder exception: Variable CAFÉ is not in scope.
 -STATEMENT MATCH (n:U) WITH n, n.v AS c RETURN n.Ab + c AS k, count(*) AS c ORDER BY n.AB + c
 ---- error
 Binder exception: Variable n is not in scope.
+# Spelled as in the item, the key is the item.
+-STATEMENT MATCH (n:U) WITH n, n.v AS c RETURN n.Ab * 100 + c AS k, count(*) AS c ORDER BY n.Ab * 100 + c
+-CHECK_ORDER
+---- 2
+101|1
+202|1
+-STATEMENT MATCH (n:U) WITH n, n.v AS c RETURN n.Ab * 100 + c AS k, count(*) AS c ORDER BY n.Ab * 100 + c DESC
+-CHECK_ORDER
+---- 2
+202|1
+101|1
