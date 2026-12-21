@@ -1,6 +1,5 @@
 #pragma once
 
-#include "common/data_chunk/data_chunk_state.h"
 #include "main/query_result.h"
 #include "printer.h"
 
@@ -26,9 +25,6 @@ private:
     virtual std::string printFooter() const = 0;
     virtual std::string printDelim() const = 0;
     std::string printBody(QueryResult& queryResult, storage::MemoryManager& mm) const;
-
-private:
-    std::shared_ptr<common::DataChunkState> resultVectorState;
 };
 
 class ArrayJsonPrinter : public JsonPrinter {

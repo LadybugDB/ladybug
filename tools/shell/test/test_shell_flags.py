@@ -1,3 +1,4 @@
+import json
 import os
 
 import pytest
@@ -502,6 +503,59 @@ def test_mode(temp_db, flag) -> None:
     )
     result = test.run()
     result.check_stderr("Error: cannot parse output mode: invalid")
+
+
+def json_mode_rows(temp_db, mode, query):
+    result = (
+        ShellTest()
+        .add_argument(temp_db)
+        .add_argument("--no_progress_bar")
+        .add_argument("-m")
+        .add_argument(mode)
+        .statement(query)
+        .run()
+    )
+    assert result.status_code == 0
+    if mode == "json":
+        return json.loads(result.stdout)
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+
+@pytest.mark.parametrize("mode", ["json", "jsonlines"])
+def test_json_mode_factorized_result(temp_db, mode) -> None:
+    setup = (
+        ShellTest()
+        .add_argument(temp_db)
+        .query(
+            "CREATE NODE TABLE A(id INT64 PRIMARY KEY);",
+            "CREATE REL TABLE S(FROM A TO A);",
+            "CREATE (:A {id: 1}), (:A {id: 2}), (:A {id: 3});",
+            "MATCH (s:A), (t:A) WHERE s.id <= t.id CREATE (s)-[:S]->(t);",
+        )
+    )
+    result = setup.run()
+    assert result.status_code == 0
+    assert "Error" not in result.stdout + result.stderr
+    expected = [(1, 1), (1, 2), (1, 3), (2, 2), (2, 3), (3, 3)]
+
+    # The source column holds one value per group of target rows.
+    rows = json_mode_rows(
+        temp_db, mode, "MATCH (a:A)-[:S]->(c) RETURN a.id AS src, c.id AS dst;"
+    )
+    assert sorted((row["src"], row["dst"]) for row in rows) == expected
+    rows = json_mode_rows(
+        temp_db, mode, "MATCH (a:A)-[:S]->(c) RETURN c.id AS dst, a.id AS src;"
+    )
+    assert sorted((row["src"], row["dst"]) for row in rows) == expected
+    rows = json_mode_rows(temp_db, mode, "MATCH (a:A)-[:S]->(c) RETURN a, c.id AS dst;")
+    assert sorted((row["a"]["id"], row["dst"]) for row in rows) == expected
+
+    # Two unflat groups combine as a cross product.
+    rows = json_mode_rows(
+        temp_db, mode, "UNWIND [1, 2] AS x UNWIND [10, 20, 30] AS y RETURN x, y;"
+    )
+    expected = [(x, y) for x in (1, 2) for y in (10, 20, 30)]
+    assert sorted((row["x"], row["y"]) for row in rows) == expected
 
 
 @pytest.mark.parametrize(
