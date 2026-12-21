@@ -1914,6 +1914,11 @@ std::shared_ptr<LogicalOperator> CountRelTableOptimizer::tryRewriteSortedOffsetC
         return op;
     }
     auto& extend = current->constCast<LogicalExtend>();
+    // The degree counts rows, so the count must not skip NULLs: count(*) or a count of the
+    // neighbour.
+    if (!isCountNbr(op.get(), *extend.getNbrNode())) {
+        return op;
+    }
     auto boundNode = extend.getBoundNode();
     if (boundNode->getNumEntries() != 1 || extend.getDirection() == ExtendDirection::BOTH ||
         !extend.getProperties().empty()) {

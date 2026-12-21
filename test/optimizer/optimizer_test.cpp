@@ -1693,6 +1693,19 @@ TEST_F(OptimizerTest, CountRelTableOptimizer) {
         "MATCH (a:opt_degree_user)-[:opt_degree_follows]->(b) WHERE a.id = 99 RETURN count(*);");
     ASSERT_TRUE(resultSortedOffsetMissing->isSuccess());
     ASSERT_EQ(resultSortedOffsetMissing->getNext()->getValue(0)->getValue<int64_t>(), 0);
+    // The degree counts rows: a count of the neighbour is one (a guard that also holds without
+    // the check), a count that skips NULLs is not.
+    auto qSortedOffsetNbr =
+        "MATCH (a:opt_degree_user)-[:opt_degree_follows]->(b) WHERE a.id = 0 RETURN count(b);";
+    ASSERT_TRUE(hasOperatorType(getRoot(qSortedOffsetNbr)->getLastOperator().get(),
+        planner::LogicalOperatorType::REL_DEGREE_TABLE));
+    auto qSortedOffsetNullable = "MATCH (a:opt_degree_user)-[:opt_degree_follows]->(b) WHERE "
+                                 "a.id = 0 RETURN count(CASE WHEN a.id > 3 THEN 1 END);";
+    ASSERT_FALSE(hasOperatorType(getRoot(qSortedOffsetNullable)->getLastOperator().get(),
+        planner::LogicalOperatorType::REL_DEGREE_TABLE));
+    auto resultSortedOffsetNullable = conn->query(qSortedOffsetNullable);
+    ASSERT_TRUE(resultSortedOffsetNullable->isSuccess());
+    ASSERT_EQ(resultSortedOffsetNullable->getNext()->getValue(0)->getValue<int64_t>(), 0);
 
     ASSERT_TRUE(conn->query("CREATE NODE TABLE opt_sorted_user(id INT64, kind INT64, "
                             "PRIMARY KEY(id));")
