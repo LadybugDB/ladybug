@@ -156,9 +156,69 @@ b|False|A
 ---- 2
 b|False|A
 a|True|A
-# A quote inside a backtick-quoted name does not start a string literal.
+# A backtick-quoted name is the name, whatever it contains.
 -STATEMENT UNWIND [1, 1, 1, 2] AS c WITH c AS `a'b`, c RETURN -`a'b` - c AS k, count(*) AS c ORDER BY -`a'b` - C
 -CHECK_ORDER
 ---- 2
 -4|1
 -2|3
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN c + 1 AS k, count(*) AS c ORDER BY `c` + 1
+-CHECK_ORDER
+---- 2
+2|2
+3|1
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN `c` + 1 AS k, count(*) AS c ORDER BY c + 1
+-CHECK_ORDER
+---- 2
+2|2
+3|1
+# Keys and items are compared as trees, so a key that only reads like an item is not that item.
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN (c + 1) * 2 AS k, count(*) AS c ORDER BY c + (1 * 2)
+-CHECK_ORDER
+---- 2
+6|1
+4|2
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN (-c) + 1 AS k, count(*) AS c ORDER BY -(c + 1)
+-CHECK_ORDER
+---- 2
+0|2
+-1|1
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN CASE WHEN c = 1 THEN 10 ELSE 0 END AS k, count(*) AS c ORDER BY CASE WHEN c = 1 THEN 10 ELSE 0 END
+-CHECK_ORDER
+---- 2
+0|1
+10|2
+# Doubles are compared exactly, so the key c + 1.0 is not the item c + 1.0000001.
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN c + 1.0000001 AS k, count(*) AS c ORDER BY c + 1.0
+-CHECK_ORDER
+---- 2
+3.000000|1
+2.000000|2
+# Variable names ignore the case of ASCII letters only, as the scope does, so CAFÉ is not café.
+-STATEMENT UNWIND [1, 1, 2] AS café RETURN café + 1 AS k, count(*) AS café ORDER BY CAFÉ + 1
+---- error
+Binder exception: Variable CAFÉ is not in scope.
+# Struct field names keep their case, which shows in the string form.
+-STATEMENT UNWIND [1, 1, 2] AS c RETURN CAST({Ab: c} AS STRING) AS k, count(*) AS c ORDER BY CAST({ab: c} AS STRING)
+-CHECK_ORDER
+---- 2
+{Ab: 2}|1
+{Ab: 1}|2
+
+-CASE OrderByWholeKeyPropertyNameCase
+-SKIP_FSM_LEAK_CHECK
+# Guard: an ANY graph reads a property by its exact name, so n.AB is not n.Ab and the key is not the
+# item.
+-STATEMENT CREATE GRAPH g ANY
+---- ok
+-STATEMENT USE GRAPH g
+---- ok
+-STATEMENT CREATE (:U {Ab: 1, v: 1}), (:U {Ab: 2, v: 2})
+---- ok
+-STATEMENT MATCH (n:U) RETURN n.Ab, n.AB
+---- 2
+1|
+2|
+-STATEMENT MATCH (n:U) WITH n, n.v AS c RETURN n.Ab + c AS k, count(*) AS c ORDER BY n.AB + c
+---- error
+Binder exception: Variable n is not in scope.

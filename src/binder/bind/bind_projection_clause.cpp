@@ -1,5 +1,5 @@
 #include <algorithm>
-#include <cctype>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 
@@ -12,7 +12,11 @@
 #include "binder/query/return_with_clause/bound_return_clause.h"
 #include "binder/query/return_with_clause/bound_with_clause.h"
 #include "common/exception/binder.h"
+#include "parser/expression/parsed_case_expression.h"
 #include "parser/expression/parsed_expression_visitor.h"
+#include "parser/expression/parsed_function_expression.h"
+#include "parser/expression/parsed_literal_expression.h"
+#include "parser/expression/parsed_parameter_expression.h"
 #include "parser/expression/parsed_property_expression.h"
 #include "parser/expression/parsed_variable_expression.h"
 #include "parser/query/return_with_clause/with_clause.h"
@@ -274,62 +278,129 @@ public:
 
 } // namespace
 
-static char toLower(char c) {
-    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+static void appendKeyPart(std::string& key, const std::string& part) {
+    key += std::to_string(part.size()) + ":" + part;
 }
 
-static bool isWordChar(char c) {
-    auto byte = static_cast<unsigned char>(c);
-    return std::isalnum(byte) || c == '_' || byte >= 0x80;
+// Variable names ignore the case of ASCII letters only, as the scope does. Property and struct
+// field names are kept as written: an ANY graph reads a property by its exact name, and a struct
+// literal's field names show in its string form and count in struct equality.
+static void appendVariableKeyPart(std::string& key, std::string name) {
+    for (auto& c : name) {
+        c = static_cast<char>(StringUtils::asciiToLowerCaseMap[static_cast<uint8_t>(c)]);
+    }
+    appendKeyPart(key, name);
 }
 
-// Raw names keep the source text of some subexpressions, such as comparisons, so whole keys are
-// compared in a canonical form: names (backtick-quoted ones too) in lower case, since names are
-// case-insensitive, and whitespace kept only where it separates two words. String literals are
-// kept as written.
-static std::string wholeKeyText(const std::string& text) {
-    std::string result;
-    char quote = 0;
-    for (auto i = 0u; i < text.size(); ++i) {
-        auto c = text[i];
-        if (quote == '\'' || quote == '"') {
-            result += c;
-            if (c == '\\' && i + 1 < text.size()) {
-                result += text[++i];
-            } else if (c == quote) {
-                quote = 0;
+// Value::toString rounds doubles to six decimal places; std::format writes the shortest text that
+// reads back as the same double.
+static std::string literalKeyPart(const Value& value) {
+    if (!value.isNull() && value.getDataType().getLogicalTypeID() == LogicalTypeID::DOUBLE) {
+        return std::format("{}", value.getValue<double>());
+    }
+    return value.toString();
+}
+
+static std::optional<std::string> wholeKey(const ParsedExpression& expr);
+
+// A missing part, such as a CASE without ELSE, is written as "-".
+static bool appendChildKey(std::string& key, const ParsedExpression* child) {
+    if (child == nullptr) {
+        key += "-";
+        return true;
+    }
+    auto childKey = wholeKey(*child);
+    if (childKey) {
+        key += *childKey;
+    }
+    return childKey.has_value();
+}
+
+// The parsed tree in a canonical form, so that a whole key matches an item however either is
+// spaced, parenthesized or quoted. Expressions it does not cover, such as subqueries and lambdas,
+// get no key and match nothing.
+static std::optional<std::string> wholeKey(const ParsedExpression& expr) {
+    auto type = expr.getExpressionType();
+    std::string key = std::to_string(static_cast<uint8_t>(type)) + "(";
+    switch (type) {
+    case ExpressionType::FUNCTION: {
+        auto& function = expr.constCast<ParsedFunctionExpression>();
+        appendKeyPart(key, function.getNormalizedFunctionName());
+        key += function.getIsDistinct() ? "d" : "";
+        for (auto& argument : function.getOptionalArguments()) {
+            appendKeyPart(key, argument);
+        }
+    } break;
+    case ExpressionType::LITERAL: {
+        auto value = expr.constCast<ParsedLiteralExpression>().getValue();
+        if (LogicalTypeUtils::isNested(value.getDataType())) {
+            return std::nullopt;
+        }
+        appendKeyPart(key, value.getDataType().toString());
+        appendKeyPart(key, literalKeyPart(value));
+    } break;
+    case ExpressionType::VARIABLE: {
+        appendVariableKeyPart(key, expr.constCast<ParsedVariableExpression>().getVariableName());
+    } break;
+    case ExpressionType::PROPERTY: {
+        appendKeyPart(key, expr.constCast<ParsedPropertyExpression>().getPropertyName());
+    } break;
+    case ExpressionType::PARAMETER: {
+        appendKeyPart(key, expr.constCast<ParsedParameterExpression>().getParameterName());
+    } break;
+    case ExpressionType::CASE_ELSE: {
+        auto& caseExpr = expr.constCast<ParsedCaseExpression>();
+        if (!appendChildKey(key, caseExpr.getCaseExpression())) {
+            return std::nullopt;
+        }
+        for (auto i = 0u; i < caseExpr.getNumCaseAlternative(); ++i) {
+            auto* alternative = caseExpr.getCaseAlternative(i);
+            if (!appendChildKey(key, alternative->whenExpression.get()) ||
+                !appendChildKey(key, alternative->thenExpression.get())) {
+                return std::nullopt;
             }
-        } else if (quote == '`') {
-            result += toLower(c);
-            if (c == '`') {
-                quote = 0;
-            }
-        } else if (c == '\'' || c == '"' || c == '`') {
-            quote = c;
-            result += c;
-        } else if (std::isspace(static_cast<unsigned char>(c))) {
-            auto next = i + 1;
-            while (next < text.size() && std::isspace(static_cast<unsigned char>(text[next]))) {
-                ++next;
-            }
-            if (!result.empty() && next < text.size() && isWordChar(result.back()) &&
-                isWordChar(text[next])) {
-                result += ' ';
-            }
-            i = next - 1;
-        } else {
-            result += toLower(c);
+        }
+        if (!appendChildKey(key, caseExpr.getElseExpression())) {
+            return std::nullopt;
+        }
+    } break;
+    case ExpressionType::OR:
+    case ExpressionType::XOR:
+    case ExpressionType::AND:
+    case ExpressionType::NOT:
+    case ExpressionType::EQUALS:
+    case ExpressionType::NOT_EQUALS:
+    case ExpressionType::GREATER_THAN:
+    case ExpressionType::GREATER_THAN_EQUALS:
+    case ExpressionType::LESS_THAN:
+    case ExpressionType::LESS_THAN_EQUALS:
+    case ExpressionType::IS_NULL:
+    case ExpressionType::IS_NOT_NULL:
+        break;
+    case ExpressionType::STAR:
+    case ExpressionType::PATH:
+    case ExpressionType::PATTERN:
+    case ExpressionType::AGGREGATE_FUNCTION:
+    case ExpressionType::SUBQUERY:
+    case ExpressionType::GRAPH:
+    case ExpressionType::LAMBDA:
+    case ExpressionType::INVALID:
+        return std::nullopt;
+    }
+    for (auto i = 0u; i < expr.getNumChildren(); ++i) {
+        if (!appendChildKey(key, expr.getChild(i))) {
+            return std::nullopt;
         }
     }
-    return result;
+    return key + ")";
 }
 
 // After aggregation or DISTINCT, ORDER BY sees only the projected items: under their aliases, or
 // their texts when unaliased (items expanded from * or a.* under their names). An aliased item is
 // also reachable by its text (RETURN count(*) AS c ORDER BY count(*)). Aliases take precedence over
-// texts. A text that reads a name this projection re-aliases names its item only as a whole key,
-// so it is returned instead of put in scope: after RETURN c + 1 AS k, count(*) AS c, the key c + 1
-// is k, while c in the key 0 - (c + 1) is count(*).
+// texts. An item that reads a name this projection re-aliases is reachable only as a whole key with
+// the same tree (wholeKey), so it is returned instead of put in scope: after
+// RETURN c + 1 AS k, count(*) AS c, the key c + 1 is k, while c in the key 0 - (c + 1) is count(*).
 std::unordered_map<std::string, std::shared_ptr<Expression>> Binder::addOrderByNamesToScope(
     const BoundProjectionList& projectionList) {
     auto& [exprs, aliases, parsedItems] = projectionList;
@@ -355,7 +426,9 @@ std::unordered_map<std::string, std::shared_ptr<Expression>> Binder::addOrderByN
         collector.visit(parsed);
         if (std::ranges::any_of(collector.names,
                 [&](const std::string& name) { return projectionAliases.contains(name); })) {
-            itemsByWholeKey.insert({wholeKeyText(parsed->toString()), exprs[i]});
+            if (auto key = wholeKey(*parsed)) {
+                itemsByWholeKey.insert({*key, exprs[i]});
+            }
             continue;
         }
         addToScope(parsed->toString(), exprs[i]);
@@ -470,7 +543,8 @@ expression_vector Binder::bindOrderByExpressions(
     const std::unordered_map<std::string, std::shared_ptr<Expression>>& itemsByWholeKey) {
     expression_vector exprs;
     for (auto& parsedExpr : parsedExprs) {
-        auto item = itemsByWholeKey.find(wholeKeyText(parsedExpr->toString()));
+        auto key = wholeKey(*parsedExpr);
+        auto item = key ? itemsByWholeKey.find(*key) : itemsByWholeKey.end();
         auto expr = item != itemsByWholeKey.end() ? item->second :
                                                     expressionBinder.bindExpression(*parsedExpr);
         if (!isOrderByKeyTypeSupported(expr->dataType)) {
