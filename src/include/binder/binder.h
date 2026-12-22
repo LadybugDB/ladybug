@@ -282,7 +282,8 @@ public:
         const BoundProjectionList& projectionList);
 
     expression_vector bindOrderByExpressions(
-        const std::vector<std::unique_ptr<parser::ParsedExpression>>& parsedExprs);
+        const std::vector<std::unique_ptr<parser::ParsedExpression>>& parsedExprs,
+        const std::unordered_map<std::string, std::shared_ptr<Expression>>& itemsByWholeKey = {});
     std::shared_ptr<Expression> bindSkipLimitExpression(const parser::ParsedExpression& expression);
 
     /*** bind graph pattern ***/
@@ -346,7 +347,8 @@ public:
     static bool reservedInPropertyLookup(const std::string& name);
 
     void addToScope(const std::vector<std::string>& names, const expression_vector& exprs);
-    void addOrderByNamesToScope(const BoundProjectionList& projectionList);
+    std::unordered_map<std::string, std::shared_ptr<Expression>> addOrderByNamesToScope(
+        const BoundProjectionList& projectionList);
     LBUG_API void addToScope(const std::string& name, std::shared_ptr<Expression> expr);
     BinderScope saveScope() const;
     void restoreScope(BinderScope prevScope);
