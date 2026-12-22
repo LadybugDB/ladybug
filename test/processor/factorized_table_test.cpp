@@ -198,8 +198,9 @@ TEST(FactorizedTableTest, VectorizedAppendScanAndLookupAcrossBlocks) {
             } else {
                 c0.setValue<int8_t>(pos, static_cast<int8_t>(r % 127));
                 c3.setValue<int64_t>(pos, static_cast<int64_t>(r * 13));
-                const std::string s = (r % 3 == 0) ? ("s_" + std::to_string(r)) :
-                                                     ("long_string_payload_value_" + std::to_string(r));
+                const std::string s = (r % 3 == 0) ?
+                                          ("s_" + std::to_string(r)) :
+                                          ("long_string_payload_value_" + std::to_string(r));
                 StringVector::addString(&c5, pos, s);
             }
             c1.setValue<int16_t>(pos, static_cast<int16_t>(r % 1000));
@@ -247,9 +248,9 @@ TEST(FactorizedTableTest, VectorizedAppendScanAndLookupAcrossBlocks) {
             ASSERT_FALSE(o0.isNull(i)) << r;
             ASSERT_EQ(o0.getValue<int8_t>(i), static_cast<int8_t>(r % 127));
             ASSERT_EQ(o3.getValue<int64_t>(i), static_cast<int64_t>(r * 13));
-            const std::string expected =
-                (r % 3 == 0) ? ("s_" + std::to_string(r)) :
-                               ("long_string_payload_value_" + std::to_string(r));
+            const std::string expected = (r % 3 == 0) ?
+                                             ("s_" + std::to_string(r)) :
+                                             ("long_string_payload_value_" + std::to_string(r));
             ASSERT_EQ(o5.getValue<string_t>(i).getAsString(), expected);
         }
         ASSERT_EQ(o1.getValue<int16_t>(i), static_cast<int16_t>(r % 1000));
@@ -282,9 +283,9 @@ TEST(FactorizedTableTest, VectorizedAppendScanAndLookupAcrossBlocks) {
         if (r % 11 == 0) {
             ASSERT_TRUE(o5.isNull(i));
         } else {
-            const std::string expected =
-                (r % 3 == 0) ? ("s_" + std::to_string(r)) :
-                               ("long_string_payload_value_" + std::to_string(r));
+            const std::string expected = (r % 3 == 0) ?
+                                             ("s_" + std::to_string(r)) :
+                                             ("long_string_payload_value_" + std::to_string(r));
             ASSERT_EQ(o5.getValue<string_t>(i).getAsString(), expected);
         }
     }
@@ -298,7 +299,7 @@ TEST(FactorizedTableTest, VectorizedUnflatColumnAppendAndRead) {
     auto* mm = storage::MemoryManager::Get(*conn.getClientContext());
 
     FactorizedTableSchema schema;
-    schema.appendColumn(ColumnSchema(false, 0, sizeof(int64_t)));  // flat key
+    schema.appendColumn(ColumnSchema(false, 0, sizeof(int64_t)));         // flat key
     schema.appendColumn(ColumnSchema(true, 1, sizeof(overflow_value_t))); // unflat int64
     schema.appendColumn(ColumnSchema(true, 1, sizeof(overflow_value_t))); // unflat string
 
@@ -341,6 +342,68 @@ TEST(FactorizedTableTest, VectorizedUnflatColumnAppendAndRead) {
         } else {
             const std::string expected = (i % 2 == 0) ? ("u_" + std::to_string(i)) :
                                                         ("unflat_long_string_" + std::to_string(i));
+            ASSERT_EQ(oStr.getValue<string_t>(i).getAsString(), expected);
+        }
+    }
+
+    // Filtered read of the unflat columns via lookup(vectors, selVector, colIdxes, tuplePtr).
+    SelectionVector readSel(DEFAULT_VECTOR_CAPACITY);
+    readSel.setToFiltered(32);
+    for (sel_t i = 0; i < 32; i++) {
+        readSel[i] = static_cast<sel_t>(i * 3 + 1);
+    }
+    std::vector<uint32_t> allCols = {0, 1, 2};
+    table.lookup(outVecs, &readSel, allCols, table.getTuple(0));
+    ASSERT_EQ(oKey.getValue<int64_t>(0), 42);
+    ASSERT_EQ(outUnflatState->getSelVector().getSelSize(), 32u);
+    for (sel_t i = 0; i < 32; i++) {
+        const sel_t orig = readSel[i];
+        ASSERT_EQ(oInt.getValue<int64_t>(i), orig * 10);
+        if (orig % 7 == 0) {
+            ASSERT_TRUE(oStr.isNull(i));
+        } else {
+            const std::string expected = (orig % 2 == 0) ?
+                                             ("u_" + std::to_string(orig)) :
+                                             ("unflat_long_string_" + std::to_string(orig));
+            ASSERT_EQ(oStr.getValue<string_t>(i).getAsString(), expected);
+        }
+    }
+
+    // Filtered append into unflat columns (both non-null fixed-width and nullable strings).
+    auto filteredState = std::make_shared<DataChunkState>(DEFAULT_VECTOR_CAPACITY);
+    filteredState->getSelVectorUnsafe().setToFiltered(40);
+    for (sel_t i = 0; i < 40; i++) {
+        filteredState->getSelVectorUnsafe()[i] = static_cast<sel_t>(i * 2 + 1);
+    }
+    ValueVector fIntVec(LogicalType::INT64(), mm, filteredState);
+    ValueVector fStrVec(LogicalType::STRING(), mm, filteredState);
+    kVec.setValue<int64_t>(0, 99);
+    for (sel_t i = 0; i < 40; i++) {
+        const sel_t pos = filteredState->getSelVector()[i];
+        fIntVec.setValue<int64_t>(pos, pos * 5);
+        if (i % 5 == 0) {
+            fStrVec.setNull(pos, true);
+        } else {
+            const std::string s = (i % 2 == 0) ? ("f_" + std::to_string(pos)) :
+                                                 ("filtered_unflat_long_" + std::to_string(pos));
+            StringVector::addString(&fStrVec, pos, s);
+        }
+    }
+    table.append({&kVec, &fIntVec, &fStrVec});
+    ASSERT_EQ(table.getNumTuples(), 2u);
+
+    table.scan(outVecs, 1, 1);
+    ASSERT_EQ(oKey.getValue<int64_t>(0), 99);
+    ASSERT_EQ(outUnflatState->getSelVector().getSelSize(), 40u);
+    for (sel_t i = 0; i < 40; i++) {
+        const sel_t pos = static_cast<sel_t>(i * 2 + 1);
+        ASSERT_EQ(oInt.getValue<int64_t>(i), pos * 5);
+        if (i % 5 == 0) {
+            ASSERT_TRUE(oStr.isNull(i));
+        } else {
+            const std::string expected = (i % 2 == 0) ?
+                                             ("f_" + std::to_string(pos)) :
+                                             ("filtered_unflat_long_" + std::to_string(pos));
             ASSERT_EQ(oStr.getValue<string_t>(i).getAsString(), expected);
         }
     }

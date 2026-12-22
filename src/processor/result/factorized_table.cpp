@@ -237,9 +237,9 @@ void FactorizedTable::allocateFlatTupleBlocks(uint64_t numTuplesToAppend, Callba
 void FactorizedTable::append(const std::vector<ValueVector*>& vectors) {
     const auto numTuplesToAppend = computeNumTuplesToAppend(vectors);
     constexpr size_t STACK_APPEND_CAPACITY = 4;
-    std::array<BlockAppendingInfo, STACK_APPEND_CAPACITY> stackInfos{
+    std::array<BlockAppendingInfo, STACK_APPEND_CAPACITY> stackInfos{BlockAppendingInfo{nullptr, 0},
         BlockAppendingInfo{nullptr, 0}, BlockAppendingInfo{nullptr, 0},
-        BlockAppendingInfo{nullptr, 0}, BlockAppendingInfo{nullptr, 0}};
+        BlockAppendingInfo{nullptr, 0}};
     std::vector<BlockAppendingInfo> heapInfos;
     size_t numAppendInfos = 0;
     allocateFlatTupleBlocks(numTuplesToAppend, [&](const BlockAppendingInfo& info) {
@@ -645,12 +645,6 @@ void FactorizedTable::clear() {
     inMemOverflowBuffer->resetBuffer();
 }
 
-void FactorizedTable::setOverflowColNull(uint8_t* nullBuffer, ft_col_idx_t colIdx,
-    ft_tuple_idx_t tupleIdx) {
-    NullBuffer::setNull(nullBuffer, tupleIdx);
-    tableSchema.setMayContainsNullsToTrue(colIdx);
-}
-
 // TODO(Guodong): change this function to not use dataChunkPos in ColumnSchema.
 uint64_t FactorizedTable::computeNumTuplesToAppend(
     const std::vector<ValueVector*>& vectorsToAppend) const {
@@ -825,8 +819,8 @@ void FactorizedTable::copyUnflatVectorToFlatColumn(const ValueVector& vector,
                             dstTuple[nullByteOffset] |= nullBitMask;
                             anyNull = true;
                         } else {
-                            memcpy(dstTuple + colOffset,
-                                srcData + static_cast<size_t>(pos) * SIZE, SIZE);
+                            memcpy(dstTuple + colOffset, srcData + static_cast<size_t>(pos) * SIZE,
+                                SIZE);
                         }
                         dstTuple += numBytesPerTuple;
                     }
