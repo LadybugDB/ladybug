@@ -44,5 +44,10 @@ public:
     void rewrite(planner::LogicalPlan* plan);
 };
 
+// True if `op` or a descendant writes data or evaluates a volatile expression
+// (ExpressionVisitor::isVolatile: nextval, setseed, random(), ...), so running it on fewer rows is
+// observable.
+bool subtreeHasVolatileEffects(const planner::LogicalOperator& op);
+
 } // namespace optimizer
 } // namespace lbug

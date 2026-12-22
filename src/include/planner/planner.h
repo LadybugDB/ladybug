@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "binder/bound_statement.h"
 #include "binder/query/query_graph.h"
 #include "common/enums/accumulate_type.h"
@@ -47,6 +49,9 @@ struct QueryGraphPlanningInfo {
     cardinality_t corrExprsCard = 0;
     // Join hint info.
     std::shared_ptr<binder::BoundJoinHintNode> hint = nullptr;
+    // Only whether there is a match matters, so CountExistenceOptimizer can stop reading at the
+    // first one.
+    bool firstMatchOnly = false;
 
     bool containsCorrExpr(const binder::Expression& expr) const;
 };
@@ -207,7 +212,8 @@ public:
 
     // Plan read.
     void planReadingClause(const binder::BoundReadingClause& readingClause, LogicalPlan& plan);
-    void planMatchClause(const binder::BoundReadingClause& readingClause, LogicalPlan& plan);
+    void planMatchClause(const binder::BoundReadingClause& readingClause, LogicalPlan& plan,
+        bool firstMatchOnly = false);
     void planUnwindClause(const binder::BoundReadingClause& readingClause, LogicalPlan& plan);
     void planTableFunctionCall(const binder::BoundReadingClause& readingClause, LogicalPlan& plan);
 
@@ -280,6 +286,14 @@ public:
         const QueryGraphPlanningInfo& info);
     LogicalPlan planQueryGraph(const binder::QueryGraph& queryGraph,
         const QueryGraphPlanningInfo& info);
+
+    // Plan a query graph as a single pipeline, which an existence check can stop at its first
+    // match. flatCost is set only when a plan is returned: its estimated cost for a full read,
+    // scaled up when the start scan has fewer morsels than threads.
+    std::optional<LogicalPlan> planFirstMatchPipeline(const binder::QueryGraph& queryGraph,
+        double& flatCost);
+    std::optional<LogicalPlan> planFirstMatchPipelineFrom(const binder::QueryGraph& queryGraph,
+        uint32_t startNodePos, double& flatCost);
 
     // Plan node/rel table scan
     void planBaseTableScans(const QueryGraphPlanningInfo& info);

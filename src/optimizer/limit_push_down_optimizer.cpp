@@ -30,9 +30,8 @@ std::shared_ptr<Expression> createLiteralLimitExpr(offset_t cap) {
         "_pushed_limit_" + std::to_string(cap));
 }
 
-// Wrap `child` in MULTIPLICITY_REDUCER -> LIMIT(cap), preserving the planner invariant that
-// every LogicalLimit sits on a LogicalMultiplicityReducer (relied on by TopKOptimizer and
-// FactorizationRewriter). Skips wrapping if `child` is already an equivalent or tighter LIMIT.
+} // namespace
+
 std::shared_ptr<LogicalOperator> wrapWithLimitCap(std::shared_ptr<LogicalOperator> child,
     offset_t cap) {
     if (child->getOperatorType() == LogicalOperatorType::LIMIT) {
@@ -53,8 +52,6 @@ std::shared_ptr<LogicalOperator> wrapWithLimitCap(std::shared_ptr<LogicalOperato
     limitOp->setCardinality(std::min<cardinality_t>(childCard, cap));
     return limitOp;
 }
-
-} // namespace
 
 void LimitPushDownOptimizer::rewrite(LogicalPlan* plan) {
     visitOperator(plan->getLastOperator().get(), LimitDemand{});

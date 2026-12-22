@@ -1693,6 +1693,19 @@ TEST_F(OptimizerTest, CountRelTableOptimizer) {
         "MATCH (a:opt_degree_user)-[:opt_degree_follows]->(b) WHERE a.id = 99 RETURN count(*);");
     ASSERT_TRUE(resultSortedOffsetMissing->isSuccess());
     ASSERT_EQ(resultSortedOffsetMissing->getNext()->getValue(0)->getValue<int64_t>(), 0);
+    // The degree counts rows: a count of the neighbour is one (a guard that also holds without
+    // the check), a count that skips NULLs is not.
+    auto qSortedOffsetNbr =
+        "MATCH (a:opt_degree_user)-[:opt_degree_follows]->(b) WHERE a.id = 0 RETURN count(b);";
+    ASSERT_TRUE(hasOperatorType(getRoot(qSortedOffsetNbr)->getLastOperator().get(),
+        planner::LogicalOperatorType::REL_DEGREE_TABLE));
+    auto qSortedOffsetNullable = "MATCH (a:opt_degree_user)-[:opt_degree_follows]->(b) WHERE "
+                                 "a.id = 0 RETURN count(CASE WHEN a.id > 3 THEN 1 END);";
+    ASSERT_FALSE(hasOperatorType(getRoot(qSortedOffsetNullable)->getLastOperator().get(),
+        planner::LogicalOperatorType::REL_DEGREE_TABLE));
+    auto resultSortedOffsetNullable = conn->query(qSortedOffsetNullable);
+    ASSERT_TRUE(resultSortedOffsetNullable->isSuccess());
+    ASSERT_EQ(resultSortedOffsetNullable->getNext()->getValue(0)->getValue<int64_t>(), 0);
 
     ASSERT_TRUE(conn->query("CREATE NODE TABLE opt_sorted_user(id INT64, kind INT64, "
                             "PRIMARY KEY(id));")
@@ -1927,6 +1940,55 @@ TEST_F(OptimizerTest, CountExtendChainWithParameterIndexScan) {
         conn->execute(prepared.get(), std::make_pair(std::string("name"), std::string("n1")));
     ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
     ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 1);
+}
+
+TEST_F(OptimizerTest, CountExtendChainStartsWhereStoredDirectionAllows) {
+    for (auto query : {"CREATE NODE TABLE dir_a(id INT64 PRIMARY KEY);",
+             "CREATE REL TABLE dir_k(FROM dir_a TO dir_a);",
+             "CREATE REL TABLE dir_kf(FROM dir_a TO dir_a) WITH (storage_direction = 'fwd');",
+             "UNWIND range(1, 4) AS i CREATE (:dir_a {id: i});",
+             "MATCH (a:dir_a), (b:dir_a) WHERE a.id = 1 AND b.id IN [2, 3] "
+             "CREATE (a)-[:dir_k]->(b);",
+             "MATCH (a:dir_a), (b:dir_a) WHERE b.id = a.id + 1 CREATE (a)-[:dir_kf]->(b);"}) {
+        ASSERT_TRUE(conn->query(query)->isSuccess()) << query;
+    }
+    auto check = [&](const std::string& pattern, bool chain, int64_t expected) {
+        auto query = "MATCH " + pattern + " RETURN count(*);";
+        EXPECT_EQ(hasOperatorType(getRoot(query)->getLastOperator().get(),
+                      planner::LogicalOperatorType::COUNT_EXTEND_CHAIN),
+            chain)
+            << pattern;
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << pattern << ": " << result->getErrorMessage();
+        EXPECT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), expected) << pattern;
+        auto exists = conn->query("MATCH " + pattern + " RETURN count(*) > 0;");
+        ASSERT_TRUE(exists->isSuccess()) << pattern << ": " << exists->getErrorMessage();
+        EXPECT_TRUE(exists->getNext()->getValue(0)->getValue<bool>()) << pattern;
+    };
+    // dir_kf can only be scanned from its source: the first two chains can only start at a, and
+    // the third at neither end.
+    check("(a:dir_a)-[:dir_kf]->(n:dir_a)<-[:dir_k]-(c:dir_a)", true, 2);
+    check("(c:dir_a)-[:dir_k]->(n:dir_a)<-[:dir_kf]-(a:dir_a)", true, 2);
+    check("(a:dir_a)-[:dir_kf]->(n:dir_a)<-[:dir_kf]-(c:dir_a)", false, 3);
+    // On this data, existence checks plan the chain as one pipeline, whose extends reach the
+    // chain rewrite in another order than the join plan's.
+    for (auto query :
+        {"CREATE NODE TABLE dir_b(id INT64 PRIMARY KEY);",
+            "CREATE REL TABLE dir_bk(FROM dir_b TO dir_b);",
+            "CREATE REL TABLE dir_bkf(FROM dir_b TO dir_b) WITH (storage_direction = 'fwd');",
+            "UNWIND range(1, 3) AS i CREATE (:dir_b {id: i});",
+            "MATCH (a:dir_b), (b:dir_b) WHERE a.id = 1 AND b.id IN [2, 3] "
+            "CREATE (a)-[:dir_bk]->(b);",
+            "MATCH (a:dir_b), (b:dir_b) WHERE a.id = 2 AND b.id = 3 CREATE (a)-[:dir_bkf]->(b);"}) {
+        ASSERT_TRUE(conn->query(query)->isSuccess()) << query;
+    }
+    for (auto query :
+        {"MATCH (a:dir_b)-[:dir_bk]->(n:dir_b)-[:dir_bkf]->(c:dir_b) RETURN count(*) > 0;",
+            "RETURN EXISTS { MATCH (a:dir_b)-[:dir_bk]->(n:dir_b)-[:dir_bkf]->(c:dir_b) };"}) {
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << query << ": " << result->getErrorMessage();
+        EXPECT_TRUE(result->getNext()->getValue(0)->getValue<bool>()) << query;
+    }
 }
 
 // CREATE INDEX refuses icebug-disk tables, but a database created before that check can hold an
@@ -2906,6 +2968,15 @@ TEST_F(AntiEdgeChainStorageGateTest, CountPrimaryKeyKeepsIcebugDiskKey) {
     assertNonNativeEntries();
     auto plan = getRoot("MATCH (u:user)-[:follows]->(v:user) RETURN COUNT(DISTINCT v.id);");
     ASSERT_TRUE(OptimizerTest::scansNodeProperty(plan->getLastOperator().get(), "v", "id"));
+}
+
+TEST_F(AntiEdgeChainStorageGateTest, CountExistenceKeepsNullFilterOnIcebugDiskKey) {
+    createIcebugDiskTables();
+    assertNonNativeEntries();
+    auto plan = getRoot("MATCH (u:user) RETURN count(u.id) > 0;");
+    auto* filter = OptimizerTest::findFilter(plan->getLastOperator().get());
+    ASSERT_NE(filter, nullptr);
+    EXPECT_EQ(filter->getPredicate()->expressionType, common::ExpressionType::IS_NOT_NULL);
 }
 
 // Icebug-disk rows live in parquet files, not in native node groups. The planner must still see
@@ -4660,6 +4731,257 @@ TEST_F(OptimizerTest, LookupJoinDiscountsLargeFilteredOuter) {
     auto result = conn->query(query);
     ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
     ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 3000);
+}
+
+TEST_F(OptimizerTest, CountComparedWithZeroStopsAtFirstRow) {
+    auto capped = [&](const std::string& query) {
+        auto plan = getRoot(query);
+        return hasOperatorType(plan->getLastOperator().get(), planner::LogicalOperatorType::LIMIT);
+    };
+    EXPECT_TRUE(capped("MATCH (a:person)-[:knows]->(b:person) RETURN count(DISTINCT b.fName) > 0"));
+    EXPECT_TRUE(capped("MATCH (a:person) WHERE a.age > 20 RETURN count(*) = 0"));
+    EXPECT_TRUE(capped("MATCH (a:person) WHERE a.age > 20 RETURN 0 < count(*), count(*) >= 1"));
+    EXPECT_TRUE(capped("MATCH (a:person) RETURN count(*) <> 0, count(*) < 1, count(*) <= 0"));
+    EXPECT_TRUE(capped("MATCH (a:person) RETURN 1 > count(*), 0 >= count(*), 1 <= count(*)"));
+    EXPECT_TRUE(capped("RETURN EXISTS { MATCH (a:person)-[:knows]->(b:person) WHERE b.age > 20 }"));
+    EXPECT_FALSE(capped("MATCH (a:person) WHERE a.age > 20 RETURN count(*) > 1"));
+    EXPECT_FALSE(capped("MATCH (a:person) WHERE a.age > 20 RETURN count(*) >= 2"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN count(*) = 1"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN count(*) <> 1"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN count(*) <= 1"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN count(*) < 2"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN count(*) > 1.5"));
+    EXPECT_FALSE(capped("RETURN count(*) > 0"));
+    EXPECT_FALSE(capped("UNWIND range(1, 5) AS i WITH i WHERE random() >= 0 RETURN count(*) > 0"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN count(gen_random_uuid()) > 0"));
+    EXPECT_FALSE(capped("MATCH (a:person) WHERE setseed(0.1) IS NULL RETURN count(*) > 0"));
+    EXPECT_FALSE(capped("MATCH (a:person)-[:knows*1..2 (r, n | WHERE r.comments IS NOT NULL OR "
+                        "random() < 2.0)]->(b:person) RETURN count(*) > 0"));
+    // A guard that holds without the rel-predicate check: a node predicate is planned as a FILTER
+    // below the recursive extend.
+    EXPECT_FALSE(
+        capped("MATCH (a:person)-[:knows*1..2 (r, n | WHERE n.age > random())]->(b:person) RETURN "
+               "count(*) > 0"));
+    ASSERT_TRUE(conn->query("CREATE SEQUENCE exist_seq")->isSuccess());
+    const std::string volatileKey = "UNWIND range(1, 5) AS i MATCH (a:person) WHERE a.ID = i + "
+                                    "nextval('exist_seq') RETURN count(*) > 0";
+    EXPECT_TRUE(hasOperatorType(getRoot(volatileKey)->getLastOperator().get(),
+        planner::LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP));
+    EXPECT_FALSE(capped(volatileKey));
+    EXPECT_FALSE(capped("MATCH (a:person) WHERE a.age > 20 RETURN count(*) > 0, count(*)"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN count(a.age) > 0, count(a.fName) > 0"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN count(*) > 0, count(a.age) > 0"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN a.gender, count(*) > 0"));
+    EXPECT_FALSE(capped("MATCH (a:person) RETURN sum(a.age) > 0"));
+}
+
+TEST_F(OptimizerTest, CountComparedWithZeroKeepsStoredCounts) {
+    auto answeredBy = [&](const std::string& query, planner::LogicalOperatorType type) {
+        auto plan = getRoot(query);
+        auto* root = plan->getLastOperator().get();
+        return hasOperatorType(root, type) &&
+               !hasOperatorType(root, planner::LogicalOperatorType::LIMIT);
+    };
+    EXPECT_TRUE(answeredBy("MATCH (a:person)-[:knows]->(b:person) WHERE true RETURN count(*) > 0",
+        planner::LogicalOperatorType::COUNT_REL_TABLE));
+    // The degree table needs the primary-key scan that filter push-down makes. The CSR declaration
+    // states that each key is its node's offset.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE exist_user(id INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:exist_user {id: 0}), (:exist_user {id: 1});")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE REL TABLE exist_follows(FROM exist_user TO exist_user);")->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (a:exist_user), (b:exist_user) WHERE a.id = 0 AND b.id = 1 "
+                            "CREATE (a)-[:exist_follows]->(b);")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("ALTER TABLE exist_user SET SORTED BY (id ASC) CSR;")->isSuccess());
+    for (auto [id, expected] : {std::pair{0, true}, std::pair{1, false}}) {
+        auto query = std::format(
+            "MATCH (a:exist_user)-[:exist_follows]->(b) WHERE a.id = {} RETURN count(*) > 0", id);
+        EXPECT_TRUE(answeredBy(query, planner::LogicalOperatorType::REL_DEGREE_TABLE)) << query;
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(result->getNext()->getValue(0)->getValue<bool>(), expected) << query;
+    }
+    // count(NULL) counts nothing, so the stored degree must not answer it.
+    auto countNull = conn->query(
+        "MATCH (a:exist_user)-[:exist_follows]->(b) WHERE a.id = 0 RETURN count(NULL) > 0");
+    ASSERT_TRUE(countNull->isSuccess()) << countNull->getErrorMessage();
+    EXPECT_FALSE(countNull->getNext()->getValue(0)->getValue<bool>());
+}
+
+TEST_F(OptimizerTest, CountComparedWithZeroReexecutesPreparedPlan) {
+    auto check = [&](const std::string& query, std::vector<std::pair<int64_t, bool>> cases) {
+        auto prepared = conn->prepare(query);
+        ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+        for (auto [k, expected] : cases) {
+            auto result = conn->execute(prepared.get(), std::make_pair(std::string("k"), k));
+            ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+            EXPECT_EQ(result->getNext()->getValue(0)->getValue<bool>(), expected)
+                << query << ", k = " << k;
+        }
+    };
+    check("MATCH (a:person) WHERE a.age > $k RETURN count(*) > 0",
+        {{0, true}, {1000, false}, {0, true}});
+    // Compared with a parameter, the count is not capped: the next execution may need it all.
+    check("MATCH (a:person) RETURN count(*) > $k", {{0, true}, {5, true}, {100, false}, {7, true}});
+}
+
+TEST_F(OptimizerTest, CountComparedWithZeroKeepsRandomDraws) {
+    auto nextDrawAfter = [&](const std::string& query) {
+        EXPECT_TRUE(conn->query("RETURN setseed(0.25)")->isSuccess());
+        EXPECT_TRUE(conn->query(query)->isSuccess()) << query;
+        return conn->query("RETURN random()")->getNext()->getValue(0)->getValue<double>();
+    };
+    EXPECT_EQ(nextDrawAfter(
+                  "UNWIND range(1, 5) AS i WITH i, random() AS r WHERE r >= 0 RETURN count(*) > 0"),
+        nextDrawAfter("UNWIND range(1, 5) AS i RETURN i, random()"));
+    ASSERT_TRUE(conn->query("CALL threads=1")->isSuccess());
+    const std::string pattern =
+        "MATCH (a:person)-[:knows*1..2 (r, n | WHERE random() < size(r.comments))]->(b:person) ";
+    EXPECT_EQ(nextDrawAfter(pattern + "RETURN count(*) > 0"),
+        nextDrawAfter(pattern + "RETURN count(*) > 1"));
+}
+
+TEST_F(OptimizerTest, CountOfValueComparedWithZeroSkipsNulls) {
+    auto filtersNulls = [&](const std::string& query) {
+        auto plan = getRoot(query);
+        auto* filter = findFilter(plan->getLastOperator().get());
+        return filter != nullptr &&
+               filter->getPredicate()->expressionType == common::ExpressionType::IS_NOT_NULL;
+    };
+    EXPECT_TRUE(filtersNulls("MATCH (a:person) RETURN count(a.age) > 0"));
+    EXPECT_TRUE(filtersNulls(
+        "MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b:person) RETURN count(b.ID) > 0"));
+    EXPECT_FALSE(filtersNulls("MATCH (a:person) RETURN count(a.ID) > 0"));
+    EXPECT_FALSE(filtersNulls("MATCH (a:person)-[:knows]->(b:person) RETURN count(b) > 0"));
+}
+
+TEST_F(OptimizerTest, ExistenceCheckOverCycleExtendsInOnePipeline) {
+    auto pipelined = [&](const std::string& query) {
+        auto plan = getRoot(query);
+        auto* root = plan->getLastOperator().get();
+        return hasOperatorType(root, planner::LogicalOperatorType::EXTEND) &&
+               !hasOperatorType(root, planner::LogicalOperatorType::HASH_JOIN) &&
+               !hasOperatorType(root, planner::LogicalOperatorType::INTERSECT);
+    };
+    const std::string pattern =
+        "(a:person)-[:studyAt]->(o:organisation)<-[:workAt]-(b:person), (a)-[:knows]->(b) ";
+    const std::string cycle = "MATCH " + pattern;
+    // Every table here fits in one morsel, which feeds one thread.
+    ASSERT_TRUE(conn->query("CALL threads=1;")->isSuccess());
+    EXPECT_TRUE(pipelined(cycle + "RETURN count(*) > 0"));
+    EXPECT_TRUE(pipelined("RETURN EXISTS { " + cycle + "}"));
+    EXPECT_TRUE(
+        pipelined("MATCH (a:person)-[:knows]->(b:person)-[:knows]->(a) RETURN count(*) = 0"));
+    EXPECT_FALSE(pipelined(cycle + "RETURN count(*)"));
+    EXPECT_FALSE(pipelined("RETURN COUNT { " + cycle + "}"));
+    // Only a MATCH that starts a query part without writes is planned this way.
+    EXPECT_FALSE(pipelined("OPTIONAL " + cycle + "RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined("UNWIND [1] AS x " + cycle + "RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined(cycle + "UNWIND [1] AS x RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined("MATCH (m:movies) WITH count(*) AS n " + cycle + "RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined(cycle + "CREATE (:movies {name: 'x'}) RETURN count(*) > 0"));
+    // The names of the copy nodes are checked against the pipeline's own query graph only.
+    EXPECT_FALSE(pipelined("MATCH (m:movies), " + pattern + "RETURN count(*) > 0"));
+    // The intersect plan's estimated cost is far below the pipeline's.
+    EXPECT_FALSE(pipelined("MATCH (a:person)-[:knows]->(b:person)-[:knows]->(c:person), "
+                           "(a)-[:knows]->(c) RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined("MATCH (a:person)-[e1:knows]->(b:person)-[e2:knows]->(a) "
+                           "HINT ((a JOIN e1) JOIN b) JOIN e2 RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined(cycle + "WHERE random() >= 0 RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined(cycle + "WHERE a.age > random() RETURN count(*) > 0"));
+    // The pipeline scans only its first node, so no other node can have its properties read.
+    EXPECT_FALSE(pipelined(cycle + "WHERE a.age < b.age RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined(
+        "MATCH (a:person)-[:knows]->(b:person), (b)-[:knows*1..2]->(a) RETURN count(*) > 0"));
+    // Of the filters on the start, only a primary key compared with a constant makes the pipeline
+    // cheaper.
+    EXPECT_TRUE(pipelined(cycle + "WHERE a.ID = 0 RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined(cycle + "WHERE a.ID = a.age RETURN count(*) > 0"));
+    EXPECT_FALSE(pipelined(cycle + "WHERE a.fName <> 'x' AND a.age % 2 >= 0 AND "
+                                   "a.eyeSight <> 1.0 RETURN count(*) > 0"));
+    for (auto query : {"CREATE NODE TABLE fm_p(id INT64 PRIMARY KEY);",
+             "CREATE REL TABLE fm_k(FROM fm_p TO fm_p, w INT64);",
+             "CREATE REL TABLE fm_e(FROM fm_p TO fm_p);",
+             "CREATE REL TABLE fm_kf(FROM fm_p TO fm_p) WITH (storage_direction = 'fwd');",
+             "UNWIND range(1, 5) AS i CREATE (:fm_p {id: i});",
+             "UNWIND [{s: 1, d: 2, w: 1}, {s: 2, d: 3, w: 2}, {s: 1, d: 3, w: 7}, "
+             "{s: 3, d: 4, w: 3}, {s: 4, d: 5, w: 9}, {s: 2, d: 4, w: 4}] AS r "
+             "MATCH (a:fm_p), (b:fm_p) WHERE a.id = r.s AND b.id = r.d "
+             "CREATE (a)-[:fm_k {w: r.w}]->(b);",
+             "MATCH (a:fm_p)-[:fm_k]->(b:fm_p) CREATE (a)-[:fm_kf]->(b);"}) {
+        ASSERT_TRUE(conn->query(query)->isSuccess()) << query;
+    }
+    auto check = [&](const std::string& query, bool pipeline, bool expected) {
+        EXPECT_EQ(pipelined(query), pipeline) << query;
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << query << ": " << result->getErrorMessage();
+        EXPECT_EQ(result->getNext()->getValue(0)->getValue<bool>(), expected) << query;
+    };
+    // The rel that closes the cycle is the pipeline's last extend.
+    auto closingRel = [&](const std::string& query) {
+        auto plan = getRoot(query);
+        auto* op = plan->getLastOperator().get();
+        while (op->getOperatorType() != planner::LogicalOperatorType::EXTEND) {
+            if (op->getNumChildren() == 0) {
+                return std::string();
+            }
+            op = op->getChild(0).get();
+        }
+        return op->constCast<planner::LogicalExtend>().getRel()->getVariableName();
+    };
+    // Closing rels over a table stored in one direction, and with a property filter.
+    check("MATCH (a:fm_p)-[:fm_kf]->(b:fm_p)-[:fm_kf]->(c:fm_p), (a)-[:fm_kf]->(c) RETURN "
+          "count(*) > 0",
+        true, true);
+    check("MATCH (a:fm_p)-[:fm_kf]->(b:fm_p)<-[:fm_kf]-(c:fm_p), (c)-[:fm_kf]->(a) RETURN "
+          "count(*) > 0",
+        true, true);
+    const std::string closingFilter =
+        "MATCH (a:fm_p)-[e:fm_k]->(b:fm_p), (a)-[:fm_k]->(b) WHERE e.w > ";
+    EXPECT_EQ(closingRel(closingFilter + "5 RETURN count(*) > 0"), "e");
+    check(closingFilter + "5 RETURN count(*) > 0", true, true);
+    check(closingFilter + "50 RETURN count(*) > 0", true, false);
+    // The pipeline names its copy of b `_0__2_b`, the internal name of a variable written `_2_b`.
+    check("MATCH (x:fm_p)-[:fm_k]->(b:fm_p), (x)-[:fm_k]->(b) RETURN count(*) > 0", true, true);
+    check("MATCH (_2_b:fm_p)-[:fm_k]->(b:fm_p), (_2_b)-[:fm_k]->(b) RETURN count(*) > 0", false,
+        true);
+    // Rels created in the open transaction close cycles until the rollback, read by the first
+    // extend and by the closing one.
+    const std::string uncommittedFirst =
+        "MATCH (a:fm_p)-[:fm_e]->(b:fm_p), (b)-[:fm_k]->(a) RETURN count(*) > 0";
+    const std::string uncommittedClosing =
+        "MATCH (b:fm_p)-[e:fm_k]->(a:fm_p), (a)-[:fm_k]->(b) WHERE e.w = 6 RETURN count(*) > 0";
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (a:fm_p), (b:fm_p) WHERE a.id = 4 AND b.id = 2 "
+                            "CREATE (a)-[:fm_e]->(b), (a)-[:fm_k {w: 6}]->(b);")
+                    ->isSuccess());
+    check(uncommittedFirst, true, true);
+    EXPECT_EQ(closingRel(uncommittedClosing), "e");
+    check(uncommittedClosing, true, true);
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+    check(uncommittedFirst, true, false);
+    check(uncommittedClosing, true, false);
+    // The start scan has one morsel, so three of the four threads would stay idle.
+    ASSERT_TRUE(conn->query("CALL threads=4;")->isSuccess());
+    EXPECT_FALSE(pipelined(cycle + "RETURN count(*) > 0"));
+    // A start of 4,100 rows is three morsels in a read, but one in a write transaction, whose scan
+    // does not cut node groups.
+    for (auto query : {"CREATE NODE TABLE fm_w(id INT64 PRIMARY KEY);",
+             "CREATE REL TABLE fm_wr(FROM fm_w TO fm_w);",
+             "UNWIND range(0, 4099) AS i CREATE (:fm_w {id: i});",
+             "MATCH (a:fm_w), (b:fm_w) WHERE b.id = a.id + 1 CREATE (a)-[:fm_wr]->(b);",
+             "MATCH (a:fm_w), (b:fm_w) WHERE a.id % 7 = 1 AND b.id = a.id - 1 "
+             "CREATE (a)-[:fm_wr]->(b);"}) {
+        ASSERT_TRUE(conn->query(query)->isSuccess()) << query;
+    }
+    const std::string twoCycle =
+        "MATCH (a:fm_w)-[:fm_wr]->(b:fm_w)-[:fm_wr]->(a) RETURN count(*) > 0";
+    EXPECT_TRUE(pipelined(twoCycle));
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    EXPECT_FALSE(pipelined(twoCycle));
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
 }
 
 } // namespace testing

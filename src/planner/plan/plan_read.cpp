@@ -29,7 +29,8 @@ void Planner::planReadingClause(const BoundReadingClause& readingClause, Logical
     }
 }
 
-void Planner::planMatchClause(const BoundReadingClause& readingClause, LogicalPlan& plan) {
+void Planner::planMatchClause(const BoundReadingClause& readingClause, LogicalPlan& plan,
+    bool firstMatchOnly) {
     auto& boundMatchClause = readingClause.constCast<BoundMatchClause>();
     auto queryGraphCollection = boundMatchClause.getQueryGraphCollection();
     auto predicates = boundMatchClause.getConjunctivePredicates();
@@ -39,6 +40,7 @@ void Planner::planMatchClause(const BoundReadingClause& readingClause, LogicalPl
             auto info = QueryGraphPlanningInfo();
             info.predicates = predicates;
             info.hint = boundMatchClause.getHint();
+            info.firstMatchOnly = firstMatchOnly;
             plan = planQueryGraphCollection(*queryGraphCollection, info);
         } else {
             planRegularMatch(*queryGraphCollection, predicates, plan, boundMatchClause.getHint());

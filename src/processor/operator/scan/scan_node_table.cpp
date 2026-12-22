@@ -114,6 +114,7 @@ void ScanNodeTableSharedState::initialize(const transaction::Transaction* transa
     // morsel per node group leaves downstream traversals (rel scans, extends, builds)
     // mostly serial, because those pipelines can only draw parallelism from this scan's
     // morsels. Split each node group into smaller row-range morsels instead.
+    // planFirstMatchPipelineFrom assumes this split when it charges a small start table.
     auto numMorsels = numCommittedNodeGroups;
     const auto subMorselEnabled =
         context == nullptr || context->isSubNodeGroupMorselEnabled(

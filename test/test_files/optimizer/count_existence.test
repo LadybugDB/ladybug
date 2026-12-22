@@ -1,0 +1,190 @@
+-DATASET CSV empty
+
+--
+
+-CASE CountComparedWithZero
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY, x INT64)
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P)
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2}), (:P {id: 3}), (:P {id: 4, x: 40})
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 1 AND b.id = 2 CREATE (a)-[:K]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 2 AND b.id = 3 CREATE (a)-[:K]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 1 AND b.id = 3 CREATE (a)-[:K]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 3 AND b.id = 4 CREATE (a)-[:K]->(b)
+---- ok
+-LOG Only the last node has x, so COUNT(x) must skip the NULL rows before it stops
+-STATEMENT MATCH (a:P) RETURN count(a.x) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P) RETURN count(DISTINCT a.x) > 0 AS e
+---- 1
+True
+-STATEMENT MATCH (a:P) WHERE a.id < 4 RETURN count(a.x) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P) WHERE a.id < 4 RETURN count(*) > 0, count(*) = 0, 0 < count(*), count(*) >= 1, count(*) <> 0, count(*) < 1, count(*) <= 0, 1 > count(*)
+---- 1
+True|False|True|True|True|False|False|False
+-STATEMENT MATCH (a:P) WHERE a.id > 100 RETURN count(*) > 0, count(*) = 0, count(a.x) <> 0
+---- 1
+False|True|False
+-STATEMENT MATCH (a:P) WITH count(a.x) > 0 AS e RETURN e
+---- 1
+True
+-STATEMENT MATCH (a:P) RETURN CASE WHEN count(a.x) > 0 THEN 'some' ELSE 'none' END
+---- 1
+some
+-STATEMENT MATCH (a:P) RETURN count(*) > 0 AS e UNION ALL MATCH (a:P) WHERE a.id > 100 RETURN count(*) > 0 AS e
+---- 2
+True
+False
+-LOG Results that depend on the whole count
+-STATEMENT MATCH (a:P) RETURN count(*) > 1, count(*) >= 2, count(*) = 4, count(*) > 3, count(*) < 5
+---- 1
+True|True|True|True|True
+-STATEMENT MATCH (a:P) RETURN count(*) = 1, count(*) <> 1, count(*) <= 1, count(*) < 2
+---- 1
+False|True|False|False
+-STATEMENT MATCH (a:P) RETURN count(*) > 1.5
+---- 1
+True
+-LOG Without a MATCH the aggregate reads one row and no column
+-STATEMENT RETURN count(*) > 0, count(*) = 0
+---- 1
+True|False
+-STATEMENT MATCH (a:P) RETURN count(*) > 0, count(*)
+---- 1
+True|4
+-STATEMENT MATCH (a:P) RETURN count(a.x) > 0, count(*) > 3
+---- 1
+True|True
+-STATEMENT MATCH (a:P) RETURN count(*) > 0, count(a.x) = 1
+---- 1
+True|True
+-STATEMENT MATCH (a:P) WHERE a.id < 4 RETURN count(*) > 0, count(a.x) > 0, count(DISTINCT a.x) > 0
+---- 1
+True|False|False
+-STATEMENT MATCH (a:P) RETURN count(a.x) > 0, count(DISTINCT a.x) = 0
+---- 1
+True|False
+-STATEMENT MATCH (a:P) RETURN a.id < 3 AS small, count(*) > 1 ORDER BY small
+---- 2
+False|True
+True|True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) RETURN count(DISTINCT c.id) > 0, count(DISTINCT c.id) = 0
+---- 1
+True|False
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) RETURN count(c.x) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P) WHERE a.id = 4 OPTIONAL MATCH (a)-[:K]->(b:P) RETURN count(b) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P) WHERE a.id = 4 OPTIONAL MATCH (a)-[:K]->(b:P) RETURN count(b.id) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P) WHERE a.id = 4 OPTIONAL MATCH (a)-[:K]->(b:P) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P) WHERE a.id = 3 OPTIONAL MATCH (a)-[:K]->(b:P) RETURN count(b) > 0
+---- 1
+True
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P) WHERE b.x IS NOT NULL }
+---- 1
+True
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P) WHERE b.x > 100 }
+---- 1
+False
+-LOG A lambda body reads the whole count
+-STATEMENT MATCH (a:P) RETURN count(a) > 0 AND any(t IN [3] WHERE t < count(a))
+---- 1
+True
+-STATEMENT MATCH (a:P) WITH a ORDER BY a.id SKIP 3 LIMIT 5 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P) WITH a ORDER BY a.id SKIP 4 LIMIT 5 RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K*1..3]->(b:P) RETURN count(DISTINCT b) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K*1..3]->(b:P) WHERE b.id = 1 RETURN count(DISTINCT b) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P) WITH DISTINCT a.x AS x RETURN count(*) > 0, count(x) > 0
+---- 1
+True|True
+-STATEMENT MATCH (a:P) RETURN count(1) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P) WHERE a.id > 100 RETURN count(1) > 0
+---- 1
+False
+
+-CASE CountComparedWithZeroOverManyNodes
+-STATEMENT CALL threads=4
+---- ok
+-STATEMENT CREATE NODE TABLE N(id INT64 PRIMARY KEY, v INT64)
+---- ok
+-STATEMENT UNWIND range(1, 100000) AS i CREATE (:N {id: i, v: CASE WHEN i = 99999 THEN i END})
+---- ok
+-STATEMENT MATCH (n:N) WHERE n.id = 99999 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (n:N) WHERE n.id > 100000 RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (n:N) RETURN count(n.v) > 0, count(n.id) > 0
+---- 1
+True|True
+-STATEMENT MATCH (n:N) WHERE n.id <> 99999 RETURN count(n.v) > 0
+---- 1
+False
+
+-CASE CountComparedWithZeroOverManyRows
+-STATEMENT UNWIND range(1, 10000) AS i WITH CASE WHEN i = 10000 THEN i END AS x RETURN count(x) > 0, count(x) = 0
+---- 1
+True|False
+-STATEMENT UNWIND range(1, 10000) AS i WITH CASE WHEN i = 10000 THEN i END AS x RETURN count(DISTINCT x) > 0
+---- 1
+True
+-STATEMENT UNWIND range(1, 10000) AS i WITH i WHERE i % 1000 = 999 RETURN count(*) > 0
+---- 1
+True
+
+# In a projection, nextval runs once per input batch: five batches of 2048 rows. Stopping at the
+# first row would run it once.
+-CASE CountComparedWithZeroKeepsSideEffects
+-SKIP_VECTOR_CAPACITY_TESTS
+-STATEMENT CALL threads=1
+---- ok
+-STATEMENT CREATE SEQUENCE s
+---- ok
+-STATEMENT UNWIND range(1, 10000) AS i WITH nextval('s') AS v RETURN count(v) > 0
+---- 1
+True
+-STATEMENT RETURN nextval('s')
+---- 1
+6
+-STATEMENT CREATE NODE TABLE Q(id INT64 PRIMARY KEY)
+---- ok
+-STATEMENT UNWIND range(1, 10000) AS i CREATE (:Q {id: i}) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (q:Q) RETURN count(*)
+---- 1
+10000
+-STATEMENT CREATE SEQUENCE s2
+---- ok
+-LOG As a primary-key lookup's key, nextval runs once per input row
+-STATEMENT UNWIND range(1, 5000) AS i MATCH (q:Q) WHERE q.id = i + nextval('s2') RETURN count(*) > 0
+---- 1
+True
+-STATEMENT RETURN nextval('s2')
+---- 1
+5001

@@ -19,6 +19,8 @@ struct IndexKeyUtil {
     // As castToKeyType, for each element of the constant list `list`.
     static std::shared_ptr<binder::Expression> castToKeyListType(
         const std::shared_ptr<binder::Expression>& list, const common::LogicalType& keyType);
+    // A literal or a parameter, possibly under casts.
+    static bool isConstant(const std::shared_ptr<binder::Expression>& expression);
 };
 
 } // namespace optimizer

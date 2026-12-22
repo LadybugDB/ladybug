@@ -134,6 +134,13 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
             getConnectedQueryGraphIdx(queryGraphCollection, info, skipGraph);
     }
 
+    // CountExistenceOptimizer leaves an input with a volatile predicate unlimited, so it keeps the
+    // usual plan. The pipeline checks the names of its copy nodes against its own query graph
+    // only, so it is not used next to other graphs.
+    const bool firstMatchOnly =
+        info.firstMatchOnly && queryGraphCollection.getNumQueryGraphs() == 1 &&
+        std::none_of(info.predicates.begin(), info.predicates.end(),
+            [](const auto& predicate) { return ExpressionVisitor::isVolatile(*predicate); });
     std::unordered_set<uint32_t> evaluatedPredicatesIndices;
     std::vector<LogicalPlan> planPerQueryGraph;
     for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
@@ -174,6 +181,7 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
         LogicalPlan plan;
         auto newInfo = info;
         newInfo.predicates = predicatesToEvaluate;
+        newInfo.firstMatchOnly = firstMatchOnly;
         switch (info.subqueryType) {
         case SubqueryPlanningType::NONE:
         case SubqueryPlanningType::UNNEST_CORRELATED: {
@@ -272,6 +280,18 @@ LogicalPlan Planner::planQueryGraph(const QueryGraph& queryGraph,
         }
     }
     auto bestPlan = plans[bestIdx].copy();
+    // The pipeline reaches its first match without reading a build side. It starts from a node's
+    // own scan plan, which holds the node's predicates only when no outer query binds the node.
+    if (info.firstMatchOnly && info.subqueryType == SubqueryPlanningType::NONE &&
+        queryGraph.getNumQueryRels() > 0) {
+        double pipelineCost = 0;
+        auto pipeline = planFirstMatchPipeline(queryGraph, pipelineCost);
+        const auto maxCost =
+            PlannerKnobs::FIRST_MATCH_MAX_COST_RATIO * static_cast<double>(bestPlan.getCost());
+        if (pipeline.has_value() && pipelineCost < maxCost) {
+            bestPlan = std::move(*pipeline);
+        }
+    }
     if (queryGraph.isEmpty()) {
         appendEmptyResult(bestPlan);
     }

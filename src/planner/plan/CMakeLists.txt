@@ -26,6 +26,7 @@ add_library(lbug_planner_plan_operator
         plan_collect_membership.cpp
         plan_copy.cpp
         plan_distinct_pre_aggregate.cpp
+        plan_first_match.cpp
         plan_join_order.cpp
         plan_node_scan.cpp
         plan_node_semi_mask.cpp
