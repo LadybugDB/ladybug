@@ -72,8 +72,8 @@ struct CachedPreparedStatement {
     // plan would keep serving the first execution's frozen values.
     bool hasBakedParameters = false;
     // Database::getGlobalCatalogPlanVersion() the logical plan was bound against. Covers main,
-    // named-graph, and attached-DB DDL commits as well as checkpoint column renumberings (see
-    // https://github.com/LadybugDB/ladybug/issues/1158 and #1883).
+    // named-graph, and attached-DB DDL commits, projected-graph add/drop, and checkpoint column
+    // renumberings (see https://github.com/LadybugDB/ladybug/issues/1158 and #1883).
     uint64_t planVersion = 0;
     // Active graph and attached-DB identity when the logical plan was bound. Switching graphs
     // (USE GRAPH) or default attached DB invalidates the cached logical/physical plan.

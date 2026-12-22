@@ -114,6 +114,10 @@ static offset_t tableFunc(const TableFuncInput& input, TableFuncOutput&) {
     GDSFunction::bindGraphEntry(*clientContext, *entry);
     materializeRelCsr(*entry, clientContext);
     graphEntrySet->addGraph(bindData->graphName, std::move(entry));
+    // Projected graph definitions are session-local, but bound plans (e.g. QUERY_VECTOR_INDEX
+    // embeds the filter) may capture them. Use the DB-wide publish watermark so cached plans
+    // rebind instead of keeping an ad hoc per-cache version (#1881, #2016).
+    clientContext->getDatabase()->bumpGlobalCatalogPlanVersion();
     return 0;
 }
 

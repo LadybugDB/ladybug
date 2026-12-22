@@ -4,6 +4,8 @@
 #include "function/table/standalone_call_function.h"
 #include "function/table/table_function.h"
 #include "graph/graph_entry_set.h"
+#include "main/client_context.h"
+#include "main/database.h"
 #include "parser/parser.h"
 #include "processor/execution_context.h"
 
@@ -36,6 +38,9 @@ static offset_t tableFunc(const TableFuncInput& input, TableFuncOutput&) {
     binder.bind(*parsedStatements[0]);
     auto entry = std::make_unique<ParsedCypherGraphEntry>(bindData->cypherQuery);
     graphEntrySet->addGraph(bindData->graphName, std::move(entry));
+    // See project_native_graph.cpp: publish the mutation through the DB-wide plan version
+    // instead of a per-cache version (#1881, #2016).
+    input.context->clientContext->getDatabase()->bumpGlobalCatalogPlanVersion();
     return 0;
 }
 
