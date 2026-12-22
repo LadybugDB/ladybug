@@ -3,6 +3,8 @@
 #include "function/table/standalone_call_function.h"
 #include "function/table/table_function.h"
 #include "graph/graph_entry_set.h"
+#include "main/client_context.h"
+#include "main/database.h"
 #include "processor/execution_context.h"
 
 using namespace lbug::common;
@@ -26,6 +28,7 @@ static offset_t tableFunc(const TableFuncInput& input, TableFuncOutput&) {
     auto graphEntrySet = graph::GraphEntrySet::Get(*input.context->clientContext);
     graphEntrySet->validateGraphExist(bindData->graphName);
     graphEntrySet->dropGraph(bindData->graphName);
+    input.context->clientContext->getDatabase()->bumpGlobalCatalogPlanVersion();
     return 0;
 }
 

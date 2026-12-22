@@ -1953,3 +1953,31 @@ TEST_F(ApiTest, FailedVarLengthExecutionReleasesCachedPlanMemory) {
     ASSERT_TRUE(other->isSuccess()) << other->getErrorMessage();
     checkTuple(other->getNext().get(), "1000000\n");
 }
+
+// A projected graph's definition is session-local and can be replaced under the same name.
+// A cached prepared plan that bound that name (e.g. QUERY_VECTOR_INDEX embeds the filter,
+// PROJECTED_GRAPH_INFO embeds the table info) must rebind after the graph changes (#2016).
+TEST_F(ApiTest, PreparedStatementRebindsAfterProjectedGraphReplaced) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE PGraphNode(id INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CALL PROJECT_GRAPH('pg', {'PGraphNode': 'n.id > 0'}, []);")->isSuccess());
+    auto prepared = conn->prepare("CALL PROJECTED_GRAPH_INFO('pg') RETURN predicate;");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+
+    auto result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_TRUE(result->hasNext());
+    checkTuple(result->getNext().get(), "n.id > 0\n");
+    ASSERT_FALSE(result->hasNext());
+
+    ASSERT_TRUE(conn->query("CALL DROP_PROJECTED_GRAPH('pg');")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CALL PROJECT_GRAPH('pg', {'PGraphNode': 'n.id < 0'}, []);")->isSuccess());
+
+    result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_TRUE(result->hasNext());
+    checkTuple(result->getNext().get(), "n.id < 0\n");
+    ASSERT_FALSE(result->hasNext());
+}
