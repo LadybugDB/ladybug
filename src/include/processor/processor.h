@@ -36,11 +36,14 @@ public:
     // otherwise allocates a fresh one and caches it. The caller must keep the returned
     // shared_ptr for as long as it uses the ResultSet: a nested query on the same thread may
     // replace the slot, and the pool's own reference is dropped when this database closes.
-    // Cached ResultSets left idle by other threads are released before allocating a new one,
-    // and a thread's slot is released when the thread exits, so thread churn cannot pin the
-    // buffer pool until the database closes.
+    // Idle slots are bounded and threads release their slot on exit, so thread churn cannot
+    // pin the buffer pool until the database closes.
     std::shared_ptr<ResultSet> getOrCreate(ResultSetDescriptor* descriptor,
         storage::MemoryManager* memoryManager);
+
+    // Number of cached thread slots, including any currently held by executing tasks.
+    // Exposed for tests and diagnostics.
+    size_t getNumCachedThreadSlots();
 
 private:
     friend struct ResultSetPoolThreadRegistration;

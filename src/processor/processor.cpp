@@ -70,6 +70,11 @@ std::shared_ptr<ResultSetPoolLiveness> detachPool(ResultSetPool* pool) {
     return liveness;
 }
 
+// Bound the number of idle thread slots kept by the pool. A small set of alternating threads
+// keeps its cached ResultSets for reuse, while thread churn cannot pin one ResultSet per thread
+// until the database closes. Active slots (use_count > 1) are never evicted.
+constexpr size_t MAX_IDLE_THREAD_SLOTS = 8;
+
 } // namespace
 
 struct ResultSetPoolThreadRegistration {
@@ -143,6 +148,11 @@ void ResultSetPool::eraseThread(std::thread::id threadID) {
     }
 }
 
+size_t ResultSetPool::getNumCachedThreadSlots() {
+    std::lock_guard lock{mtx};
+    return entries.size();
+}
+
 std::shared_ptr<ResultSet> ResultSetPool::getOrCreate(ResultSetDescriptor* descriptor,
     MemoryManager* memoryManager) {
     const auto threadID = std::this_thread::get_id();
@@ -170,12 +180,18 @@ std::shared_ptr<ResultSet> ResultSetPool::getOrCreate(ResultSetDescriptor* descr
     std::vector<std::shared_ptr<ResultSet>> discarded;
     {
         std::lock_guard lock{mtx};
-        // Release idle ResultSets cached for other threads. A ResultSet with use_count > 1 is
-        // currently held by an executing task on its owning thread (the pool holds the other
-        // reference) and must stay cached; use_count == 1 means that thread is between tasks.
-        // Without this, one-result-at-a-time threads that stay alive would pin one ResultSet
-        // each until the database closes.
-        for (auto it = entries.begin(); it != entries.end();) {
+        auto& entry = entries[threadID];
+        if (entry.resultSet) {
+            discarded.push_back(std::move(entry.resultSet));
+        }
+        entry.resultSet = resultSet;
+        entry.descriptorID = descriptor->id;
+        // Reclaim idle ResultSets cached for other threads once the pool grows past the cap. A
+        // ResultSet with use_count > 1 is currently held by an executing task on its owning
+        // thread (the pool holds the other reference) and must stay cached; use_count == 1 means
+        // that thread is between tasks.
+        for (auto it = entries.begin();
+             entries.size() > MAX_IDLE_THREAD_SLOTS && it != entries.end();) {
             if (it->first != threadID && it->second.resultSet &&
                 it->second.resultSet.use_count() == 1) {
                 discarded.push_back(std::move(it->second.resultSet));
@@ -184,12 +200,6 @@ std::shared_ptr<ResultSet> ResultSetPool::getOrCreate(ResultSetDescriptor* descr
                 ++it;
             }
         }
-        auto& entry = entries[threadID];
-        if (entry.resultSet) {
-            discarded.push_back(std::move(entry.resultSet));
-        }
-        entry.resultSet = resultSet;
-        entry.descriptorID = descriptor->id;
     }
     if (!hasEntry) {
         auto liveness = getPoolLiveness(this);
