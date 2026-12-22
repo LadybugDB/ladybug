@@ -1954,10 +1954,51 @@ TEST_F(ApiTest, FailedVarLengthExecutionReleasesCachedPlanMemory) {
     checkTuple(other->getNext().get(), "1000000\n");
 }
 
-// A projected graph's definition is session-local and can be replaced under the same name.
-// A cached prepared plan that bound that name (e.g. QUERY_VECTOR_INDEX embeds the filter,
-// PROJECTED_GRAPH_INFO embeds the table info) must rebind after the graph changes (#2016).
-TEST_F(ApiTest, PreparedStatementRebindsAfterProjectedGraphReplaced) {
+// A cached plan that binds projected-graph state must rebind after each graph mutation
+// (#2016). Test add-native, add-Cypher, and drop separately so a missing bump on any one
+// path cannot be masked by another mutation bumping the global plan version.
+TEST_F(ApiTest, PreparedStatementRebindsAfterNativeProjectedGraphAdded) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE PGraphNode(id INT64, PRIMARY KEY(id));")->isSuccess());
+    auto prepared = conn->prepare("CALL SHOW_PROJECTED_GRAPHS() RETURN name;");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+
+    auto result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_FALSE(result->hasNext());
+
+    ASSERT_TRUE(
+        conn->query("CALL PROJECT_GRAPH('pg', {'PGraphNode': 'n.id > 0'}, []);")->isSuccess());
+
+    result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_TRUE(result->hasNext());
+    checkTuple(result->getNext().get(), "pg\n");
+    ASSERT_FALSE(result->hasNext());
+}
+
+TEST_F(ApiTest, PreparedStatementRebindsAfterCypherProjectedGraphAdded) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE PGraphNode(id INT64, PRIMARY KEY(id));")->isSuccess());
+    auto prepared = conn->prepare("CALL SHOW_PROJECTED_GRAPHS() RETURN name;");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+
+    auto result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_FALSE(result->hasNext());
+
+    ASSERT_TRUE(conn->query("CALL PROJECT_GRAPH_CYPHER('pgc', "
+                            "'MATCH (n:PGraphNode) RETURN n');")
+                    ->isSuccess());
+
+    result = conn->execute(prepared.get());
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_TRUE(result->hasNext());
+    checkTuple(result->getNext().get(), "pgc\n");
+    ASSERT_FALSE(result->hasNext());
+}
+
+TEST_F(ApiTest, PreparedStatementRebindsAfterProjectedGraphDropped) {
     ASSERT_TRUE(
         conn->query("CREATE NODE TABLE PGraphNode(id INT64, PRIMARY KEY(id));")->isSuccess());
     ASSERT_TRUE(
@@ -1972,12 +2013,9 @@ TEST_F(ApiTest, PreparedStatementRebindsAfterProjectedGraphReplaced) {
     ASSERT_FALSE(result->hasNext());
 
     ASSERT_TRUE(conn->query("CALL DROP_PROJECTED_GRAPH('pg');")->isSuccess());
-    ASSERT_TRUE(
-        conn->query("CALL PROJECT_GRAPH('pg', {'PGraphNode': 'n.id < 0'}, []);")->isSuccess());
 
     result = conn->execute(prepared.get());
-    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
-    ASSERT_TRUE(result->hasNext());
-    checkTuple(result->getNext().get(), "n.id < 0\n");
-    ASSERT_FALSE(result->hasNext());
+    ASSERT_FALSE(result->isSuccess());
+    ASSERT_NE(result->getErrorMessage().find("Graph pg does not exist."), std::string::npos)
+        << result->getErrorMessage();
 }
