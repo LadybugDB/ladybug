@@ -1,6 +1,7 @@
 #include "binder/expression/node_expression.h"
 #include "binder/expression/property_expression.h"
 #include "binder/visitor/property_collector.h"
+#include "optimizer/count_existence_optimizer.h"
 #include "planner/operator/logical_hash_join.h"
 #include "planner/operator/scan/logical_query_primary_key_lookup.h"
 #include "planner/planner.h"
@@ -48,14 +49,32 @@ LogicalPlan Planner::planSingleQuery(const NormalizedSingleQuery& singleQuery) {
     return plan;
 }
 
+// Whether the part reads with one MATCH whose rows feed a RETURN or WITH that only checks whether
+// there are any.
+static bool matchesOnlyForExistence(const NormalizedQueryPart& queryPart) {
+    if (queryPart.getNumReadingClause() != 1 || queryPart.hasUpdatingClause() ||
+        !queryPart.hasProjectionBody() ||
+        queryPart.getReadingClause(0)->getClauseType() != ClauseType::MATCH) {
+        return false;
+    }
+    auto body = queryPart.getProjectionBody();
+    return body->getGroupByExpressions().empty() && body->hasAggregateExpressions() &&
+           optimizer::CountExistenceOptimizer::readsCountsOnlyForExistence(
+               body->getAggregateExpressions(), body->getProjectionExpressions());
+}
+
 void Planner::planQueryPart(const NormalizedQueryPart& queryPart, bool limitFollows,
     LogicalPlan& plan) {
     for (auto& fetch : queryPart.getLatePropertyFetches()) {
         planLatePropertyFetch(fetch, plan);
     }
     // plan read
-    for (auto i = 0u; i < queryPart.getNumReadingClause(); i++) {
-        planReadingClause(*queryPart.getReadingClause(i), plan);
+    if (matchesOnlyForExistence(queryPart)) {
+        planMatchClause(*queryPart.getReadingClause(0), plan, true /* firstMatchOnly */);
+    } else {
+        for (auto i = 0u; i < queryPart.getNumReadingClause(); i++) {
+            planReadingClause(*queryPart.getReadingClause(i), plan);
+        }
     }
     // plan update
     for (auto i = 0u; i < queryPart.getNumUpdatingClause(); ++i) {

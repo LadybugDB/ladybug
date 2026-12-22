@@ -808,26 +808,6 @@ static std::vector<ColumnPredicateSet> getColumnPredicateSets(const expression_v
     return predicateSets;
 }
 
-static bool isConstantExpression(const std::shared_ptr<Expression> expression) {
-    switch (expression->expressionType) {
-    case ExpressionType::LITERAL:
-    case ExpressionType::PARAMETER: {
-        return true;
-    }
-    // TODO(Xiyang): fold parameter expression in binder.
-    case ExpressionType::FUNCTION: {
-        auto& func = expression->constCast<ScalarFunctionExpression>();
-        if (func.isCast()) {
-            return isConstantExpression(func.getChild(0));
-        } else {
-            return false;
-        }
-    }
-    default:
-        return false;
-    }
-}
-
 static bool isNodeProperty(const Expression& expression, const Expression& nodeID) {
     if (expression.expressionType != ExpressionType::PROPERTY) {
         return false;
@@ -1113,7 +1093,7 @@ popSecondaryARTEqualityComparison(PredicateSet& predicateSet, const Expression& 
             lhs = IndexKeyUtil::stripWideningCasts(predicate->getChild(1));
             rhs = predicate->getChild(0);
         }
-        if (!isNodeProperty(*lhs, nodeID) || !isConstantExpression(rhs)) {
+        if (!isNodeProperty(*lhs, nodeID) || !IndexKeyUtil::isConstant(rhs)) {
             continue;
         }
         auto& property = lhs->constCast<PropertyExpression>();
@@ -1151,7 +1131,7 @@ static std::shared_ptr<Expression> popInListComparison(PredicateSet& predicateSe
         }
         auto list = predicates[i]->getChild(0);
         auto element = IndexKeyUtil::stripWideningCasts(predicates[i]->getChild(1));
-        if (!isNodeProperty(*element, nodeID) || !isConstantExpression(list) ||
+        if (!isNodeProperty(*element, nodeID) || !IndexKeyUtil::isConstant(list) ||
             list->getDataType().getLogicalTypeID() != LogicalTypeID::LIST) {
             continue;
         }
@@ -1202,7 +1182,7 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         auto* table = getResolvedTable(tableIDs[0]);
         auto property = IndexKeyUtil::stripWideningCasts(primaryKeyEqualityComparison->getChild(0));
         auto rhs = primaryKeyEqualityComparison->getChild(1);
-        auto key = isConstantExpression(rhs) ?
+        auto key = IndexKeyUtil::isConstant(rhs) ?
                        IndexKeyUtil::castToKeyType(rhs, property->getDataType()) :
                        nullptr;
         if (!isColumnarNodeTable(table) && table->hasUsablePrimaryKeyIndex() && key != nullptr) {
@@ -1470,7 +1450,7 @@ static bool isNodePrimaryKeyComparedWith(const std::shared_ptr<Expression>& side
     }
     auto property = IndexKeyUtil::stripWideningCasts(side);
     return property != side && isNodePrimaryKey(*property, nodeID, tableID) &&
-           isConstantExpression(other);
+           IndexKeyUtil::isConstant(other);
 }
 
 std::shared_ptr<Expression> PredicateSet::popNodePKEqualityComparison(const Expression& nodeID,
@@ -1523,7 +1503,7 @@ PrimaryKeyRangePredicate PredicateSet::popNodePKRangeComparison(const Expression
         } else {
             continue;
         }
-        if (!isConstantExpression(bound)) {
+        if (!IndexKeyUtil::isConstant(bound)) {
             continue;
         }
         switch (comparisonType) {

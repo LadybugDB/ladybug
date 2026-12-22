@@ -1,0 +1,290 @@
+-DATASET CSV empty
+
+--
+
+-CASE FirstMatchPipeline
+-STATEMENT CALL threads=1
+---- ok
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY, x INT64)
+---- ok
+-STATEMENT CREATE NODE TABLE Q(id INT64 PRIMARY KEY)
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P, w INT64)
+---- ok
+-STATEMENT CREATE REL TABLE L(FROM P TO Q)
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM P TO P)
+---- ok
+-STATEMENT CREATE REL TABLE KF(FROM P TO P) WITH (storage_direction = 'fwd')
+---- ok
+-STATEMENT CREATE (:P {id: 1}), (:P {id: 2}), (:P {id: 3}), (:P {id: 4, x: 40}), (:P {id: 5})
+---- ok
+-STATEMENT CREATE (:Q {id: 1}), (:Q {id: 2})
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 1 AND b.id = 2 CREATE (a)-[:K {w: 1}]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 2 AND b.id = 3 CREATE (a)-[:K {w: 2}]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 1 AND b.id = 3 CREATE (a)-[:K {w: 7}]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 3 AND b.id = 4 CREATE (a)-[:K {w: 3}]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 4 AND b.id = 5 CREATE (a)-[:K {w: 9}]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 2 AND b.id = 4 CREATE (a)-[:K {w: 4}]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (q:Q) WHERE a.id = 1 AND q.id = 1 CREATE (a)-[:L]->(q)
+---- ok
+-STATEMENT MATCH (a:P), (q:Q) WHERE a.id = 3 AND q.id = 1 CREATE (a)-[:L]->(q)
+---- ok
+-STATEMENT MATCH (a:P), (q:Q) WHERE a.id = 4 AND q.id = 2 CREATE (a)-[:L]->(q)
+---- ok
+-STATEMENT MATCH (a:P)-[:K]->(b:P) CREATE (a)-[:KF]->(b)
+---- ok
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(a) RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(a) RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(b:P), (a)-[:K]->(b) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[r1:K]->(b:P), (a)-[r2:K]->(b) WHERE r1 <> r2 RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]-(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (c)-[:K]-(a) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[e:K]->(c) WHERE e.w > 5 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[e:K]->(c) WHERE e.w > 50 RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) WHERE a.id = 2 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) WHERE c.x = 40 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:L]->(q:Q), (a)-[:L]->(q) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(d:P), (a)-[:K]->(d), (b)-[:K]->(d) RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(d:P), (a)-[:K]->(c), (b)-[:K]->(d) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c), (q:Q) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) WHERE id(a) <> id(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K*1..2]->(c:P), (a)-[:K]->(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K|:L]->(x), (a)-[:K|:L]->(x) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (a)-[:K]->(b) RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(b:P), (a)-[:K]->(b), (a)-[:K]->(b) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:KF]->(b:P)-[:KF]->(c:P), (a)-[:KF]->(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:KF]->(b:P)<-[:KF]-(c:P), (c)-[:KF]->(a) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (_2_b:P)-[:K]->(b:P), (_2_b)-[:K]->(b) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (_4_b:Q), (a:P)-[:K]->(b:P), (a)-[:K]->(b) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[e:K]->(b:P), (a)-[:K]->(b) WHERE e.w > 5 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[e:K]->(b:P), (a)-[:K]->(b) WHERE e.w > 50 RETURN count(*) > 0
+---- 1
+False
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) }
+---- 1
+True
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(a) }
+---- 1
+False
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[r1:K]->(b:P), (a)-[r2:K]->(b) WHERE r1 <> r2 }
+---- 1
+False
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P)-[:L]->(q:Q), (a)-[:L]->(q) }
+---- 1
+True
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(d:P), (a)-[:K]->(d), (b)-[:K]->(d) }
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(a) WITH count(*) > 0 AS e RETURN e
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(a) RETURN count(*) = 0, count(DISTINCT b.id) > 0
+---- 1
+True|False
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) RETURN count(c.x) > 0
+---- 1
+True
+-STATEMENT MATCH (q:Q) WHERE EXISTS { MATCH (a:P)-[:K]->(b:P)-[:K]->(a) } RETURN count(*)
+---- 1
+0
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) UNWIND [] AS x RETURN count(*) > 0
+---- 1
+False
+-LOG Add a directed 3-cycle, a self-loop and a parallel edge
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 3 AND b.id = 1 CREATE (a)-[:K {w: 5}]->(b)
+---- ok
+-STATEMENT MATCH (a:P) WHERE a.id = 5 CREATE (a)-[:K {w: 1}]->(a)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 1 AND b.id = 2 CREATE (a)-[:K {w: 8}]->(b)
+---- ok
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(a) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(a) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P), (a)-[:K]->(b) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[r1:K]->(b:P), (a)-[r2:K]->(b) WHERE r1 <> r2 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]-(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (c)-[:K]-(a) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[e:K]->(c) WHERE e.w > 5 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[e:K]->(c) WHERE e.w > 50 RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) WHERE a.id = 2 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) WHERE c.x = 40 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:L]->(q:Q), (a)-[:L]->(q) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(d:P), (a)-[:K]->(d), (b)-[:K]->(d) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(d:P), (a)-[:K]->(c), (b)-[:K]->(d) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c), (q:Q) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) WHERE id(a) <> id(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K*1..2]->(c:P), (a)-[:K]->(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K|:L]->(x), (a)-[:K|:L]->(x) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (a)-[:K]->(b) RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (a:P)-[:K]->(b:P), (a)-[:K]->(b), (a)-[:K]->(b) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:KF]->(b:P)-[:KF]->(c:P), (a)-[:KF]->(c) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:KF]->(b:P)<-[:KF]-(c:P), (c)-[:KF]->(a) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (_2_b:P)-[:K]->(b:P), (_2_b)-[:K]->(b) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (_4_b:Q), (a:P)-[:K]->(b:P), (a)-[:K]->(b) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[e:K]->(b:P), (a)-[:K]->(b) WHERE e.w > 5 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT MATCH (a:P)-[e:K]->(b:P), (a)-[:K]->(b) WHERE e.w > 50 RETURN count(*) > 0
+---- 1
+False
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) }
+---- 1
+True
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(a) }
+---- 1
+True
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[r1:K]->(b:P), (a)-[r2:K]->(b) WHERE r1 <> r2 }
+---- 1
+True
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P)-[:L]->(q:Q), (a)-[:L]->(q) }
+---- 1
+True
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(d:P), (a)-[:K]->(d), (b)-[:K]->(d) }
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(a) WITH count(*) > 0 AS e RETURN e
+---- 1
+True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(a) RETURN count(*) = 0, count(DISTINCT b.id) > 0
+---- 1
+False|True
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) RETURN count(c.x) > 0
+---- 1
+True
+-STATEMENT MATCH (q:Q) WHERE EXISTS { MATCH (a:P)-[:K]->(b:P)-[:K]->(a) } RETURN count(*)
+---- 1
+2
+-STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P), (a)-[:K]->(c) UNWIND [] AS x RETURN count(*) > 0
+---- 1
+False
+-LOG Rels created in the open transaction close cycles until the rollback
+-STATEMENT BEGIN TRANSACTION
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 4 AND b.id = 2 CREATE (a)-[:E]->(b)
+---- ok
+-STATEMENT MATCH (a:P), (b:P) WHERE a.id = 4 AND b.id = 2 CREATE (a)-[:K {w: 6}]->(b)
+---- ok
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (b)-[:K]->(a) RETURN count(*) > 0
+---- 1
+True
+-STATEMENT RETURN EXISTS { MATCH (a:P)-[:E]->(b:P)-[:K]->(c:P)-[:K]->(a) }
+---- 1
+True
+-STATEMENT MATCH (b:P)-[e:K]->(a:P), (a)-[:K]->(b) WHERE e.w = 6 RETURN count(*) > 0
+---- 1
+True
+-STATEMENT ROLLBACK
+---- ok
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (b)-[:K]->(a) RETURN count(*) > 0
+---- 1
+False
+-STATEMENT MATCH (b:P)-[e:K]->(a:P), (a)-[:K]->(b) WHERE e.w = 6 RETURN count(*) > 0
+---- 1
+False

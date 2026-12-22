@@ -188,6 +188,15 @@ struct PlannerKnobs {
     // estimator has no skew model, so beyond two chained extends the estimate is no
     // longer a credible probe budget.
     static constexpr uint32_t LOOKUP_JOIN_MAX_OUTER_EXTEND_DEPTH = 2;
+    // An existence check's single-pipeline plan reads rels from a node that an earlier extend
+    // bound in no order of its offsets, which costs several times a read in scan order.
+    static constexpr double FIRST_MATCH_SCATTERED_READ_PENALTY = 4;
+    // That plan stops at its first match but reads everything when there is none. It replaces
+    // the join plan while its estimated cost for a full read stays below this multiple of the
+    // join plan's. Both values were set together on 28 existence patterns over LDBC SNB SF1,
+    // timed as full reads at 1 and 16 threads: the pipelines taken read everything in at most
+    // 1.17x the join plan's time, and every pipeline that would take 1.46x or more is rejected.
+    static constexpr double FIRST_MATCH_MAX_COST_RATIO = 1.5;
 
     // Estimated costs (nanoseconds) for choosing between index lookups and a node table scan.
     // Index lookups run on one thread and fetch matching rows one at a time; a scan reads rows on

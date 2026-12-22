@@ -39,9 +39,9 @@ struct Counts {
 
 // The aggregate's counts if all of them are zero for the same input: only COUNT(*)s (each has its
 // own name), or only COUNT(x) and COUNT(DISTINCT x) of one x.
-std::optional<Counts> getCountsOfSameRows(const LogicalAggregate& aggregate) {
+std::optional<Counts> getCountsOfSameRows(const expression_vector& aggregates) {
     Counts counts;
-    for (auto& expr : aggregate.getAggregates()) {
+    for (auto& expr : aggregates) {
         if (expr->expressionType != ExpressionType::AGGREGATE_FUNCTION) {
             return std::nullopt;
         }
@@ -131,6 +131,15 @@ bool countArgumentCanBeNull(const Expression& argument, const LogicalOperator& i
     return subtreeCanSupplyNulls(input);
 }
 
+bool projectsOnlyExistence(const Counts& counts, const expression_vector& projections) {
+    for (auto& expr : projections) {
+        if (!usesCountsOnlyForExistence(*expr, counts)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The aggregate's counts if the projection above uses them only to decide whether the aggregate's
 // input has a row, and the input may stop at its first row.
 std::optional<Counts> getExistenceCounts(const LogicalProjection& projection,
@@ -138,14 +147,10 @@ std::optional<Counts> getExistenceCounts(const LogicalProjection& projection,
     if (!aggregate.getAllKeys().empty()) {
         return std::nullopt;
     }
-    auto counts = getCountsOfSameRows(aggregate);
-    if (!counts.has_value()) {
+    auto counts = getCountsOfSameRows(aggregate.getAggregates());
+    if (!counts.has_value() ||
+        !projectsOnlyExistence(*counts, projection.getExpressionsToProject())) {
         return std::nullopt;
-    }
-    for (auto& expr : projection.getExpressionsToProject()) {
-        if (!usesCountsOnlyForExistence(*expr, *counts)) {
-            return std::nullopt;
-        }
     }
     if (subtreeHasVolatileEffects(*aggregate.getChild(0))) {
         return std::nullopt;
@@ -188,6 +193,12 @@ bool isLimitOfAtMostOne(const LogicalOperator& op) {
 
 bool CountExistenceOptimizer::hasExistenceCheck(const LogicalPlan& plan) {
     return containsExistenceCheck(*plan.getLastOperator());
+}
+
+bool CountExistenceOptimizer::readsCountsOnlyForExistence(const expression_vector& aggregates,
+    const expression_vector& projections) {
+    auto counts = getCountsOfSameRows(aggregates);
+    return counts.has_value() && projectsOnlyExistence(*counts, projections);
 }
 
 void CountExistenceOptimizer::rewrite(LogicalPlan* plan) {

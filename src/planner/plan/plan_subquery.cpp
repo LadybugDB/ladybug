@@ -475,6 +475,7 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
         info.hint = subquery->getHint();
         info.subqueryType = SubqueryPlanningType::NONE;
         info.predicates = predicates;
+        info.firstMatchOnly = subquery->getSubqueryType() == common::SubqueryType::EXISTS;
         auto innerPlan =
             planQueryGraphCollectionInNewContext(*subquery->getQueryGraphCollection(), info);
         expression_vector emptyHashKeys;

@@ -182,6 +182,22 @@ static void narrowKeys(const std::vector<std::shared_ptr<ValueVector>>& params,
     });
 }
 
+bool IndexKeyUtil::isConstant(const std::shared_ptr<Expression>& expression) {
+    switch (expression->expressionType) {
+    case ExpressionType::LITERAL:
+    case ExpressionType::PARAMETER: {
+        return true;
+    }
+    // TODO(Xiyang): fold parameter expression in binder.
+    case ExpressionType::FUNCTION: {
+        auto& func = expression->constCast<ScalarFunctionExpression>();
+        return func.isCast() && isConstant(func.getChild(0));
+    }
+    default:
+        return false;
+    }
+}
+
 std::shared_ptr<Expression> IndexKeyUtil::stripWideningCasts(
     const std::shared_ptr<Expression>& expression) {
     if (expression->expressionType != ExpressionType::FUNCTION) {

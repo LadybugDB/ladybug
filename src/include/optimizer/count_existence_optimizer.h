@@ -1,5 +1,6 @@
 #pragma once
 
+#include "binder/expression/expression.h"
 #include "planner/operator/logical_plan.h"
 
 namespace lbug {
@@ -37,6 +38,11 @@ public:
     static bool hasExistenceCheck(const planner::LogicalPlan& plan);
 
     void rewrite(planner::LogicalPlan* plan);
+
+    // Whether `projections` read the `aggregates`, computed without grouping keys, only as this
+    // pass requires, so their input can stop at its first row.
+    static bool readsCountsOnlyForExistence(const binder::expression_vector& aggregates,
+        const binder::expression_vector& projections);
 
 private:
     void visitOperator(planner::LogicalOperator* op);
