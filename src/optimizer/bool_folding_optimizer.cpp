@@ -25,6 +25,7 @@
 #include "function/arithmetic/vector_arithmetic_functions.h"
 #include "function/boolean/vector_boolean_functions.h"
 #include "function/scalar_function.h"
+#include "planner/operator/extend/logical_recursive_extend.h"
 #include "planner/operator/logical_accumulate.h"
 #include "planner/operator/logical_aggregate.h"
 #include "planner/operator/logical_cross_product.h"
@@ -37,6 +38,7 @@
 #include "planner/operator/logical_projection.h"
 #include "planner/operator/logical_unwind.h"
 #include "planner/operator/operator_properties.h"
+#include "planner/operator/scan/logical_query_primary_key_lookup.h"
 
 using namespace lbug::binder;
 using namespace lbug::common;
@@ -76,10 +78,10 @@ bool hasStateMutatingVolatile(const Expression& expr) {
 #pragma push_macro("DELETE")
 #undef DELETE
 
-bool operatorHasStateMutatingExpr(const LogicalOperator& op) {
-    auto anyMutating = [](const expression_vector& exprs) {
+bool operatorHasExpr(const LogicalOperator& op, bool (*matches)(const Expression&)) {
+    auto anyMatches = [matches](const expression_vector& exprs) {
         for (const auto& expr : exprs) {
-            if (expr != nullptr && hasStateMutatingVolatile(*expr)) {
+            if (expr != nullptr && matches(*expr)) {
                 return true;
             }
         }
@@ -88,30 +90,45 @@ bool operatorHasStateMutatingExpr(const LogicalOperator& op) {
     // Exhaustive over LogicalOperatorType (no default: label).
     switch (op.getOperatorType()) {
     case LogicalOperatorType::FILTER:
-        return hasStateMutatingVolatile(*op.constCast<LogicalFilter>().getPredicate());
+        return matches(*op.constCast<LogicalFilter>().getPredicate());
     case LogicalOperatorType::PROJECTION:
-        return anyMutating(op.constCast<LogicalProjection>().getExpressionsToProject());
+        return anyMatches(op.constCast<LogicalProjection>().getExpressionsToProject());
     case LogicalOperatorType::DISTINCT:
-        return anyMutating(op.constCast<LogicalDistinct>().getKeys());
+        return anyMatches(op.constCast<LogicalDistinct>().getKeys());
     case LogicalOperatorType::ORDER_BY: {
         const auto& orderBy = op.constCast<LogicalOrderBy>();
-        return anyMutating(orderBy.getExpressionsToOrderBy()) ||
-               (orderBy.hasSkipNum() && hasStateMutatingVolatile(*orderBy.getSkipNum())) ||
-               (orderBy.hasLimitNum() && hasStateMutatingVolatile(*orderBy.getLimitNum()));
+        return anyMatches(orderBy.getExpressionsToOrderBy()) ||
+               (orderBy.hasSkipNum() && matches(*orderBy.getSkipNum())) ||
+               (orderBy.hasLimitNum() && matches(*orderBy.getLimitNum()));
     }
     case LogicalOperatorType::LIMIT: {
         const auto& limit = op.constCast<LogicalLimit>();
-        return (limit.hasSkipNum() && hasStateMutatingVolatile(*limit.getSkipNum())) ||
-               (limit.hasLimitNum() && hasStateMutatingVolatile(*limit.getLimitNum()));
+        return (limit.hasSkipNum() && matches(*limit.getSkipNum())) ||
+               (limit.hasLimitNum() && matches(*limit.getLimitNum()));
     }
     case LogicalOperatorType::UNWIND:
-        return hasStateMutatingVolatile(*op.constCast<LogicalUnwind>().getInExpr());
+        return matches(*op.constCast<LogicalUnwind>().getInExpr());
     case LogicalOperatorType::AGGREGATE: {
         const auto& agg = op.constCast<LogicalAggregate>();
-        return anyMutating(agg.getAllKeys()) || anyMutating(agg.getAggregates());
+        return anyMatches(agg.getAllKeys()) || anyMatches(agg.getAggregates());
     }
+    case LogicalOperatorType::RECURSIVE_EXTEND: {
+        // A node predicate is planned as a child of this operator, which the caller visits.
+        const auto& bindData = op.constCast<LogicalRecursiveExtend>().getBindData();
+        for (const auto& info : bindData.graphEntry.relInfos) {
+            if (info.predicate != nullptr && matches(*info.predicate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP:
+        return matches(*op.constCast<LogicalQueryPrimaryKeyLookup>().getKey());
     // Pure operators that do not evaluate new scalar expressions of their own, plus non-PURE
-    // write/DDL/IO operators (already caught by SideEffectClass != PURE in the caller).
+    // write/DDL/IO operators (already caught by SideEffectClass != PURE in the caller). Filters
+    // pushed into scans and extends, and the keys of hash joins, are never volatile:
+    // FilterPushDownOptimizer leaves volatile predicates in their FILTER and keeps volatile keys
+    // out of joins.
     case LogicalOperatorType::ACCUMULATE:
     case LogicalOperatorType::ALTER:
     case LogicalOperatorType::ANALYZE:
@@ -156,9 +173,7 @@ bool operatorHasStateMutatingExpr(const LogicalOperator& op) {
     case LogicalOperatorType::PACKED_EXTEND:
     case LogicalOperatorType::PARTITIONER:
     case LogicalOperatorType::PATH_PROPERTY_PROBE:
-    case LogicalOperatorType::QUERY_PRIMARY_KEY_LOOKUP:
     case LogicalOperatorType::REACHABLE_COUNT:
-    case LogicalOperatorType::RECURSIVE_EXTEND:
     case LogicalOperatorType::REL_DEGREE_TABLE:
     case LogicalOperatorType::SCAN_NODE_TABLE:
     case LogicalOperatorType::SEMI_MASKER:
@@ -177,20 +192,32 @@ bool operatorHasStateMutatingExpr(const LogicalOperator& op) {
 
 #pragma pop_macro("DELETE")
 
-bool subtreeHasObservableSideEffects(const LogicalOperator& op) {
+bool subtreeHasEffects(const LogicalOperator& op, bool (*matches)(const Expression&)) {
     if (getStaticOperatorTraits(op.getOperatorType()).sideEffect != SideEffectClass::PURE) {
         return true;
     }
-    if (operatorHasStateMutatingExpr(op)) {
+    if (operatorHasExpr(op, matches)) {
         return true;
     }
     for (auto i = 0u; i < op.getNumChildren(); ++i) {
-        if (subtreeHasObservableSideEffects(*op.getChild(i))) {
+        if (subtreeHasEffects(*op.getChild(i), matches)) {
             return true;
         }
     }
     return false;
 }
+
+bool subtreeHasObservableSideEffects(const LogicalOperator& op) {
+    return subtreeHasEffects(op, hasStateMutatingVolatile);
+}
+
+} // namespace
+
+bool subtreeHasVolatileEffects(const LogicalOperator& op) {
+    return subtreeHasEffects(op, ExpressionVisitor::isVolatile);
+}
+
+namespace {
 
 // ---------------------------------------------------------------------------
 // Canonical expression & subquery keys (alpha-equivalent for subquery locals)

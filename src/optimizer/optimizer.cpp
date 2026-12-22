@@ -13,6 +13,7 @@
 #include "optimizer/bool_folding_optimizer.h"
 #include "optimizer/cardinality_updater.h"
 #include "optimizer/correlated_subquery_unnest_solver.h"
+#include "optimizer/count_existence_optimizer.h"
 #include "optimizer/count_rel_table_optimizer.h"
 #include "optimizer/factorization_rewriter.h"
 #include "optimizer/filter_push_down_optimizer.h"
@@ -345,6 +346,17 @@ void Optimizer::optimize(planner::LogicalPlan* plan, main::ClientContext* contex
 
         auto orderByPushDownOptimizer = OrderByPushDownOptimizer();
         orderByPushDownOptimizer.rewrite(plan);
+
+        // Count shortcuts that need filter push-down or bool folding first, such as a degree
+        // count over a primary-key scan, would not find a count that CountExistenceOptimizer has
+        // capped. Only plans with an existence check take this run, so other plans get their
+        // shortcuts from the later run alone, after HashJoinSIPOptimizer.
+        if (CountExistenceOptimizer::hasExistenceCheck(*plan)) {
+            countRelTableOptimizer.rewrite(plan);
+        }
+        // Before LimitPushDownOptimizer, which pushes the LIMIT it adds further down.
+        auto countExistenceOptimizer = CountExistenceOptimizer(context);
+        countExistenceOptimizer.rewrite(plan);
 
         auto limitPushDownOptimizer = LimitPushDownOptimizer();
         limitPushDownOptimizer.rewrite(plan);

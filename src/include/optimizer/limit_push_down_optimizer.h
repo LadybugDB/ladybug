@@ -5,6 +5,12 @@
 namespace lbug {
 namespace optimizer {
 
+// Wrap `child` in MULTIPLICITY_REDUCER -> LIMIT(cap), preserving the planner invariant that
+// every LogicalLimit sits on a LogicalMultiplicityReducer (relied on by TopKOptimizer and
+// FactorizationRewriter). Skips wrapping if `child` is already an equivalent or tighter LIMIT.
+std::shared_ptr<planner::LogicalOperator> wrapWithLimitCap(
+    std::shared_ptr<planner::LogicalOperator> child, common::offset_t cap);
+
 class LimitPushDownOptimizer {
 public:
     void rewrite(planner::LogicalPlan* plan);
