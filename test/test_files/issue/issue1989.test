@@ -1,0 +1,244 @@
+-DATASET CSV empty
+
+--
+
+-CASE Issue1989UnionFirstBranchRepeatsItem
+-STATEMENT CREATE NODE TABLE Node(id INT64 PRIMARY KEY, score INT64);
+---- ok
+-STATEMENT CREATE NODE TABLE Team(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE R1(FROM Team TO Team);
+---- ok
+-STATEMENT MATCH (n6:Team)-[r1:R1]->(n7:Node) RETURN n7.score AS c0, n7.score AS c1 UNION ALL RETURN 0 AS c0, 50 AS c1;
+---- 1
+0|50
+# Guard: the issue's Query 1 returns this row on main.
+-STATEMENT RETURN 0 AS c0, 50 AS c1 UNION ALL MATCH (n6:Team)-[r1:R1]->(n7:Node) RETURN n7.score AS c0, n7.score AS c1;
+---- 1
+0|50
+
+-CASE Issue1989UnionFirstBranchRepeatedItemKinds
+-STATEMENT CREATE NODE TABLE N(id STRING PRIMARY KEY, v INT64, l INT64[]);
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM N TO N, w INT64);
+---- ok
+-STATEMENT CREATE (:N {id: 'a', v: 1, l: [1, 2]}), (:N {id: 'b', v: 2, l: [3]});
+---- ok
+-STATEMENT MATCH (x:N {id: 'a'}), (y:N {id: 'b'}) CREATE (x)-[:E {w: 7}]->(y);
+---- ok
+-STATEMENT MATCH (x:N {id: 'b'}), (y:N {id: 'a'}) CREATE (x)-[:E {w: 8}]->(y);
+---- ok
+-STATEMENT MATCH (x:N) WHERE x.id = 'a' RETURN x.id AS p, x.id AS q UNION ALL MATCH (x:N)-[:E]->(y:N) RETURN x.id AS p, y.id AS q;
+---- 3
+a|a
+a|b
+b|a
+-STATEMENT MATCH (x:N) WHERE x.id = 'a' RETURN x.id AS p, x.id AS q UNION MATCH (x:N)-[:E]->(y:N) RETURN x.id AS p, y.id AS q;
+---- 3
+a|a
+a|b
+b|a
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (x:N) RETURN x.v, x.v UNION ALL MATCH (x:N) RETURN x.v, x.v * 10;
+---- 5
+x.v|x.v
+1|1
+2|2
+1|10
+2|20
+-STATEMENT MATCH (x:N) RETURN x.v AS a, x.v AS b, x.v AS c UNION ALL MATCH (x:N) RETURN x.v AS a, x.v * 10 AS b, x.v * 100 AS c;
+---- 4
+1|1|1
+2|2|2
+1|10|100
+2|20|200
+-STATEMENT MATCH (x:N) RETURN x.v AS a, x.v AS b UNION ALL MATCH (x:N) RETURN x.v AS a, x.v * 10 AS b UNION ALL MATCH (x:N) RETURN x.v * 100 AS a, x.v AS b;
+---- 6
+1|1
+2|2
+1|10
+2|20
+100|1
+200|2
+-STATEMENT WITH 1 AS k RETURN k AS a, k AS b UNION ALL RETURN 2 AS a, 3 AS b;
+---- 2
+1|1
+2|3
+-STATEMENT MATCH (x:N) RETURN x.v + x.v AS a, x.v + x.v AS b UNION ALL MATCH (x:N) RETURN x.v AS a, x.v * 10 AS b;
+---- 4
+2|2
+4|4
+1|10
+2|20
+-STATEMENT MATCH (x:N) RETURN x.l AS a, x.l AS b UNION ALL MATCH (x:N) RETURN x.l AS a, [x.v] AS b;
+---- 4
+[1,2]|[1,2]
+[3]|[3]
+[1,2]|[1]
+[3]|[2]
+-STATEMENT MATCH (x:N) RETURN x.id AS a, x.id AS b UNION ALL MATCH (x:N)-[:E]->(y:N) RETURN x.id AS a, y.id AS b;
+---- 4
+a|a
+b|b
+a|b
+b|a
+-STATEMENT MATCH (x:N) RETURN x AS a, x AS b UNION ALL MATCH (x:N)-[:E]->(y:N) RETURN x AS a, y AS b;
+---- 4
+{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}|{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}
+{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}|{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}
+{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}|{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}
+{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}|{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}
+-STATEMENT MATCH (x:N) RETURN x.id AS a, x.id AS b, count(*) AS c UNION ALL MATCH (x:N)-[:E]->(y:N) RETURN x.id AS a, y.id AS b, 9 AS c;
+---- 4
+a|a|1
+b|b|1
+a|b|9
+b|a|9
+-STATEMENT MATCH (x:N) RETURN x AS a, x AS b, count(*) AS c UNION ALL MATCH (x:N)-[:E]->(y:N) RETURN x AS a, y AS b, 9 AS c;
+---- 4
+{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}|{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}|1
+{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}|{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}|1
+{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}|{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}|9
+{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}|{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}|9
+-STATEMENT MATCH (x:N) RETURN DISTINCT x AS a, x AS b UNION ALL MATCH (x:N)-[:E]->(y:N) RETURN x AS a, y AS b;
+---- 4
+{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}|{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}
+{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}|{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}
+{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}|{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}
+{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}|{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}
+-STATEMENT MATCH (x:N)-[e:E]->(y:N) RETURN e AS a, e AS b UNION ALL MATCH (x:N)-[e:E]->(y:N)-[f:E]->(z:N) RETURN e AS a, f AS b;
+---- 4
+(0:0)-{_LABEL: E, _ID: 1:0, w: 7}->(0:1)|(0:0)-{_LABEL: E, _ID: 1:0, w: 7}->(0:1)
+(0:1)-{_LABEL: E, _ID: 1:1, w: 8}->(0:0)|(0:1)-{_LABEL: E, _ID: 1:1, w: 8}->(0:0)
+(0:0)-{_LABEL: E, _ID: 1:0, w: 7}->(0:1)|(0:1)-{_LABEL: E, _ID: 1:1, w: 8}->(0:0)
+(0:1)-{_LABEL: E, _ID: 1:1, w: 8}->(0:0)|(0:0)-{_LABEL: E, _ID: 1:0, w: 7}->(0:1)
+-STATEMENT MATCH (x:N)-[:E]->(y:N) RETURN y.v AS a, y.v AS b UNION ALL MATCH (x:N)-[:E]->(y:N) RETURN x.v AS a, y.v AS b;
+---- 4
+2|2
+1|1
+1|2
+2|1
+-STATEMENT MATCH (x:N) RETURN sum(x.v) AS a, sum(x.v) AS b UNION ALL MATCH (x:N) RETURN sum(x.v) AS a, sum(x.v) * 10 AS b;
+---- 2
+3|3
+3|30
+-STATEMENT MATCH (x:N) RETURN x.v AS a, x.v AS b, count(*) AS c UNION ALL MATCH (x:N) RETURN x.v AS a, x.v * 10 AS b, 5 AS c;
+---- 4
+1|1|1
+2|2|1
+1|10|5
+2|20|5
+-STATEMENT MATCH (x:N) RETURN DISTINCT x.v AS a, x.v AS b UNION ALL MATCH (x:N) RETURN x.v AS a, x.v * 10 AS b;
+---- 4
+1|1
+2|2
+1|10
+2|20
+-STATEMENT MATCH (x:N) RETURN x.v AS a, x.v AS b ORDER BY b DESC LIMIT 1 UNION ALL MATCH (x:N) RETURN x.v AS a, x.v * 10 AS b;
+---- 3
+2|2
+1|10
+2|20
+-STATEMENT MATCH (x:N) RETURN x.v, x.v ORDER BY x.v DESC LIMIT 1 UNION ALL MATCH (x:N) RETURN x.v, x.v * 10;
+---- 3
+2|2
+1|10
+2|20
+-STATEMENT MATCH (x:N) RETURN x.id AS a, x.id AS b ORDER BY x.v LIMIT 1 UNION ALL MATCH (x:N) RETURN x.id AS a, 'z' AS b;
+---- 3
+a|a
+a|z
+b|z
+-STATEMENT MATCH (x:N) WITH x.v AS a, x.v AS b RETURN * UNION ALL MATCH (x:N) RETURN x.v AS a, x.v * 10 AS b;
+---- 4
+1|1
+2|2
+1|10
+2|20
+-STATEMENT UNWIND [1, 2] AS u RETURN u AS a, u AS b UNION ALL UNWIND [1, 2] AS u RETURN u AS a, u * 10 AS b;
+---- 4
+1|1
+2|2
+1|10
+2|20
+-STATEMENT WITH {a: NULL, b: 1} AS k RETURN k AS p, k AS q UNION ALL RETURN {a: NULL, b: 2} AS p, {a: NULL, b: 3} AS q;
+---- 2
+{a: , b: 1}|{a: , b: 1}
+{a: , b: 2}|{a: , b: 3}
+-STATEMENT COPY (MATCH (x:N) RETURN x.v, x.v UNION ALL MATCH (x:N) RETURN x.v, x.v * 10) TO "${DATABASE_PATH}/issue1989.csv" (header=true);
+---- ok
+-STATEMENT LOAD FROM "${DATABASE_PATH}/issue1989.csv" (header=false) RETURN *;
+---- 5
+x.v|x.v
+1|1
+2|2
+1|10
+2|20
+-STATEMENT WITH NULL AS k RETURN k AS a, k AS b ORDER BY k + 1 LIMIT 1 UNION ALL RETURN 1 AS a, 2 AS b;
+---- 2
+|
+1|2
+-STATEMENT CREATE NODE TABLE T AS MATCH (x:N) RETURN x.id AS id, x.v AS a, x.v AS b UNION ALL MATCH (x:N) RETURN x.id + '2' AS id, x.v AS a, x.v * 10 AS b;
+---- ok
+-STATEMENT MATCH (t:T) RETURN t.id, t.a, t.b;
+---- 4
+a|1|1
+b|2|2
+a2|1|10
+b2|2|20
+-STATEMENT MATCH p = (x:N)-[:E*1..1]->(y:N) RETURN x.id AS i, length(p) AS a, length(p) AS b UNION ALL MATCH p = (x:N)-[:E*2..2]->(y:N) RETURN x.id AS i, 7 AS a, length(p) AS b;
+---- 4
+a|1|1
+b|1|1
+a|7|2
+b|7|2
+-STATEMENT MATCH p = (x:N {id: 'a'})-[:E*1..1]->(y:N) RETURN p AS a, p AS b UNION ALL MATCH p = (x:N {id: 'a'})-[:E*1..1]->(y:N), q = (z:N {id: 'b'})-[:E*1..1]->(w:N) RETURN p AS a, q AS b;
+---- 2
+{_NODES: [{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]},{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}], _RELS: [(0:0)-{_LABEL: E, _ID: 1:0, w: 7}->(0:1)]}|{_NODES: [{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]},{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}], _RELS: [(0:0)-{_LABEL: E, _ID: 1:0, w: 7}->(0:1)]}
+{_NODES: [{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]},{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}], _RELS: [(0:0)-{_LABEL: E, _ID: 1:0, w: 7}->(0:1)]}|{_NODES: [{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]},{_ID: 0:0, _LABEL: N, id: a, v: 1, l: [1,2]}], _RELS: [(0:1)-{_LABEL: E, _ID: 1:1, w: 8}->(0:0)]}
+# Guard: the first branch's projection keeps the ID of the unwound node that its ORDER BY
+# subquery reads. This returns the same row on main.
+-STATEMENT MATCH (x:N) WITH collect(x) AS xs UNWIND xs AS n RETURN DISTINCT n.id AS i, n.id AS j, n ORDER BY COUNT { MATCH (n)-[e:E]->(:N) WHERE e.w = 7 }, i LIMIT 1 UNION ALL MATCH (x:N) WHERE x.v > 5 RETURN x.id AS i, x.id AS j, x AS n;
+---- 1
+b|b|{_ID: 0:1, _LABEL: N, id: b, v: 2, l: [3]}
+
+-CASE Issue1989RepeatedItemOutsideFirstBranch
+# Guard: these return the same rows on main.
+-STATEMENT CREATE NODE TABLE N(id STRING PRIMARY KEY, v INT64);
+---- ok
+-STATEMENT CREATE (:N {id: 'a', v: 1}), (:N {id: 'b', v: 2});
+---- ok
+-STATEMENT MATCH (x:N) RETURN x.v AS a, x.v * 10 AS b UNION ALL MATCH (x:N) RETURN x.v AS a, x.v AS b;
+---- 4
+1|10
+2|20
+1|1
+2|2
+-STATEMENT MATCH (x:N) RETURN x.v AS a, x.v AS b UNION ALL MATCH (x:N) RETURN x.v AS a, x.v AS b;
+---- 4
+1|1
+2|2
+1|1
+2|2
+-STATEMENT MATCH (x:N) RETURN x.v AS a, x.v AS b;
+---- 2
+1|1
+2|2
+-STATEMENT MATCH (x:N) RETURN x.v + 1 AS a, x.v + 1 AS b UNION ALL MATCH (x:N) RETURN x.v AS a, x.v * 10 AS b;
+---- 4
+2|2
+3|3
+1|10
+2|20
+# A NULL item, typed STRING once the statement is bound.
+-STATEMENT WITH NULL AS k RETURN k AS a, k AS b UNION ALL RETURN NULL AS a, NULL AS b;
+---- 2
+|
+|
+-STATEMENT COPY (MATCH (x:N) RETURN x.v AS a, x.v + 1, x.id) TO "${DATABASE_PATH}/issue1989_names.csv" (header=true);
+---- ok
+-STATEMENT LOAD FROM "${DATABASE_PATH}/issue1989_names.csv" (header=false) RETURN *;
+---- 3
+a|+(x.v,1)|x.id
+1|2|a
+2|3|b
