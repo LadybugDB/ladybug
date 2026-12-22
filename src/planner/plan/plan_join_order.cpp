@@ -101,7 +101,8 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
     // where n3 is from the outer plan) would be a full node-table scan that multiplies cardinality
     // (#697). Such graphs are skipped; the ExpressionsScan provides their nodes, so it is planned
     // with a graph that is not skipped, or on its own. UNNEST_CORRELATED planning joins the plan
-    // back on every correlated node ID, so it needs these graphs planned.
+    // back on every correlated node ID, so it needs these graphs planned. When the pattern has
+    // other parts, planCorrelatedLeg passes the nodes of these graphs in notNullNodeIDs.
     std::vector<bool> skipGraph(queryGraphCollection.getNumQueryGraphs(), false);
     bool anyNonSkipped = false;
     for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
@@ -121,7 +122,6 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
             anyNonSkipped = true;
         }
     }
-    auto bareGraph = skipGraph;
     // If every graph would be skipped, preserve the first one to keep the plan valid.
     if (!anyNonSkipped && queryGraphCollection.getNumQueryGraphs() > 0) {
         skipGraph[0] = false;
@@ -208,19 +208,8 @@ LogicalPlan Planner::planQueryGraphCollection(const QueryGraphCollection& queryG
     for (auto i = 1u; i < planPerQueryGraph.size(); ++i) {
         appendCrossProduct(plan, planPerQueryGraph[i], plan);
     }
-    // In correlated planning the ExpressionsScan replays NULL outer nodes too, and the join back
-    // matches NULL keys, but a NULL node matches no pattern. A pattern that is one bare graph needs
-    // no filter: in OPTIONAL MATCH it adds nothing to the row and a path over a NULL node is NULL,
-    // EXISTS and COUNT already filter their outer nodes, and the binder rejects such a MERGE.
-    if (queryGraphCollection.getNumQueryGraphs() > 1) {
-        for (auto i = 0u; i < queryGraphCollection.getNumQueryGraphs(); ++i) {
-            if (!bareGraph[i]) {
-                continue;
-            }
-            for (auto& node : queryGraphCollection.getQueryGraph(i)->getQueryNodes()) {
-                appendNotNullFilter(node->getInternalID(), plan);
-            }
-        }
+    for (auto& nodeID : info.notNullNodeIDs) {
+        appendNotNullFilter(nodeID, plan);
     }
     // Apply remaining predicates
     expression_vector remainingPredicates;

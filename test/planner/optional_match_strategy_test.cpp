@@ -2,6 +2,7 @@
 #include <vector>
 
 #include "graph_test/private_graph_test.h"
+#include "planner/operator/logical_filter.h"
 #include "planner/operator/logical_operator.h"
 #include "planner/operator/logical_unwind.h"
 #include "planner/planner.h"
@@ -187,6 +188,28 @@ TEST_F(OptionalMatchStrategyTest, SameVariableOuterDrivenStaysCorrelated) {
                         "RETURN a.ID, COUNT(b)");
     EXPECT_TRUE(
         hasOp(root->getLastOperator().get(), planner::LogicalOperatorType::EXPRESSIONS_SCAN));
+}
+
+TEST_F(OptionalMatchStrategyTest, BarePartNodeFilteredOnceOnReplay) {
+    for (auto query : {"MATCH (a:person) WHERE EXISTS { MATCH (a), (c:organisation) "
+                       "WHERE c.score > a.age } RETURN a.ID",
+             "MATCH (a:person) RETURN a.ID, COUNT { MATCH (a), (c:organisation) "
+             "WHERE c.score > a.age }",
+             "MATCH (a:person) OPTIONAL MATCH (a), (c:organisation) WHERE c.score > a.age "
+             "RETURN a.ID, c.ID"}) {
+        auto root = getRoot(query)->getLastOperator();
+        EXPECT_TRUE(hasOp(root.get(), planner::LogicalOperatorType::EXPRESSIONS_SCAN)) << query;
+        std::vector<planner::LogicalOperator*> filters;
+        collectOps(root.get(), planner::LogicalOperatorType::FILTER, filters);
+        auto numNotNull = 0u;
+        for (auto* filter : filters) {
+            if (filter->constCast<planner::LogicalFilter>().getPredicate()->expressionType ==
+                common::ExpressionType::IS_NOT_NULL) {
+                numNotNull++;
+            }
+        }
+        EXPECT_EQ(numNotNull, 1u) << query;
+    }
 }
 
 TEST_F(OptionalMatchStrategyTest, NullFreeOperatorClassification) {
