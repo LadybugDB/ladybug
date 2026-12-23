@@ -356,3 +356,40 @@ Table A has been created.
 ---- 2
 1|2|False
 2|1|False
+
+# Tables that store a property with different types. NULLs and strings too long to be inlined of one
+# table must survive the casts of the other's rows.
+-CASE UnwoundNodesWithDifferentPropertyTypes
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag STRING, tags INT64[]);
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64 PRIMARY KEY, flag INT64);
+---- ok
+-STATEMENT CREATE NODE TABLE C(id INT64 PRIMARY KEY, flag DOUBLE, tags INT64[]);
+---- ok
+-STATEMENT CREATE (:A {id: 1, flag: 'a string that is not inlined, 1', tags: [1, 2]}), (:A {id: 2}), (:A {id: 3, flag: 'a string that is not inlined, 3', tags: [3]});
+---- ok
+-STATEMENT CREATE (:B {id: 11, flag: 123456789012345}), (:B {id: 12, flag: 5}), (:C {id: 21, flag: 1.5, tags: [4]}), (:C {id: 22});
+---- ok
+-STATEMENT MATCH (x:A:B:C) WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.id, properties(nodes(p), 'flag'), properties(nodes(p), 'tags');
+---- 7
+1|[a string that is not inlined, 1]|[[1,2]]
+2|[]|[]
+3|[a string that is not inlined, 3]|[[3]]
+11|[123456789012345]|[]
+12|[5]|[]
+21|[1.500000]|[[4]]
+22|[]|[]
+-STATEMENT MATCH (x:A:B:C) WITH collect(x) AS xs UNWIND xs AS a MATCH (a {flag: 'a string that is not inlined, 3'}) RETURN a.id;
+---- 1
+3
+-STATEMENT MATCH (x:A:B:C) WITH collect(x) AS xs UNWIND xs AS a MATCH (a {flag: ''}) RETURN a.id;
+---- 0
+-STATEMENT MATCH (x:A:B:C) WITH collect(x) AS xs UNWIND xs AS a MATCH (c:B {id: 12}) SET c.flag = 7 WITH a MATCH p = (a) RETURN a.id, properties(nodes(p), 'flag'), a.flag IS NULL;
+---- 7
+1|[a string that is not inlined, 1]|False
+2|[]|True
+3|[a string that is not inlined, 3]|False
+11|[123456789012345]|False
+12|[7]|False
+21|[1.500000]|False
+22|[]|True

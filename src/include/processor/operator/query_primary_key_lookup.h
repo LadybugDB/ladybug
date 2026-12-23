@@ -78,6 +78,9 @@ private:
     std::vector<common::sel_t> inputPositions;
     std::vector<common::sel_t> unmatchedPositions;
     std::vector<common::ValueVector*> outVectors;
+    // A cast resets its whole result vector. With several tables, one that casts therefore fills
+    // vectors of its own, and its rows are copied to the out vectors. Empty for the others.
+    std::vector<std::vector<std::shared_ptr<common::ValueVector>>> tableVectors;
     std::vector<std::unique_ptr<storage::TableScanState>> scanStates;
 };
 

@@ -48,10 +48,21 @@ void QueryPrimaryKeyLookup::initLocalStateInternal(ResultSet* resultSet,
     }
     scanStates.clear();
     scanStates.reserve(tables.size());
+    tableVectors.clear();
+    tableVectors.resize(tables.size());
     auto* mm = MemoryManager::Get(*context->clientContext);
     for (auto i = 0u; i < tables.size(); ++i) {
-        auto state = createNodeTableScanState(tables[i], nodeIDVector, outVectors, mm);
-        tableInfos[i].initScanState(*state, outVectors, context->clientContext);
+        auto vectors = outVectors;
+        if (tables.size() > 1 && tableInfos[i].castsColumns()) {
+            for (auto& vector : vectors) {
+                auto& tableVector = tableVectors[i].emplace_back(
+                    std::make_shared<ValueVector>(vector->dataType.copy(), mm));
+                tableVector->setState(vector->state);
+                vector = tableVector.get();
+            }
+        }
+        auto state = createNodeTableScanState(tables[i], nodeIDVector, vectors, mm);
+        tableInfos[i].initScanState(*state, vectors, context->clientContext);
         scanStates.push_back(std::move(state));
     }
     keyEvaluator->init(*resultSet, context->clientContext);
@@ -149,8 +160,16 @@ bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
                 outputBuffer[i] = perTablePositions[t][i];
             }
             outputSelVector.setToFiltered(count);
+            for (auto& tableVector : tableVectors[t]) {
+                tableVector->resetAuxiliaryBuffer();
+            }
             tables[t]->lookupMultiple(transaction, *scanStates[t]);
             tableInfos[t].castColumns();
+            for (auto c = 0u; c < tableVectors[t].size(); ++c) {
+                for (auto pos : perTablePositions[t]) {
+                    outVectors[c]->copyFromVectorData(pos, tableVectors[t][c].get(), pos);
+                }
+            }
         }
         for (sel_t i = 0; i < outputSize; ++i) {
             outputBuffer[i] = allOutputPositions[i];
