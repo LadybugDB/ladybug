@@ -1,5 +1,7 @@
 #include "binder/query/updating_clause/bound_insert_clause.h"
 
+#include <algorithm>
+
 using namespace lbug::common;
 
 namespace lbug {
@@ -23,6 +25,13 @@ std::vector<const BoundInsertInfo*> BoundInsertClause::getInfos(
         }
     }
     return result;
+}
+
+bool BoundInsertClause::hasPathOver(const Expression& node) const {
+    return std::ranges::any_of(paths, [&](const auto& path) {
+        return std::ranges::any_of(path->getChildren(),
+            [&](const auto& child) { return *child == node; });
+    });
 }
 
 } // namespace binder

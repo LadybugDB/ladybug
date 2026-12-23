@@ -8,8 +8,9 @@ namespace binder {
 
 class BoundInsertClause final : public BoundUpdatingClause {
 public:
-    explicit BoundInsertClause(std::vector<BoundInsertInfo> infos)
-        : BoundUpdatingClause{common::ClauseType::INSERT}, infos{std::move(infos)} {}
+    BoundInsertClause(std::vector<BoundInsertInfo> infos, expression_vector paths)
+        : BoundUpdatingClause{common::ClauseType::INSERT}, infos{std::move(infos)},
+          paths{std::move(paths)} {}
 
     const std::vector<BoundInsertInfo>& getInfos() const { return infos; }
 
@@ -30,6 +31,9 @@ public:
             [](const BoundInsertInfo& info) { return info.tableType == common::TableType::REL; });
     }
 
+    // Whether a named path of the clause contains the node.
+    bool hasPathOver(const Expression& node) const;
+
 private:
     bool hasInfo(const std::function<bool(const BoundInsertInfo& info)>& check) const;
     std::vector<const BoundInsertInfo*> getInfos(
@@ -37,6 +41,7 @@ private:
 
 private:
     std::vector<BoundInsertInfo> infos;
+    expression_vector paths;
 };
 
 } // namespace binder

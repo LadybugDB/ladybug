@@ -3,7 +3,7 @@
 --
 
 # Under USE GRAPH, the graph's tables are the session's own tables, so the properties of their
-# unwound nodes are fetched as for the main database's tables. The main database's A has the same
+# unwound nodes are read as for the main database's tables. The main database's A has the same
 # table ID and other values.
 -CASE UnwoundNodeOfNamedGraph
 -SKIP_FSM_LEAK_CHECK

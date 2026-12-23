@@ -355,7 +355,8 @@ TEST_F(ArrowNodeTableTest, FieldOfNullStructIsNull) {
     ASSERT_TRUE(row->getValue(2)->isNull());
 }
 
-// The properties of an unwound node of an Arrow-backed table come from a join with a scan of it.
+// The properties of an unwound node of an Arrow-backed table come from the list element or, once
+// the query has written, from a join with a scan of the table.
 TEST_F(ArrowNodeTableTest, PropertiesOfUnwoundNodes) {
     std::vector<int32_t> ids = {1, 2, 3};
     std::vector<int32_t> flags = {1, 0, 1};
@@ -390,4 +391,8 @@ TEST_F(ArrowNodeTableTest, PropertiesOfUnwoundNodes) {
         "1|False\n2|True\n3|False\n");
     EXPECT_EQ(rows("RETURN a.id, EXISTS { MATCH (a {flag: 1}) } ORDER BY a.id"),
         "1|True\n2|False\n3|True\n");
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE N(id INT64 PRIMARY KEY)")->isSuccess());
+    EXPECT_EQ(rows("CREATE (:N {id: a.id}) WITH a MATCH p = (a {flag: 1}) "
+                   "RETURN a.id, properties(nodes(p), 'flag') ORDER BY a.id"),
+        "1|[1]\n3|[1]\n");
 }

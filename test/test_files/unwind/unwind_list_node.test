@@ -73,8 +73,8 @@ Bob|ABFsUni
 ---- error
 Binder exception: Cannot bind n as node pattern.
 
-# A path reads the properties of its nodes. A node that UNWIND takes out of a list arrives with
-# its ID alone, so its properties are looked up by that ID.
+# A path reads the properties of its nodes. A node that UNWIND takes out of a list arrives with its
+# ID and the list element, so its properties are added before the clause that reads them.
 -CASE PathOverUnwoundNode
 -STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64);
 ---- ok
@@ -298,8 +298,8 @@ Binder exception: Cannot bind n as node pattern.
 1|2|False
 2|1|False
 
-# The lookup by ID reads only node tables of the database's own storage. The properties of a node
-# of a partitioned table come from a scan joined on the ID.
+# The lookup by ID reads only node tables of the database's own storage. After a write, the
+# properties of a node of a partitioned table come from a scan joined on the ID.
 -CASE UnwoundNodeOfPartitionedTable
 -STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64, name STRING) PARTITION BY HASH (name) PARTITIONS 1;
 ---- 1
@@ -393,3 +393,75 @@ Table A has been created.
 12|[7]|False
 21|[1.500000]|False
 22|[]|True
+# More rows than fit in one vector.
+-STATEMENT UNWIND range(1000, 5999) AS i CREATE (:A {id: i, flag: 'a string that is not inlined, ' + to_string(i)}), (:B {id: i, flag: i});
+---- ok
+-STATEMENT MATCH (x:A:B) WHERE x.id >= 1000 WITH collect(x) AS xs UNWIND xs AS a MATCH (c:C {id: 22}) SET c.flag = 2.5 WITH a MATCH p = (a) RETURN label(a), count(*), count(DISTINCT properties(nodes(p), 'flag')[1]), min(properties(nodes(p), 'flag')[1]), max(properties(nodes(p), 'flag')[1]);
+---- 2
+A|5000|5000|a string that is not inlined, 1000|a string that is not inlined, 5999
+B|5000|5000|1000|5999
+
+# Until the query writes, the properties come from the list element, also after a WITH.
+-CASE PropertiesFromListElement
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64);
+---- ok
+-STATEMENT CREATE REL TABLE S(FROM A TO A);
+---- ok
+-STATEMENT CREATE REL TABLE T(FROM A TO A);
+---- ok
+-STATEMENT CREATE (:A {id: 1, flag: 1}), (:A {id: 2, flag: 1}), (:A {id: 3});
+---- ok
+-STATEMENT MATCH (a:A {id: 1}), (c:A {id: 2}) CREATE (a)-[:S]->(c), (c)-[:S]->(a);
+---- ok
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a, a.id AS k WHERE k > 1 MATCH p = (a) RETURN k, properties(nodes(p), 'flag');
+---- 2
+2|[1]
+3|[]
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH DISTINCT a RETURN a.id, EXISTS { MATCH (a {flag: 1})-[:S]->() };
+---- 3
+1|True
+2|True
+3|False
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a CREATE p = (a)-[:T]->(a) RETURN a.id, properties(nodes(p), 'flag');
+---- 3
+1|[1,1]
+2|[1,1]
+3|[,]
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a WITH a CREATE p = (a)-[:T]->(a) RETURN a.id, properties(nodes(p), 'flag');
+---- 3
+1|[1,1]
+2|[1,1]
+3|[,]
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs UNWIND xs AS a CREATE p = (a), (:A {id: a.id + 10}) RETURN a.id, properties(nodes(p), 'flag');
+---- 3
+1|[1]
+2|[1]
+3|[]
+-STATEMENT MATCH (x:A) WHERE x.id < 10 WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a)-[:S]->(c) SET c.flag = 7 RETURN a.id, properties(nodes(p), 'flag')[2];
+---- 2
+1|7
+2|7
+# After a write they come from the table, whichever plan the write is in.
+-STATEMENT MATCH (x:A) WHERE x.id < 3 WITH collect(x) AS xs MATCH (c:A) WHERE c.id < 3 SET c.flag = 8 WITH DISTINCT xs UNWIND xs AS a MATCH p = (a {flag: 8}) RETURN a.id, a.flag, properties(nodes(p), 'flag');
+---- 2
+1|7|[8]
+2|7|[8]
+-STATEMENT MATCH (x:A) WHERE x.id < 3 WITH collect(x) AS xs UNWIND xs AS a MATCH (c:A) WHERE c.id < 3 SET c.flag = 9 RETURN DISTINCT a.id, EXISTS { MATCH (d:A) WHERE d.id = a.id AND EXISTS { MATCH (a {flag: 9}) } };
+---- 2
+1|True
+2|True
+-STATEMENT MATCH (x:A) WHERE x.id < 3 WITH collect(x) AS xs UNWIND xs AS a MATCH (c:A) WHERE c.id < 3 SET c.flag = 10 WITH DISTINCT a CREATE p = (a)-[:T]->(a) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[10,10]
+2|[10,10]
+# Each branch of a UNION builds its own list, so a write in one does not make the other's stale.
+-STATEMENT MATCH (x:A) WHERE x.id < 3 SET x.flag = 11 RETURN x.id AS id, [x.flag] AS flags UNION ALL MATCH (x:A) WHERE x.id = 3 WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.id AS id, properties(nodes(p), 'flag') AS flags;
+---- 3
+1|[11]
+2|[11]
+3|[]
+# A CREATE without a path between a write and the read.
+-STATEMENT MATCH (x:A) WHERE x.id < 3 WITH collect(x) AS xs UNWIND xs AS a MATCH (c:A) WHERE c.id < 3 SET c.flag = 12 CREATE (a)-[:T]->(c) WITH DISTINCT a MATCH p = (a) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[12]
+2|[12]
