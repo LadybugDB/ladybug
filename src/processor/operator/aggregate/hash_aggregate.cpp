@@ -146,6 +146,16 @@ void HashAggregateSharedState::resetForReuse() {
     }
 }
 
+void HashAggregateSharedState::releaseExecutionState() {
+    std::unique_lock lck{mtx};
+    std::unique_ptr<common::InMemOverflowBuffer> buf;
+    while (overflow.pop(buf)) {}
+    globalPartitions[0].hashTable->releaseStorage();
+    for (size_t i = 1; i < globalPartitions.size(); i++) {
+        globalPartitions[i].hashTable.reset();
+    }
+}
+
 std::pair<uint64_t, uint64_t> HashAggregateSharedState::getNextRangeToRead() {
     std::unique_lock lck{mtx};
     auto startOffset = currentOffset.load();

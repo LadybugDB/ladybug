@@ -890,5 +890,17 @@ void AggregateHashTable::clear() {
     }
 }
 
+void AggregateHashTable::releaseStorage() {
+    hashSlotsBlocks.clear();
+    factorizedTable =
+        std::make_unique<FactorizedTable>(memoryManager, factorizedTable->getTableSchema()->copy());
+    for (auto i = 0u; i < distinctHashTables.size(); i++) {
+        if (distinctHashTables[i]) {
+            distinctHashTables[i]->releaseStorage();
+        }
+        distinctHashEntriesProcessed[i] = 0;
+    }
+}
+
 } // namespace processor
 } // namespace lbug

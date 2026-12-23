@@ -2062,6 +2062,23 @@ TEST_F(ApiTest, ExecutionReleasesTopKRows) {
         "UNWIND range(1, $n) AS x RETURN x ORDER BY x LIMIT 500000", "n", 1000000);
 }
 
+TEST_F(ApiTest, ExecutionReleasesGroups) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x WITH x AS k, count(*) AS c RETURN count(*)", "n", 800000);
+}
+
+// Several threads spread the groups over all partitions of the shared state.
+TEST_F(ApiTest, ExecutionReleasesGroupsOfAllPartitions) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x WITH x AS k, count(*) AS c RETURN count(*)", "n", 800000, 4);
+}
+
+TEST_F(ApiTest, ExecutionReleasesDistinctValuesOfGroups) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x WITH x % 1000 AS k, count(DISTINCT x) AS c RETURN count(*)", "n",
+        800000);
+}
+
 TEST_F(ApiTest, ExecutionReleasesCollectedList) {
     assertExecutionReleasesCollectedRows({}, "UNWIND range(1, $n) AS x RETURN size(collect(x))",
         "n", 1500000);
