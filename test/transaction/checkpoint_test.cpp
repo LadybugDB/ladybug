@@ -440,6 +440,7 @@ TEST_F(CheckpointRetryAfterFailureTest, FailedCheckpointKeepsPagesOfUnchangedArt
     ASSERT_TRUE(conn->query("MATCH (a:test {id: 1}) SET a.name = 'changed';")->isSuccess());
     checkpoint();
     const auto pageBeforeFailure = indexPage();
+    ASSERT_NE(pageBeforeFailure, "no index");
     failCheckpoint();
     EXPECT_EQ(indexPage(), pageBeforeFailure);
     // The next checkpoint leaves the index alone and writes the other table to free pages.
