@@ -1113,6 +1113,15 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
                     result = localDatabase->queryProcessor->execute(physicalPlan.get(),
                         executionContext.get());
                 }
+                if (cachedStatement->physicalPlanCache) {
+                    try {
+                        physicalPlan->lastOperator->releaseExecutionState();
+                    } catch (...) {
+                        // The execution succeeded; dropping the plans frees the same rows.
+                        clearCachedPhysicalPlan(*cachedStatement);
+                        pooledPlan = false;
+                    }
+                }
                 // Recycle fast-path plans for reuse by later executions on this thread.
                 // Mapper-built plans are always fresh (and may carry baked parameters),
                 // so only pooled/template-cloned plans go back. Skipped on exception:

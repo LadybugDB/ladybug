@@ -1841,10 +1841,10 @@ TEST_F(ApiTest, DestroyPreparedStatementWhileAnotherExecutes) {
     ASSERT_EQ(firstWrong, "");
 }
 
-static std::unique_ptr<Database> createSmallBufferPoolDatabase() {
+static std::unique_ptr<Database> createSmallBufferPoolDatabase(uint64_t numThreads = 1) {
     SystemConfig config;
     config.bufferPoolSize = 64 * 1024 * 1024;
-    config.maxNumThreads = 1;
+    config.maxNumThreads = numThreads;
     return std::make_unique<Database>(":memory:", config);
 }
 
@@ -2018,4 +2018,90 @@ TEST_F(ApiTest, PreparedStatementRebindsAfterProjectedGraphDropped) {
     ASSERT_FALSE(result->isSuccess());
     ASSERT_NE(result->getErrorMessage().find("Graph pg does not exist."), std::string::npos)
         << result->getErrorMessage();
+}
+
+// A cached plan's template shares operator states with the plan that ran. A successful execution
+// must not leave the rows those states collected in the buffer pool once its result is closed
+// (#1935). The statement runs twice, so the second execution starts from released states.
+static void assertExecutionReleasesCollectedRows(const std::vector<const char*>& setup,
+    const char* query, const char* parameter, int64_t value, uint64_t numThreads = 1) {
+    auto database = createSmallBufferPoolDatabase(numThreads);
+    auto connection = std::make_unique<Connection>(database.get());
+    for (auto setupQuery : setup) {
+        auto result = connection->query(setupQuery);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    auto prepared = connection->prepare(query);
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    std::vector<std::string> firstTuples;
+    for (auto run = 0; run < 2; run++) {
+        auto result =
+            connection->execute(prepared.get(), std::make_pair(std::string(parameter), value));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        firstTuples.push_back(std::to_string(result->getNumTuples()) + " rows, first " +
+                              result->getNext()->toString());
+    }
+    ASSERT_EQ(firstTuples[0], firstTuples[1]);
+    ASSERT_TRUE(cachedPlanExists(connection.get(), *prepared));
+    auto other = connection->query("UNWIND range(1, 1600000) AS x RETURN count(DISTINCT x)");
+    ASSERT_TRUE(other->isSuccess()) << other->getErrorMessage();
+    checkTuple(other->getNext().get(), "1600000\n");
+}
+
+TEST_F(ApiTest, ExecutionReleasesResultRows) {
+    assertExecutionReleasesCollectedRows({}, "UNWIND range(1, $n) AS x RETURN x", "n", 3000000);
+}
+
+TEST_F(ApiTest, ExecutionReleasesSortedRows) {
+    assertExecutionReleasesCollectedRows({}, "UNWIND range(1, $n) AS x RETURN x ORDER BY x", "n",
+        1000000);
+}
+
+TEST_F(ApiTest, ExecutionReleasesTopKRows) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x RETURN x ORDER BY x LIMIT 500000", "n", 1000000);
+}
+
+TEST_F(ApiTest, ExecutionReleasesCollectedList) {
+    assertExecutionReleasesCollectedRows({}, "UNWIND range(1, $n) AS x RETURN size(collect(x))",
+        "n", 1500000);
+}
+
+TEST_F(ApiTest, ExecutionReleasesHashJoinBuildRows) {
+    assertExecutionReleasesCollectedRows({"CREATE NODE TABLE M(id INT64, PRIMARY KEY(id))",
+                                             "UNWIND range(1, 300000) AS x CREATE (:M {id: x})"},
+        "MATCH (a:M), (b:M) WHERE a.id = b.id AND a.id > $z RETURN count(*)", "z", 0);
+}
+
+TEST_F(ApiTest, ExecutionReleasesUnionBranchRows) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x RETURN x UNION ALL UNWIND range(1, $n) AS x RETURN x", "n",
+        1000000);
+}
+
+// The graph of #1933: two parallel edges each way, so the number of paths doubles with every hop.
+TEST_F(ApiTest, ExecutionReleasesVarLengthRows) {
+    assertExecutionReleasesCollectedRows(
+        {"CREATE NODE TABLE N(id INT64, PRIMARY KEY(id))", "CREATE REL TABLE R(FROM N TO N)",
+            "CREATE (:N {id: 0}), (:N {id: 1})",
+            "MATCH (a:N {id: 0}), (b:N {id: 1}) CREATE (a)-[:R]->(b), (a)-[:R]->(b), "
+            "(b)-[:R]->(a), (b)-[:R]->(a)"},
+        "MATCH (a:N {id: $id})-[:R*1..19]->(b:N) RETURN count(*)", "id", 0);
+}
+
+// The result of a cached plan stays readable while the same statement runs again. A guard: it
+// passes without the release as well.
+TEST_F(ApiTest, ResultOutlivesReleasedCachedPlan) {
+    auto prepared = conn->prepare("UNWIND range(1, $n) AS x RETURN x ORDER BY x");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    auto first = conn->execute(prepared.get(), std::make_pair(std::string("n"), int64_t{40000}));
+    ASSERT_TRUE(first->isSuccess()) << first->getErrorMessage();
+    auto second = conn->execute(prepared.get(), std::make_pair(std::string("n"), int64_t{3}));
+    ASSERT_TRUE(second->isSuccess()) << second->getErrorMessage();
+    int64_t sum = 0;
+    while (first->hasNext()) {
+        sum += first->getNext()->getValue(0)->getValue<int64_t>();
+    }
+    ASSERT_EQ(sum, int64_t{40000} * 40001 / 2);
+    ASSERT_EQ(second->getNumTuples(), 3u);
 }

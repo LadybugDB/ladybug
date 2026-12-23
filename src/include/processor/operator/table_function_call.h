@@ -71,6 +71,8 @@ public:
         PhysicalOperator::prepareForReuse(memoryManager);
     }
 
+    void releaseExecutionState() override;
+
     double getProgress(ExecutionContext* context) const override;
 
     std::unique_ptr<PhysicalOperator> copy() override {

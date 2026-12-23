@@ -1,6 +1,7 @@
 #include "processor/operator/table_function_call.h"
 
 #include "binder/expression/expression_util.h"
+#include "function/gds/gds.h"
 #include "processor/execution_context.h"
 
 using namespace lbug::common;
@@ -43,6 +44,15 @@ bool TableFunctionCall::getNextTuplesInternal(ExecutionContext* context) {
     funcOutput->setOutputSize(numTuplesScanned);
     metrics->numOutputTuple.increase(numTuplesScanned);
     return numTuplesScanned != 0;
+}
+
+void TableFunctionCall::releaseExecutionState() {
+    // Only GDS functions collect their output in the shared state. Other states' resetState()
+    // re-arms as well, e.g. reopens a file, so it is not called here.
+    if (auto* gdsState = dynamic_cast<function::GDSFuncSharedState*>(sharedState.get())) {
+        gdsState->factorizedTablePool.resetForReuse();
+    }
+    PhysicalOperator::releaseExecutionState();
 }
 
 void TableFunctionCall::finalizeInternal(ExecutionContext* context) {
