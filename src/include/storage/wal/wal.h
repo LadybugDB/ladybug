@@ -104,6 +104,9 @@ private:
     void syncAppendedCommitsNoLock(std::unique_lock<std::mutex>& lck);
     void flushAndSyncNoLock();
     void writeHeader(main::ClientContext& context);
+    // Recovery replays index maintenance through the extensions, but only the records after the
+    // last checkpoint. The first commit after one therefore loads the extensions again.
+    void writeLoadedExtensions(main::ClientContext& context);
     void removePinnedCheckpointMarkerNoLock(main::ClientContext* context);
 
 private:
@@ -127,6 +130,7 @@ private:
     // Set before serializing a CHECKPOINT record because a failed sync has an ambiguous outcome.
     bool frozenWALHasCheckpointRecord = false;
     bool checkpointRecordMayExist = false;
+    uint64_t numLoadedExtensionsLogged = 0;
 
     // Since most writes to the shared WAL will be flushing local WAL (which has its own checksums),
     // these writes can go through the normal writer. We do still need a checksum writer though for

@@ -11437,5 +11437,88 @@ TEST_F(FailedInPlaceCheckpointTest, ShadowSavepointRollbackRequiresTheActiveSave
     EXPECT_FALSE(shadowFile.hasFailedSavepointRollback());
 }
 
+// Recovery maintains extension indexes only while the extension is loaded, and it replays only
+// the records after the last checkpoint. A LOAD EXTENSION from before that checkpoint must
+// therefore still take effect.
+class ExtensionLoadedAtRecoveryTest : public ReviewFixesTest {
+protected:
+    // Extensions cannot be loaded in WASM.
+    bool prepareOrSkip() {
+#if !defined(LBUG_TEST_REGISTRY_MUTATING_EXTENSION_PATH) || defined(__WASM__)
+        return false;
+#else
+        if (inMemMode || systemConfig->checkpointThreshold == 0 ||
+            !std::filesystem::exists(LBUG_TEST_REGISTRY_MUTATING_EXTENSION_PATH)) {
+            return false;
+        }
+        conn->query("CALL auto_checkpoint=false;");
+        conn->query("CALL force_checkpoint_on_close=false;");
+        return true;
+#endif
+    }
+
+    void loadExtension() {
+#if defined(LBUG_TEST_REGISTRY_MUTATING_EXTENSION_PATH)
+        auto result = conn->query(
+            std::format("LOAD EXTENSION '{}';", LBUG_TEST_REGISTRY_MUTATING_EXTENSION_PATH));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+#endif
+    }
+
+    void expectExtensionLoadedAfterReopen() {
+        conn.reset();
+        database.reset();
+        createDBAndConn();
+        auto result = conn->query("CALL show_loaded_extensions() RETURN *;");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        auto found = false;
+        while (result->hasNext()) {
+            found |= result->getNext()->getValue(0)->getValue<std::string>() == "registry_mutator";
+        }
+        EXPECT_TRUE(found);
+    }
+};
+
+TEST_F(ExtensionLoadedAtRecoveryTest, AfterCheckpoint) {
+    if (!prepareOrSkip()) {
+        GTEST_SKIP();
+    }
+    loadExtension();
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE t(id INT64 PRIMARY KEY);")->isSuccess());
+    expectExtensionLoadedAfterReopen();
+}
+
+// The extension stays loaded when its LOAD rolls back, and the LOAD record is discarded.
+TEST_F(ExtensionLoadedAtRecoveryTest, AfterRolledBackLoad) {
+    if (!prepareOrSkip()) {
+        GTEST_SKIP();
+    }
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE t(id INT64 PRIMARY KEY);")->isSuccess());
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    loadExtension();
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:t {id: 1});")->isSuccess());
+    expectExtensionLoadedAfterReopen();
+}
+
+// A pinned checkpoint leaves its CHECKPOINT record in the middle of the active WAL.
+TEST_F(ExtensionLoadedAtRecoveryTest, AfterPinnedCheckpoint) {
+    if (!prepareOrSkip()) {
+        GTEST_SKIP();
+    }
+    loadExtension();
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE t(id INT64 PRIMARY KEY);")->isSuccess());
+    auto reader = std::make_unique<main::Connection>(database.get());
+    ASSERT_TRUE(reader->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+    ASSERT_TRUE(reader->query("MATCH (n:t) RETURN count(*);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:t {id: 1});")->isSuccess());
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:t {id: 2});")->isSuccess());
+    ASSERT_TRUE(reader->query("COMMIT;")->isSuccess());
+    reader.reset();
+    expectExtensionLoadedAfterReopen();
+}
+
 } // namespace testing
 } // namespace lbug
