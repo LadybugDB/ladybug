@@ -11520,5 +11520,18 @@ TEST_F(ExtensionLoadedAtRecoveryTest, AfterPinnedCheckpoint) {
     expectExtensionLoadedAfterReopen();
 }
 
+// The extension refuses to load once this table exists, so it is loaded only when its LOAD
+// EXTENSION record is replayed before the CREATE NODE TABLE.
+TEST_F(ExtensionLoadedAtRecoveryTest, BeforeLaterRecords) {
+    if (!prepareOrSkip()) {
+        GTEST_SKIP();
+    }
+    loadExtension();
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE extension_loaded_too_late(id INT64 PRIMARY KEY);")
+                    ->isSuccess());
+    expectExtensionLoadedAfterReopen();
+}
+
 } // namespace testing
 } // namespace lbug
