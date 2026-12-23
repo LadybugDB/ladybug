@@ -1,5 +1,9 @@
 #include "processor/processor.h"
 
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
 #include "common/task_system/progress_bar.h"
 #include "common/usdt.h"
 #include "main/client_context.h"
@@ -23,17 +27,145 @@ void narrowSingleMorselScan(Task* task) {
     }
 }
 
+// Indirection that lets a thread's TLS destructor clean up its pool slot without keeping a raw
+// pointer to a ResultSetPool that may already have been destroyed with its database.
+struct ResultSetPoolLiveness {
+    explicit ResultSetPoolLiveness(ResultSetPool* pool) : pool{pool} {}
+
+    std::mutex mtx;
+    ResultSetPool* pool;
+};
+
+struct ResultSetPoolRegistry {
+    std::mutex mtx;
+    std::unordered_map<const ResultSetPool*, std::shared_ptr<ResultSetPoolLiveness>> pools;
+};
+
+ResultSetPoolRegistry& getResultSetPoolRegistry() {
+    // Intentionally leaked so thread-local destructors running during process teardown never
+    // touch a destroyed registry.
+    static auto* registry = new ResultSetPoolRegistry();
+    return *registry;
+}
+
+std::shared_ptr<ResultSetPoolLiveness> getPoolLiveness(ResultSetPool* pool) {
+    auto& registry = getResultSetPoolRegistry();
+    std::lock_guard lock{registry.mtx};
+    auto [it, inserted] = registry.pools.try_emplace(pool);
+    if (inserted) {
+        it->second = std::make_shared<ResultSetPoolLiveness>(pool);
+    }
+    return it->second;
+}
+
+std::shared_ptr<ResultSetPoolLiveness> detachPool(ResultSetPool* pool) {
+    auto& registry = getResultSetPoolRegistry();
+    std::lock_guard lock{registry.mtx};
+    auto it = registry.pools.find(pool);
+    if (it == registry.pools.end()) {
+        return nullptr;
+    }
+    auto liveness = std::move(it->second);
+    registry.pools.erase(it);
+    return liveness;
+}
+
+// Bound the number of idle thread slots kept by the pool. A small set of alternating threads
+// keeps its cached ResultSets for reuse, while thread churn cannot pin one ResultSet per thread
+// until the database closes. Active slots (use_count > 1) are never evicted.
+constexpr size_t MAX_IDLE_THREAD_SLOTS = 8;
+
 } // namespace
+
+struct ResultSetPoolThreadRegistration {
+    struct Registration {
+        const ResultSetPool* pool;
+        std::thread::id threadID;
+        std::weak_ptr<ResultSetPoolLiveness> liveness;
+    };
+
+    std::vector<Registration> registrations;
+
+    void add(const ResultSetPool* pool, std::thread::id threadID,
+        const std::shared_ptr<ResultSetPoolLiveness>& liveness) {
+        for (auto it = registrations.begin(); it != registrations.end();) {
+            if (it->liveness.expired()) {
+                it = registrations.erase(it);
+                continue;
+            }
+            if (it->pool == pool) {
+                it->threadID = threadID;
+                it->liveness = liveness;
+                return;
+            }
+            ++it;
+        }
+        registrations.push_back({pool, threadID, liveness});
+    }
+
+    ~ResultSetPoolThreadRegistration() {
+        for (auto& registration : registrations) {
+            auto liveness = registration.liveness.lock();
+            if (!liveness) {
+                continue;
+            }
+            std::lock_guard lock{liveness->mtx};
+            if (liveness->pool != nullptr) {
+                liveness->pool->eraseThread(registration.threadID);
+            }
+        }
+    }
+
+    static ResultSetPoolThreadRegistration& get() {
+        thread_local ResultSetPoolThreadRegistration registration;
+        return registration;
+    }
+};
+
+ResultSetPool::~ResultSetPool() {
+    auto liveness = detachPool(this);
+    if (liveness) {
+        std::lock_guard livenessLock{liveness->mtx};
+        liveness->pool = nullptr;
+        std::lock_guard lock{mtx};
+        entries.clear();
+    } else {
+        std::lock_guard lock{mtx};
+        entries.clear();
+    }
+}
+
+void ResultSetPool::eraseThread(std::thread::id threadID) {
+    std::shared_ptr<ResultSet> discarded;
+    {
+        std::lock_guard lock{mtx};
+        auto it = entries.find(threadID);
+        if (it == entries.end()) {
+            return;
+        }
+        discarded = std::move(it->second.resultSet);
+        entries.erase(it);
+    }
+}
+
+size_t ResultSetPool::getNumCachedThreadSlots() {
+    std::lock_guard lock{mtx};
+    return entries.size();
+}
 
 std::shared_ptr<ResultSet> ResultSetPool::getOrCreate(ResultSetDescriptor* descriptor,
     MemoryManager* memoryManager) {
     const auto threadID = std::this_thread::get_id();
     std::shared_ptr<ResultSet> reusable;
+    bool hasEntry = false;
     {
         std::lock_guard lock{mtx};
-        auto& entry = entries[threadID];
-        if (entry.resultSet && entry.descriptorID == descriptor->id) {
-            reusable = entry.resultSet;
+        auto it = entries.find(threadID);
+        if (it != entries.end()) {
+            hasEntry = true;
+            if (it->second.resultSet && it->second.descriptorID == descriptor->id) {
+                reusable = it->second.resultSet;
+            }
         }
     }
     if (reusable) {
@@ -43,15 +175,35 @@ std::shared_ptr<ResultSet> ResultSetPool::getOrCreate(ResultSetDescriptor* descr
         return reusable;
     }
     // First time on this thread, or a different prepared statement: allocate fresh outside the
-    // lock, then swap it in and release the previous ResultSet after unlocking.
+    // lock, then swap it in and release discarded ResultSets after unlocking.
     auto resultSet = std::make_shared<ResultSet>(descriptor, memoryManager);
-    std::shared_ptr<ResultSet> previous;
+    std::vector<std::shared_ptr<ResultSet>> discarded;
     {
         std::lock_guard lock{mtx};
         auto& entry = entries[threadID];
-        previous = std::move(entry.resultSet);
+        if (entry.resultSet) {
+            discarded.push_back(std::move(entry.resultSet));
+        }
         entry.resultSet = resultSet;
         entry.descriptorID = descriptor->id;
+        // Reclaim idle ResultSets cached for other threads once the pool grows past the cap. A
+        // ResultSet with use_count > 1 is currently held by an executing task on its owning
+        // thread (the pool holds the other reference) and must stay cached; use_count == 1 means
+        // that thread is between tasks.
+        for (auto it = entries.begin();
+             entries.size() > MAX_IDLE_THREAD_SLOTS && it != entries.end();) {
+            if (it->first != threadID && it->second.resultSet &&
+                it->second.resultSet.use_count() == 1) {
+                discarded.push_back(std::move(it->second.resultSet));
+                it = entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (!hasEntry) {
+        auto liveness = getPoolLiveness(this);
+        ResultSetPoolThreadRegistration::get().add(this, threadID, liveness);
     }
     return resultSet;
 }

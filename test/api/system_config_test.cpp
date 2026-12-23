@@ -1,8 +1,18 @@
+#include <atomic>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 #include "api_test/api_test.h"
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
 #include "common/exception/buffer_manager.h"
 #include "common/system_config.h"
+#include "processor/processor.h"
+#include "storage/buffer_manager/buffer_manager.h"
+#include "storage/buffer_manager/memory_manager.h"
 #include "storage/file_handle.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
@@ -293,3 +303,157 @@ TEST_F(SystemConfigTest, testResultSetReuseDoesNotOutliveDatabase) {
             "graphIdentitySchemaVersion|qualified-scope-id-v2\n");
     }
 }
+
+// Regression test for https://github.com/LadybugDB/ladybug/issues/2004: every application
+// thread that ran a query kept its ResultSet cached until the database closed, so threads that
+// ran a query and stayed alive pinned the buffer pool until later queries failed. The threads
+// are kept alive until every query has run so each one has a distinct id (joined threads can
+// otherwise reuse an id under glibc).
+#ifndef __SINGLE_THREADED__
+TEST_F(SystemConfigTest, testResultSetPoolReleasesThreadSlots) {
+    systemConfig->readOnly = false;
+    systemConfig->bufferPoolSize = 64 * 1024 * 1024;
+    auto db = std::make_unique<Database>(databasePath, *systemConfig);
+    {
+        auto con = std::make_unique<Connection>(db.get());
+        assertQuery(*con->query("CREATE NODE TABLE N(id INT64 PRIMARY KEY, s STRING)"));
+        assertQuery(
+            *con->query("UNWIND range(1, 5000) AS i CREATE (:N {id: i, s: repeat('x', 400)})"));
+    }
+    constexpr int numThreads = 150;
+    std::mutex mtx;
+    std::condition_variable cv;
+    int turn = 0;
+    bool release = false;
+    int successes = 0;
+    std::vector<std::thread> threads;
+    threads.reserve(numThreads);
+    for (auto i = 0; i < numThreads; ++i) {
+        threads.emplace_back([&, i] {
+            std::unique_lock lk{mtx};
+            cv.wait(lk, [&] { return turn == i; });
+            lk.unlock();
+            bool ok = false;
+            {
+                auto con = std::make_unique<Connection>(db.get());
+                ok = con->query("MATCH (n:N) RETURN n.id, n.s ORDER BY n.id")->isSuccess();
+            }
+            lk.lock();
+            if (ok) {
+                successes++;
+            }
+            turn++;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        });
+    }
+    {
+        std::unique_lock lk{mtx};
+        cv.wait(lk, [&] { return turn == numThreads; });
+        release = true;
+        cv.notify_all();
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    ASSERT_EQ(successes, numThreads);
+}
+
+TEST_F(SystemConfigTest, testEndedThreadReleasesCachedResultSet) {
+    systemConfig->readOnly = false;
+    auto db = std::make_unique<Database>(databasePath, *systemConfig);
+    auto* bufferManager = db->getMemoryManager()->getBufferManager();
+    const auto limit = bufferManager->getUsedMemory() + 10'000'000;
+    std::thread([&] {
+        Connection con(db.get());
+        assertQuery(*con.query("RETURN repeat('x', 20000000)"));
+        ASSERT_GT(bufferManager->getUsedMemory(), limit);
+    }).join();
+    ASSERT_LT(bufferManager->getUsedMemory(), limit);
+}
+
+TEST_F(SystemConfigTest, testThreadExitsAfterOneOfItsDatabasesCloses) {
+    systemConfig->readOnly = false;
+    auto closed = std::make_unique<Database>(":memory:", *systemConfig);
+    auto open = std::make_unique<Database>(":memory:", *systemConfig);
+    auto* bufferManager = open->getMemoryManager()->getBufferManager();
+    const auto limit = bufferManager->getUsedMemory() + 10'000'000;
+    std::promise<void> queried;
+    std::promise<void> closedSignal;
+    std::thread thread([&, closedFuture = closedSignal.get_future()] {
+        {
+            Connection closedCon(closed.get());
+            assertQuery(*closedCon.query("RETURN repeat('x', 1000000)"));
+            Connection openCon(open.get());
+            assertQuery(*openCon.query("RETURN repeat('x', 20000000)"));
+        }
+        queried.set_value();
+        closedFuture.wait();
+    });
+    queried.get_future().wait();
+    EXPECT_GT(bufferManager->getUsedMemory(), limit);
+    closed.reset();
+    closedSignal.set_value();
+    thread.join();
+    ASSERT_LT(bufferManager->getUsedMemory(), limit);
+}
+
+TEST_F(SystemConfigTest, testAlternatingThreadsKeepCachedResultSets) {
+    systemConfig->readOnly = false;
+    auto db = std::make_unique<Database>(":memory:", *systemConfig);
+    auto* pool = &db->getQueryProcessor()->getResultSetPool();
+    ASSERT_EQ(pool->getNumCachedThreadSlots(), 0u);
+    constexpr int numThreads = 2;
+    constexpr int rounds = 3;
+    std::mutex mtx;
+    std::condition_variable cv;
+    int turn = 0;
+    bool release = false;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (auto i = 0; i < numThreads; ++i) {
+        threads.emplace_back([&, i] {
+            Connection con(db.get());
+            auto statement = con.prepare("RETURN $i AS x");
+            for (auto round = 0; round < rounds; ++round) {
+                {
+                    std::unique_lock lk{mtx};
+                    cv.wait(lk, [&] { return turn == round * numThreads + i; });
+                }
+                if (!statement->isSuccess()) {
+                    failures++;
+                } else {
+                    auto result = con.execute(statement.get(),
+                        std::make_pair(std::string("i"), static_cast<int64_t>(round)));
+                    if (!result->isSuccess()) {
+                        failures++;
+                    }
+                }
+                {
+                    std::lock_guard lk{mtx};
+                    turn++;
+                    cv.notify_all();
+                }
+            }
+            {
+                std::unique_lock lk{mtx};
+                cv.wait(lk, [&] { return release; });
+            }
+        });
+    }
+    size_t cachedWhileAlive = 0;
+    {
+        std::unique_lock lk{mtx};
+        cv.wait(lk, [&] { return turn == rounds * numThreads; });
+        cachedWhileAlive = pool->getNumCachedThreadSlots();
+        release = true;
+        cv.notify_all();
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(cachedWhileAlive, static_cast<size_t>(numThreads));
+    EXPECT_EQ(pool->getNumCachedThreadSlots(), 0u);
+}
+#endif

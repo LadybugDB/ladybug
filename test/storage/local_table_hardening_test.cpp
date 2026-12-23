@@ -435,6 +435,116 @@ TEST_F(LocalTableHardeningTest, LocalNodeTableClearAndDirectInsertIndexCommit) {
         (std::vector<offset_t>{0, 1, StorageConstants::MAX_NUM_ROWS_IN_TABLE, 2}));
 }
 
+TEST_F(LocalTableHardeningTest, CommitDeferredIndexSkipsUpdateOfUncommittedRow) {
+    struct MockCommitInsertIndex final : Index {
+        struct MockInsertState final : InsertState {};
+        struct MockDeleteState final : DeleteState {};
+        struct MockUpdateState final : UpdateState {};
+
+        std::vector<offset_t>* updateOffsets;
+        std::vector<offset_t>* commitOffsets;
+        std::vector<std::string>* commitValues;
+
+        MockCommitInsertIndex(IndexInfo info, std::vector<offset_t>* updateOffsets,
+            std::vector<offset_t>* commitOffsets, std::vector<std::string>* commitValues)
+            : Index{std::move(info), std::make_unique<IndexStorageInfo>()},
+              updateOffsets{updateOffsets}, commitOffsets{commitOffsets},
+              commitValues{commitValues} {}
+
+        std::unique_ptr<InsertState> initInsertState(main::ClientContext*, visible_func) override {
+            return std::make_unique<MockInsertState>();
+        }
+        void insert(Transaction*, const ValueVector&, const std::vector<ValueVector*>&,
+            InsertState&) override {}
+        std::unique_ptr<DeleteState> initDeleteState(const Transaction*, MemoryManager*,
+            visible_func) override {
+            return std::make_unique<MockDeleteState>();
+        }
+        void delete_(Transaction*, const ValueVector&, DeleteState&) override {}
+        std::unique_ptr<UpdateState> initUpdateState(main::ClientContext*, column_id_t,
+            visible_func) override {
+            return std::make_unique<MockUpdateState>();
+        }
+        void update(Transaction*, const ValueVector& nodeIDVector, ValueVector&,
+            UpdateState&) override {
+            const auto& sel = nodeIDVector.state->getSelVector();
+            for (auto i = 0u; i < sel.getSelSize(); i++) {
+                updateOffsets->push_back(nodeIDVector.getValue<nodeID_t>(sel[i]).offset);
+            }
+        }
+        bool needCommitInsert() const override { return true; }
+        void commitInsert(Transaction*, const ValueVector& nodeIDVector,
+            const std::vector<ValueVector*>& dataVectors, InsertState&) override {
+            const auto& sel = nodeIDVector.state->getSelVector();
+            for (auto i = 0u; i < sel.getSelSize(); i++) {
+                commitOffsets->push_back(nodeIDVector.getValue<nodeID_t>(sel[i]).offset);
+                commitValues->push_back(
+                    dataVectors[0]
+                        ->getValue<string_t>(dataVectors[0]->state->getSelVector()[i])
+                        .getAsString());
+            }
+        }
+    };
+
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE K(id INT64 PRIMARY KEY, emb STRING);")->isSuccess());
+    table_id_t tableID = INVALID_TABLE_ID;
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    {
+        auto* ctx = getClientContext(*conn);
+        tableID = catalog::Catalog::Get(*ctx)
+                      ->getTableCatalogEntry(Transaction::Get(*ctx), "K")
+                      ->getTableID();
+    }
+    ASSERT_TRUE(conn->query("ROLLBACK;")->isSuccess());
+
+    std::vector<offset_t> updateOffsets;
+    std::vector<offset_t> commitOffsets;
+    std::vector<std::string> commitValues;
+    {
+        auto* ctx = getClientContext(*conn);
+        auto& nodeTable = StorageManager::Get(*ctx)->getTable(tableID)->cast<NodeTable>();
+        IndexInfo info{"mock_commit_insert", "MOCK_COMMIT_INSERT", tableID, {1},
+            {PhysicalTypeID::STRING}, false /* isPrimary */, false /* isBuiltin */};
+        nodeTable.addIndex(std::make_unique<MockCommitInsertIndex>(std::move(info), &updateOffsets,
+            &commitOffsets, &commitValues));
+    }
+
+    ASSERT_TRUE(conn->query("CREATE (:K {id: 1, emb: 'seed'});")->isSuccess());
+    EXPECT_EQ(updateOffsets, (std::vector<offset_t>{}));
+    EXPECT_EQ(commitOffsets, (std::vector<offset_t>{0}));
+    EXPECT_EQ(commitValues, (std::vector<std::string>{"seed"}));
+    updateOffsets.clear();
+    commitOffsets.clear();
+    commitValues.clear();
+
+    // MERGE on a new node updates only the local row; the commit scan must be the sole
+    // insertion into the commit-deferred index, using the committed offset and final value.
+    ASSERT_TRUE(conn->query("MERGE (k:K {id: 2}) SET k.emb = 'merged';")->isSuccess());
+    EXPECT_EQ(updateOffsets, (std::vector<offset_t>{}));
+    EXPECT_EQ(commitOffsets, (std::vector<offset_t>{1}));
+    EXPECT_EQ(commitValues, (std::vector<std::string>{"merged"}));
+
+    // Updating a committed row still updates the index immediately and does not re-insert it.
+    ASSERT_TRUE(conn->query("MERGE (k:K {id: 1}) SET k.emb = 'updated';")->isSuccess());
+    EXPECT_EQ(updateOffsets, (std::vector<offset_t>{0}));
+    EXPECT_EQ(commitOffsets, (std::vector<offset_t>{1}));
+    EXPECT_EQ(commitValues, (std::vector<std::string>{"merged"}));
+    updateOffsets.clear();
+    commitOffsets.clear();
+    commitValues.clear();
+
+    // Manual transactions also defer insertion of the new row to commit.
+    ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(conn->query("MERGE (k:K {id: 3}) ON CREATE SET k.emb = 'tx';")->isSuccess());
+    EXPECT_EQ(updateOffsets, (std::vector<offset_t>{}));
+    ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+    EXPECT_EQ(updateOffsets, (std::vector<offset_t>{}));
+    EXPECT_EQ(commitOffsets, (std::vector<offset_t>{2}));
+    EXPECT_EQ(commitValues, (std::vector<std::string>{"tx"}));
+    EXPECT_EQ(queryRows(*conn, "MATCH (k:K) RETURN k.id, k.emb;"),
+        (std::vector<std::string>{"1|updated", "2|merged", "3|tx"}));
+}
+
 } // namespace
 } // namespace testing
 } // namespace lbug

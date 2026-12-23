@@ -854,10 +854,11 @@ bool NodeTable::tryUpdate(Transaction* transaction, TableUpdateState& updateStat
     if (!transaction->isRecovery() && transaction->getLocalStorage() != nullptr) {
         transaction->getLocalStorage()->registerTableWriter(*this);
     }
+    const auto isUncommitted = transaction->isUnCommitted(*this, nodeOffset);
+    const bool skipDeferredDirectIndex = isUncommitted && shouldDeferDirectInsertIndex(transaction);
     // A secondary ART index takes the transaction's own rows only at commit; lookups read them
-    // from the local table until then.
-    const auto skipArt = transaction->isUnCommitted(*this, nodeOffset);
-    const bool skipDeferredDirectIndex = skipArt && shouldDeferDirectInsertIndex(transaction);
+    // from the local table until then. Commit-deferred indexes (e.g. HNSW) also take uncommitted
+    // rows only at commit, scanning the local table's final values.
     // Indexes that need to read the OLD value from the node table (e.g. FTS re-tokenizing the
     // document being deleted) must be updated before the row is written.
     for (auto i = 0u; i < nodeUpdateState.indexHolders.size(); i++) {
@@ -867,6 +868,7 @@ bool NodeTable::tryUpdate(Transaction* transaction, TableUpdateState& updateStat
         }
         auto index = nodeUpdateState.indexHolders[i]->getIndex();
         if (!nodeUpdateState.needToUpdateIndex(i) || updatesAfterTableWrite(*index) ||
+            (isUncommitted && index->needCommitInsert()) ||
             (skipDeferredDirectIndex && !index->needCommitInsert())) {
             continue;
         }
@@ -893,8 +895,12 @@ bool NodeTable::tryUpdate(Transaction* transaction, TableUpdateState& updateStat
             continue;
         }
         auto index = nodeUpdateState.indexHolders[i]->getIndex();
+        // Uncommitted rows are inserted into commit-deferred indexes (e.g. HNSW) at commit time
+        // from the local table's final values. Updating them here would index the temporary
+        // local offset (>= MAX_NUM_ROWS_IN_TABLE) before the commit scan inserts the committed
+        // row. Secondary ART indexes are handled the same way by their commit delta.
         if (!nodeUpdateState.needToUpdateIndex(i) || !updatesAfterTableWrite(*index) ||
-            (skipArt && isSecondaryArtIndex(*index))) {
+            (isUncommitted && (isSecondaryArtIndex(*index) || index->needCommitInsert()))) {
             continue;
         }
         index->update(transaction, nodeUpdateState.nodeIDVector, nodeUpdateState.propertyVector,

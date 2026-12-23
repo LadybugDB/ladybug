@@ -1,0 +1,81 @@
+-DATASET CSV tinysnb
+
+--
+
+-CASE OrderByAliasReusingBoundName
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN -x AS x ORDER BY x
+-CHECK_ORDER
+---- 3
+-3
+-2
+-1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN -x AS x ORDER BY x DESC LIMIT 1
+---- 1
+-1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN -x AS x ORDER BY x SKIP 1
+-CHECK_ORDER
+---- 2
+-2
+-1
+-STATEMENT UNWIND [3, 1, 2] AS x WITH -x AS x ORDER BY x LIMIT 1 RETURN x
+---- 1
+-3
+-STATEMENT UNWIND [3, 1, 2] AS x WITH -x AS x ORDER BY x LIMIT 2 WHERE x > -3 RETURN x
+---- 1
+-2
+-STATEMENT UNWIND [1, 2] AS x UNWIND [3, 4] AS y RETURN x AS y, y AS x ORDER BY x, y
+-CHECK_ORDER
+---- 4
+1|3
+2|3
+1|4
+2|4
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN -x AS x, x AS y ORDER BY x
+-CHECK_ORDER
+---- 3
+-3|3
+-2|2
+-1|1
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x, x % 2 AS p RETURN -x AS x ORDER BY p, x
+-CHECK_ORDER
+---- 3
+-2
+-3
+-1
+-STATEMENT MATCH (a:person) RETURN a.age AS a ORDER BY a LIMIT 3
+-CHECK_ORDER
+---- 3
+20
+20
+25
+-STATEMENT MATCH (a:person)-[:knows]->(b:person) WHERE a.ID = 0 RETURN b.fName AS a ORDER BY a DESC
+-CHECK_ORDER
+---- 3
+Dan
+Carol
+Bob
+# Keys that repeat an item's expression, DISTINCT and aggregation sort as before.
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN -x AS x ORDER BY -x
+-CHECK_ORDER
+---- 3
+-3
+-2
+-1
+-STATEMENT MATCH (a:person) RETURN a.age AS a ORDER BY a.age DESC LIMIT 3
+-CHECK_ORDER
+---- 3
+83
+45
+40
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN DISTINCT -x AS x ORDER BY x
+-CHECK_ORDER
+---- 3
+-3
+-2
+-1
+-STATEMENT UNWIND [3, 1, 2] AS x RETURN -x AS x, count(*) AS c ORDER BY x
+-CHECK_ORDER
+---- 3
+-3|1
+-2|1
+-1|1

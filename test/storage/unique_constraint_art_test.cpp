@@ -609,5 +609,54 @@ TEST(UniqueConstraintArtRegressionTest, OpenWithoutPersistedConstraintIndexesSup
     std::filesystem::remove_all(tmpDir);
 }
 
+TEST(UniqueConstraintArtRegressionTest, OpenWithoutPersistedRelConstraintIndexRebuildsIndex) {
+    // Issue #1994: opening a pre-v54 database with a UNIQUE constraint on a rel table rebuilds
+    // the missing constraint ART index at open. The rebuild scans the rel table with the
+    // checkpoint transaction, which has no local storage, and must not dereference a null
+    // LocalStorage.
+    const auto tmpDir =
+        std::filesystem::temp_directory_path() / "lbug_issue1994_rel_constraint_test";
+    std::filesystem::remove_all(tmpDir);
+    std::filesystem::create_directories(tmpDir);
+    const auto dbPath = (tmpDir / "test.db").string();
+    {
+        SystemConfig cfg;
+        auto db = std::make_unique<Database>(dbPath, cfg);
+        Connection conn(db.get());
+        ASSERT_TRUE(conn.query("CREATE NODE TABLE A(id STRING PRIMARY KEY);")->isSuccess());
+        ASSERT_TRUE(conn.query("CREATE REL TABLE R(FROM A TO A, n STRING);")->isSuccess());
+        ASSERT_TRUE(conn.query("CREATE (:A {id: 'a'}), (:A {id: 'b'});")->isSuccess());
+        ASSERT_TRUE(
+            conn.query("MATCH (a:A {id: 'a'}), (b:A {id: 'b'}) CREATE (a)-[:R {n: 'x'}]->(b);")
+                ->isSuccess());
+        ASSERT_TRUE(conn.query("CREATE CONSTRAINT r_n FOR ()-[r:R]-() REQUIRE r.n IS UNIQUE;")
+                        ->isSuccess());
+        // Simulate a v52/v53 checkpoint whose constraint catalog entry has no persisted ART index.
+        auto* catalog = db->getCatalog();
+        auto constraints =
+            catalog->getConstraintEntries(&transaction::DUMMY_CHECKPOINT_TRANSACTION);
+        ASSERT_EQ(constraints.size(), 1u);
+        db->getStorageManager()->removeConstraintIndex(constraints[0]->getOID());
+        ASSERT_TRUE(conn.query("CHECKPOINT;")->isSuccess());
+    }
+    {
+        SystemConfig cfg;
+        auto db = std::make_unique<Database>(dbPath, cfg);
+        Connection conn(db.get());
+        auto res = conn.query("MATCH ()-[r:R]->() RETURN r.n;");
+        ASSERT_TRUE(res->isSuccess()) << res->toString();
+        ASSERT_TRUE(res->hasNext());
+        EXPECT_EQ(res->getNext()->getValue(0)->getValue<std::string>(), "x");
+        res = conn.query("MATCH (a:A {id: 'a'}), (b:A {id: 'b'}) CREATE (a)-[:R {n: 'x'}]->(b);");
+        ASSERT_FALSE(res->isSuccess());
+        EXPECT_NE(res->getErrorMessage().find("Unique constraint r_n violated: duplicate key."),
+            std::string::npos);
+        ASSERT_TRUE(
+            conn.query("MATCH (a:A {id: 'a'}), (b:A {id: 'b'}) CREATE (a)-[:R {n: 'y'}]->(b);")
+                ->isSuccess());
+    }
+    std::filesystem::remove_all(tmpDir);
+}
+
 } // namespace testing
 } // namespace lbug

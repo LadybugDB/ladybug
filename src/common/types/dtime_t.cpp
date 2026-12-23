@@ -55,9 +55,11 @@ bool dtime_t::operator>=(const dtime_t& rhs) const {
     return micros >= rhs.micros;
 }
 
-bool Time::tryConvertInternal(const char* buf, uint64_t len, uint64_t& pos, dtime_t& result) {
+bool Time::tryConvertInternal(const char* buf, uint64_t len, uint64_t& pos, dtime_t& result,
+    int32_t& nanos) {
     int32_t hour = -1, min = -1, sec = -1, micros = -1;
     pos = 0;
+    nanos = 0;
 
     if (len == 0) {
         return false;
@@ -122,11 +124,16 @@ bool Time::tryConvertInternal(const char* buf, uint64_t len, uint64_t& pos, dtim
     micros = 0;
     if (pos < len && buf[pos] == '.') {
         pos++;
-        // we expect some microseconds
+        // Six digits make the microseconds and the next three the nanoseconds. Later digits are
+        // dropped.
         int32_t mult = 100000;
+        for (; pos < len && isdigit(buf[pos]) && mult > 0; pos++, mult /= 10) {
+            micros += (buf[pos] - '0') * mult;
+        }
+        mult = 100;
         for (; pos < len && isdigit(buf[pos]); pos++, mult /= 10) {
             if (mult > 0) {
-                micros += (buf[pos] - '0') * mult;
+                nanos += (buf[pos] - '0') * mult;
             }
         }
     }
@@ -136,7 +143,8 @@ bool Time::tryConvertInternal(const char* buf, uint64_t len, uint64_t& pos, dtim
 }
 
 bool Time::tryConvertInterval(const char* buf, uint64_t len, uint64_t& pos, dtime_t& result) {
-    if (!Time::tryConvertInternal(buf, len, pos, result)) {
+    int32_t nanos = 0;
+    if (!Time::tryConvertInternal(buf, len, pos, result, nanos)) {
         return false;
     }
     // check remaining string for non-space characters
@@ -154,7 +162,13 @@ bool Time::tryConvertInterval(const char* buf, uint64_t len, uint64_t& pos, dtim
 // string format is hh:mm:ss[.mmmmmm] (ISO 8601) (m represent microseconds)
 // microseconds is optional, timezone is currently not supported
 bool Time::tryConvertTime(const char* buf, uint64_t len, uint64_t& pos, dtime_t& result) {
-    if (!Time::tryConvertInternal(buf, len, pos, result)) {
+    int32_t nanos = 0;
+    return tryConvertTime(buf, len, pos, result, nanos);
+}
+
+bool Time::tryConvertTime(const char* buf, uint64_t len, uint64_t& pos, dtime_t& result,
+    int32_t& nanos) {
+    if (!Time::tryConvertInternal(buf, len, pos, result, nanos)) {
         return false;
     }
     return result.micros < Interval::MICROS_PER_DAY;

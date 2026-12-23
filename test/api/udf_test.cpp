@@ -246,8 +246,8 @@ TEST_F(ApiTest, BinaryAddNanoSeconds) {
     auto actualResult = TestHelper::convertResultToString(
         *conn->query("MATCH (m:movies) return addNano(m.description.release_ns, "
                      "to_int32(m.description.stars))"));
-    auto expectedResult = std::vector<std::string>{"2011-08-20 11:25:30.123456",
-        "2018-11-13 13:33:11.123456", "2011-02-11 16:44:22.123456"};
+    auto expectedResult = std::vector<std::string>{"2011-08-20 11:25:30.123456702",
+        "2018-11-13 13:33:11.12345671", "2011-02-11 16:44:22.1234568"};
     sortAndCheckTestResults(actualResult, expectedResult);
 }
 

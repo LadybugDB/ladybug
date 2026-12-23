@@ -356,8 +356,7 @@ TEST_F(CardinalityTest, RangeFilterThroughRoundingCast) {
     auto tie = conn->query("MATCH (u:Edge) WHERE CAST(u.x AS INT64) >= 1 RETURN count(*)");
     ASSERT_TRUE(tie->isSuccess());
     EXPECT_EQ(0, tie->getNext()->getValue(0)->getValue<int64_t>());
-    // TIMESTAMP_NS against TIMESTAMP compares as CAST(u.tns AS TIMESTAMP), which gets no
-    // microsecond grid.
+    // A TIMESTAMP constant converts to TIMESTAMP_NS exactly, so u.tns compares in nanoseconds.
     expectFilterEstimate("Edge", "u.tns >= timestamp('2022-09-07 00:59:38.477008')", 100);
     expectFilterEstimate("Edge", "u.tns < timestamp('2022-09-07 00:59:38.477008')", 1);
 }

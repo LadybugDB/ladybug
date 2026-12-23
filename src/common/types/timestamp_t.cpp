@@ -123,18 +123,21 @@ interval_t timestamp_t::operator-(const timestamp_t& rhs) const {
 
 static_assert(sizeof(timestamp_t) == sizeof(int64_t), "timestamp_t was padded");
 
-bool Timestamp::tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& result) {
+// nanos receives the seventh to ninth fractional digits of the seconds.
+static bool tryConvertTimestampParts(const char* str, uint64_t len, timestamp_t& result,
+    int32_t& nanos) {
     uint64_t pos = 0;
     date_t date;
     dtime_t time;
     bool hasOffset = false;
+    nanos = 0;
 
     if (!Date::tryConvertDate(str, len, pos, date, true /*allowTrailing*/)) {
         return false;
     }
     if (pos == len) {
         // no time: only a date
-        result = fromDateTime(date, dtime_t(0));
+        result = Timestamp::fromDateTime(date, dtime_t(0));
         return true;
     }
     // try to parse a time field
@@ -142,7 +145,7 @@ bool Timestamp::tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& 
         pos++;
     }
     uint64_t time_pos = 0;
-    if (!Time::tryConvertTime(str + pos, len - pos, time_pos, time)) {
+    if (!Time::tryConvertTime(str + pos, len - pos, time_pos, time, nanos)) {
         return false;
     }
     pos += time_pos;
@@ -172,16 +175,40 @@ bool Timestamp::tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& 
         }
     }
     if (!hasOffset) {
-        result = fromDateTime(date, time);
+        result = Timestamp::fromDateTime(date, time);
         return true;
     }
     // An offset that moves the instant out of the range fails the parse.
     try {
-        result = fromDateTime(date, time);
+        result = Timestamp::fromDateTime(date, time);
     } catch (const OverflowException&) {
         return false;
     }
     return true;
+}
+
+bool Timestamp::tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& result) {
+    int32_t nanos = 0;
+    return tryConvertTimestampParts(str, len, result, nanos);
+}
+
+bool Timestamp::tryConvertTimestampNanos(const char* str, uint64_t len, int64_t& result) {
+    timestamp_t micros;
+    int32_t nanos = 0;
+    if (!tryConvertTimestampParts(str, len, micros, nanos)) {
+        return false;
+    }
+    // Near the int64 minimum, micros * 1000 is out of range while micros * 1000 + nanos is not, so
+    // a negative value with nanoseconds starts from the next microsecond up.
+    auto value = micros.value;
+    int64_t offset = nanos;
+    if (value < 0 && nanos > 0) {
+        value += 1;
+        offset -= Interval::NANOS_PER_MICRO;
+    }
+    int64_t scale = Interval::NANOS_PER_MICRO;
+    return function::TryMultiply::operation(value, scale, result) &&
+           function::AddInPlace::operation(result, offset, result);
 }
 
 // string format is YYYY-MM-DDThh:mm:ss[.mmmmmm]
@@ -388,7 +415,7 @@ timestamp_t Timestamp::fromEpochSeconds(int64_t sec) {
 // LCOV_EXCL_STOP
 
 timestamp_t Timestamp::fromEpochNanoSeconds(int64_t ns) {
-    return fromEpochMicroSeconds(ns / 1000);
+    return fromEpochMicroSeconds(temporal::floorDiv(ns, Interval::NANOS_PER_MICRO));
 }
 
 int32_t Timestamp::getTimestampPart(DatePartSpecifier specifier, timestamp_t timestamp) {
@@ -445,11 +472,11 @@ int64_t Timestamp::getEpochNanoSeconds(const timestamp_t& timestamp) {
 }
 
 int64_t Timestamp::getEpochMilliSeconds(const timestamp_t& timestamp) {
-    return timestamp.value / Interval::MICROS_PER_MSEC;
+    return temporal::floorDiv(timestamp.value, Interval::MICROS_PER_MSEC);
 }
 
 int64_t Timestamp::getEpochSeconds(const timestamp_t& timestamp) {
-    return timestamp.value / Interval::MICROS_PER_SEC;
+    return temporal::floorDiv(timestamp.value, Interval::MICROS_PER_SEC);
 }
 
 timestamp_t Timestamp::getCurrentTimestamp() {

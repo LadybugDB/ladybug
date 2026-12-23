@@ -55,6 +55,31 @@ static void validateOrderByFollowedBySkipOrLimitInWithClause(
     }
 }
 
+// A pattern on an unwound variable binds to the node UNWIND kept for it and joins on that node's
+// ID. A projection that passes the variable on carries the ID under any alias, since a later one
+// can give the variable its UNWIND alias back.
+static void projectUnwoundNodeIDs(const BinderScope& scope, BoundProjectionBody& projectionBody) {
+    expression_vector nodeIDs;
+    expression_set seen;
+    for (auto& expr : projectionBody.getProjectionExpressions()) {
+        auto node = scope.getNodeReplacement(*expr);
+        if (node != nullptr && seen.insert(node->getInternalID()).second) {
+            nodeIDs.push_back(node->getInternalID());
+        }
+    }
+    if (nodeIDs.empty()) {
+        return;
+    }
+    auto projectionExprs = projectionBody.getProjectionExpressions();
+    projectionExprs.insert(projectionExprs.end(), nodeIDs.begin(), nodeIDs.end());
+    projectionBody.setProjectionExpressions(std::move(projectionExprs));
+    if (projectionBody.hasAggregateExpressions()) {
+        auto groupByExprs = projectionBody.getGroupByExpressions();
+        groupByExprs.insert(groupByExprs.end(), nodeIDs.begin(), nodeIDs.end());
+        projectionBody.setGroupByExpressions(std::move(groupByExprs));
+    }
+}
+
 BoundWithClause Binder::bindWithClause(const WithClause& withClause, bool hasSubsequentUpdate) {
     auto projectionBody = withClause.getProjectionBody();
     auto projectionList = bindProjectionList(*projectionBody);
@@ -103,6 +128,7 @@ BoundWithClause Binder::bindWithClause(const WithClause& withClause, bool hasSub
     for (auto i = 0u; i < projectionExprs.size(); ++i) {
         addToScope(aliases[i], projectionExprs[i]);
     }
+    projectUnwoundNodeIDs(scope, boundProjectionBody);
     auto boundWithClause = BoundWithClause(std::move(boundProjectionBody));
     if (withClause.hasWhereExpression()) {
         boundWithClause.setWhereExpression(bindWhereExpression(*withClause.getWhereExpression()));
@@ -116,6 +142,11 @@ BoundReturnClause Binder::bindReturnClause(const ReturnClause& returnClause) {
     auto& [projectionExprs, aliases, _] = projectionList;
     auto columnNames = getColumnNames(projectionExprs, aliases);
     auto boundProjectionBody = bindProjectionBody(*projectionBody, projectionList);
+    // After DISTINCT or an aggregation, ORDER BY reads only the projected items.
+    if (boundProjectionBody.hasOrderByExpressions() &&
+        (boundProjectionBody.isDistinct() || boundProjectionBody.hasAggregateExpressions())) {
+        projectUnwoundNodeIDs(scope, boundProjectionBody);
+    }
     auto statementResult = BoundStatementResult();
     DASSERT(columnNames.size() == projectionExprs.size());
     for (auto i = 0u; i < columnNames.size(); ++i) {
@@ -366,13 +397,17 @@ BoundProjectionBody Binder::bindProjectionBody(const parser::ProjectionBody& pro
             expressionBinder.config.bindOrderByAfterAggregate = false;
         } else {
             // An item without an alias has an empty one, which is also the name of an anonymous
-            // pattern element.
+            // pattern element. A key that names an alias is that item, also when the alias reuses a
+            // name bound before the projection.
+            case_insensitive_map_t<std::shared_ptr<Expression>> itemsByAlias;
             for (auto i = 0u; i < aliases.size(); ++i) {
                 if (!aliases[i].empty()) {
                     addToScope(aliases[i], projectionExprs[i]);
+                    itemsByAlias.insert({aliases[i], projectionExprs[i]});
                 }
             }
-            orderByExprs = bindOrderByExpressions(projectionBody.getOrderByExpressions());
+            orderByExprs =
+                bindOrderByExpressions(projectionBody.getOrderByExpressions(), itemsByAlias);
         }
         boundProjectionBody.setOrderByExpressions(std::move(orderByExprs),
             projectionBody.getSortOrders());
@@ -408,11 +443,24 @@ static bool isOrderByKeyTypeSupported(const LogicalType& dataType) {
     }
 }
 
+static std::shared_ptr<Expression> getItemNamedByKey(const ParsedExpression& key,
+    const case_insensitive_map_t<std::shared_ptr<Expression>>& itemsByAlias) {
+    if (key.getExpressionType() != ExpressionType::VARIABLE) {
+        return nullptr;
+    }
+    auto item = itemsByAlias.find(key.constCast<ParsedVariableExpression>().getVariableName());
+    return item == itemsByAlias.end() ? nullptr : item->second;
+}
+
 expression_vector Binder::bindOrderByExpressions(
-    const std::vector<std::unique_ptr<ParsedExpression>>& parsedExprs) {
+    const std::vector<std::unique_ptr<ParsedExpression>>& parsedExprs,
+    const case_insensitive_map_t<std::shared_ptr<Expression>>& itemsByAlias) {
     expression_vector exprs;
     for (auto& parsedExpr : parsedExprs) {
-        auto expr = expressionBinder.bindExpression(*parsedExpr);
+        auto expr = getItemNamedByKey(*parsedExpr, itemsByAlias);
+        if (expr == nullptr) {
+            expr = expressionBinder.bindExpression(*parsedExpr);
+        }
         if (!isOrderByKeyTypeSupported(expr->dataType)) {
             throw BinderException(std::format("Cannot order by {}. Order by {} is not supported.",
                 expr->toString(), expr->dataType.toString()));

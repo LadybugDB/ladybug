@@ -30,18 +30,31 @@ struct ResultSetDescriptor;
 // NEVER reorder/remove data members; ALWAYS append new members at the END (see #971).
 class ResultSetPool {
 public:
+    ~ResultSetPool();
+
     // Returns the ResultSet cached for the calling thread when its descriptor id matches,
     // otherwise allocates a fresh one and caches it. The caller must keep the returned
     // shared_ptr for as long as it uses the ResultSet: a nested query on the same thread may
     // replace the slot, and the pool's own reference is dropped when this database closes.
+    // Idle slots are bounded and threads release their slot on exit, so thread churn cannot
+    // pin the buffer pool until the database closes.
     std::shared_ptr<ResultSet> getOrCreate(ResultSetDescriptor* descriptor,
         storage::MemoryManager* memoryManager);
 
+    // Number of cached thread slots, including any currently held by executing tasks.
+    // Exposed for tests and diagnostics.
+    size_t getNumCachedThreadSlots();
+
 private:
+    friend struct ResultSetPoolThreadRegistration;
+
     struct Entry {
         uint64_t descriptorID = UINT64_MAX;
         std::shared_ptr<ResultSet> resultSet;
     };
+
+    void eraseThread(std::thread::id threadID);
+
     std::mutex mtx;
     std::unordered_map<std::thread::id, Entry> entries;
 };

@@ -97,6 +97,10 @@ public:
 
     LBUG_API static bool tryConvertTimestamp(const char* str, uint64_t len, timestamp_t& result);
 
+    // Like tryConvertTimestamp, but in nanoseconds since the epoch and keeping nine fractional
+    // digits. Fails if the value is outside the int64 range; result is then unspecified.
+    LBUG_API static bool tryConvertTimestampNanos(const char* str, uint64_t len, int64_t& result);
+
     // Extract the date and time from a given timestamp object.
     LBUG_API static void convert(timestamp_t timestamp, date_t& out_date, dtime_t& out_time);
 
@@ -129,9 +133,10 @@ public:
         const std::string& typeID = "TIMESTAMP") {
         // NB: str may be null with len 0 (empty-string storage); std::string(nullptr, 0)
         // is UB, so guard inline here to avoid pulling string_utils.h into the public header tree.
+        const std::string fraction = typeID == "TIMESTAMP_NS" ? "zzzzzzzzz" : "zzzzzz";
         return "Error occurred during parsing " + typeID + ". Given: \"" +
                (str == nullptr ? std::string{} : std::string(str, len)) +
-               "\". Expected format: (YYYY-MM-DD hh:mm:ss[.zzzzzz][+-TT[:tt]])";
+               "\". Expected format: (YYYY-MM-DD hh:mm:ss[." + fraction + "][+-TT[:tt]])";
     }
 
     LBUG_API static timestamp_t getCurrentTimestamp();

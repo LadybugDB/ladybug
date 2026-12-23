@@ -5,6 +5,7 @@
 #include "binder/expression/expression_util.h"
 #include "binder/expression/path_expression.h"
 #include "binder/expression/property_expression.h"
+#include "binder/expression/subquery_expression.h"
 #include "binder/expression_visitor.h"
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
@@ -436,6 +437,42 @@ static void bindProjectionListAsStructField(const expression_vector& projectionL
     }
 }
 
+namespace {
+class PatternValueReadFinder final : public ExpressionVisitor {
+public:
+    explicit PatternValueReadFinder(const Expression& pattern) : pattern{pattern} {}
+    bool found() const { return found_; }
+
+protected:
+    void visitNodeRelExpr(std::shared_ptr<Expression> expr) override {
+        found_ |= expr.get() == &pattern;
+    }
+    void visitSubqueryExpr(std::shared_ptr<Expression> expr) override {
+        auto& subquery = expr->constCast<SubqueryExpression>();
+        if (subquery.hasWhereExpression()) {
+            visit(subquery.getWhereExpression());
+        }
+    }
+
+private:
+    const Expression& pattern;
+    bool found_ = false;
+};
+} // namespace
+
+// The rel of a recursive pattern has no end nodes, so its value cannot be built.
+static void checkNoRelValueRead(const std::shared_ptr<Expression>& predicate,
+    const RelExpression& rel) {
+    auto finder = PatternValueReadFinder(rel);
+    finder.visit(predicate);
+    if (finder.found()) {
+        throw BinderException(
+            std::format("Cannot evaluate {} because it uses {} as a value. A recursive pattern "
+                        "can only read the properties, the ID and the label of {}.",
+                predicate->toString(), rel.toString(), rel.toString()));
+    }
+}
+
 static void checkWeightedShortestPathSupportedType(const LogicalType& type) {
     switch (type.getLogicalTypeID()) {
     case LogicalTypeID::INT8:
@@ -530,6 +567,7 @@ std::shared_ptr<RelExpression> Binder::createRecursiveQueryRel(const parser::Rel
         auto boundRhs = expressionBinder.bindExpression(*rhs);
         boundRhs = expressionBinder.implicitCastIfNecessary(boundRhs, boundLhs->dataType);
         auto predicate = expressionBinder.createEqualityComparisonExpression(boundLhs, boundRhs);
+        checkNoRelValueRead(predicate, *rel);
         relPredicate = expressionBinder.combineBooleanExpressions(ExpressionType::AND, relPredicate,
             predicate);
     }
@@ -541,6 +579,7 @@ std::shared_ptr<RelExpression> Binder::createRecursiveQueryRel(const parser::Rel
         auto wherePredicate = bindWhereExpression(*recursivePatternInfo->whereExpression);
         expressionBinder.config.disableLabelFunctionLiteralRewrite = false;
         for (auto& predicate : wherePredicate->splitOnAND()) {
+            checkNoRelValueRead(predicate, *rel);
             auto collector = DependentVarNameCollector();
             collector.visit(predicate);
             auto dependentVariableNames = collector.getVarNames();
@@ -702,10 +741,10 @@ std::shared_ptr<NodeExpression> Binder::bindQueryNode(const NodePattern& nodePat
     if (scope.contains(parsedName)) { // bind to node in scope
         auto prevVariable = scope.getExpression(parsedName);
         if (!ExpressionUtil::isNodePattern(*prevVariable)) {
-            if (!scope.hasNodeReplacement(parsedName)) {
+            queryNode = scope.getNodeReplacement(parsedName);
+            if (queryNode == nullptr) {
                 throw BinderException(std::format("Cannot bind {} as node pattern.", parsedName));
             }
-            queryNode = scope.getNodeReplacement(parsedName);
             queryNode->addPropertyDataExpr(InternalKeyword::ID, queryNode->getInternalID());
         } else {
             queryNode = std::static_pointer_cast<NodeExpression>(prevVariable);
