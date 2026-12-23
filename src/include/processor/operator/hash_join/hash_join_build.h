@@ -89,10 +89,7 @@ public:
     std::shared_ptr<HashJoinSharedState> getSharedState() const { return sharedState; }
 
     void initGlobalStateInternal(ExecutionContext* context) override;
-    void releaseExecutionState() override {
-        sharedState->resetForReuse();
-        PhysicalOperator::releaseExecutionState();
-    }
+    void releaseExecutionState() { sharedState->resetForReuse(); }
 
     void initLocalStateInternal(ResultSet* resultSet, ExecutionContext* context) override;
 

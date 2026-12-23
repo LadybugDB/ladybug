@@ -188,17 +188,6 @@ public:
         }
     }
 
-    // Frees the rows the shared states collected, once a cached plan has finished executing:
-    // the plan's template shares those states and would otherwise keep them until the next
-    // execution. Runs while the result may still be read, and must not claim buffer-pool memory.
-    // A released state need not be usable: prepareForReuse() and initGlobalState() of the next
-    // execution re-arm it before any operator reads it.
-    virtual void releaseExecutionState() {
-        for (auto& child : children) {
-            child->releaseExecutionState();
-        }
-    }
-
     std::unordered_map<std::string, std::string> getProfilerKeyValAttributes(
         common::Profiler& profiler) const;
     std::vector<std::string> getProfilerAttributes(common::Profiler& profiler) const;

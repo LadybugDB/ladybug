@@ -40,6 +40,7 @@
 #include "planner/operator/scan/logical_scan_node_table.h"
 #include "planner/planner.h"
 #include "processor/operator/sink.h"
+#include "processor/physical_plan_util.h"
 #include "processor/plan_mapper.h"
 #include "processor/processor.h"
 #include "storage/buffer_manager/buffer_manager.h"
@@ -1115,7 +1116,7 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
                 }
                 if (cachedStatement->physicalPlanCache) {
                     try {
-                        physicalPlan->lastOperator->releaseExecutionState();
+                        PhysicalPlanUtil::releaseExecutionState(*physicalPlan->lastOperator);
                     } catch (...) {
                         // The execution succeeded; dropping the plans frees the same rows.
                         clearCachedPhysicalPlan(*cachedStatement);

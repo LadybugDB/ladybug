@@ -165,10 +165,7 @@ public:
         PhysicalOperator::prepareForReuse(memoryManager);
     }
 
-    void releaseExecutionState() override {
-        sharedState->resetForReuse();
-        PhysicalOperator::releaseExecutionState();
-    }
+    void releaseExecutionState() { sharedState->resetForReuse(); }
 
     // Note: The child must be preserved. PlanMapper attaches the aggregate pipeline below this
     // operator, and physical-plan caching relies on copy() producing a complete tree; dropping

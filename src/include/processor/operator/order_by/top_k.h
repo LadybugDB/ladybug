@@ -253,10 +253,7 @@ public:
 
     void finalize(ExecutionContext* /*context*/) override { sharedState->finalize(); }
 
-    void releaseExecutionState() override {
-        sharedState->buffer.reset();
-        PhysicalOperator::releaseExecutionState();
-    }
+    void releaseExecutionState() { sharedState->buffer.reset(); }
 
     std::unique_ptr<PhysicalOperator> copy() override {
         return std::make_unique<TopK>(info.copy(), sharedState, skipNumber, limitNumber,

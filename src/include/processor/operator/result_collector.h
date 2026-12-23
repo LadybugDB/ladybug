@@ -80,7 +80,7 @@ public:
     void finalizeInternal(ExecutionContext* context) override;
 
     void prepareForReuse(storage::MemoryManager* memoryManager) override;
-    void releaseExecutionState() override;
+    void releaseExecutionState();
 
     std::shared_ptr<FactorizedTable> getResultFTable() const override {
         return sharedState->getTable();

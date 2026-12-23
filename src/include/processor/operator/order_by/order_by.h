@@ -54,10 +54,7 @@ public:
         sharedState->combineFTHasNoNullGuarantee();
     }
 
-    void releaseExecutionState() override {
-        sharedState->releaseExecutionState();
-        PhysicalOperator::releaseExecutionState();
-    }
+    void releaseExecutionState() { sharedState->releaseExecutionState(); }
 
     std::unique_ptr<PhysicalOperator> copy() override {
         return std::make_unique<OrderBy>(info.copy(), sharedState, children[0]->copy(), id,

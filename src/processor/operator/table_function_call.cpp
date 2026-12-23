@@ -52,7 +52,6 @@ void TableFunctionCall::releaseExecutionState() {
     if (auto* gdsState = dynamic_cast<function::GDSFuncSharedState*>(sharedState.get())) {
         gdsState->factorizedTablePool.resetForReuse();
     }
-    PhysicalOperator::releaseExecutionState();
 }
 
 void TableFunctionCall::finalizeInternal(ExecutionContext* context) {

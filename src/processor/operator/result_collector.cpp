@@ -69,7 +69,6 @@ void ResultCollector::releaseExecutionState() {
         // The QueryResult owns the rows from here on.
         sharedState->setTable(nullptr);
     }
-    PhysicalOperator::releaseExecutionState();
 }
 
 void ResultCollector::prepareForReuse(storage::MemoryManager* memoryManager) {

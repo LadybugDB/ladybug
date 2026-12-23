@@ -71,7 +71,7 @@ public:
         PhysicalOperator::prepareForReuse(memoryManager);
     }
 
-    void releaseExecutionState() override;
+    void releaseExecutionState();
 
     double getProgress(ExecutionContext* context) const override;
 
