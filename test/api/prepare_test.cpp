@@ -1656,6 +1656,24 @@ TEST_F(ApiTest, RepeatedFileScanCachedPlanExecution1161) {
     ASSERT_EQ(3, runWithV(0));
 }
 
+TEST_F(ApiTest, RepeatedCSVExportCachedPlanExecution2034) {
+    // Regression test for https://github.com/LadybugDB/ladybug/issues/2034: a re-executed export
+    // wrote after the end of the previous one, which left NUL bytes at the start of the file.
+    const auto csvPath = TestHelper::getTempDir("export2034") + "/export2034.csv";
+    auto stmt = conn->prepare("COPY (UNWIND [1, 2, 3] AS x WITH x WHERE x > $n RETURN x) TO '" +
+                              csvPath + "' (header=true)");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto exportWithN = [&](int64_t n) {
+        auto result = conn->execute(stmt.get(), std::make_pair(std::string("n"), n));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        std::ifstream in(csvPath, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    ASSERT_EQ("x\n1\n2\n3\n", exportWithN(0));
+    ASSERT_EQ("x\n1\n2\n3\n", exportWithN(0));
+    ASSERT_EQ("x\n3\n", exportWithN(2));
+}
+
 TEST_F(ApiTest, PreparedCreateAfterAlterTableAdd1158) {
     // Regression test for https://github.com/LadybugDB/ladybug/issues/1158: reusing a
     // parameterized CREATE prepared before ALTER TABLE ADD shifted the new column.
