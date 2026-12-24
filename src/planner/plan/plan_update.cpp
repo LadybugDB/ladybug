@@ -48,7 +48,9 @@ void Planner::planInsertClause(const BoundUpdatingClause& updatingClause, Logica
         // The path of a CREATE reads the properties of the nodes bound before it.
         for (auto& unwound : unwoundNodes) {
             if (insertClause.hasPathOver(*unwound.node)) {
-                appendUnwoundNodeProperties(unwound, {} /* read */, false /* onlyRead */, plan);
+                auto properties = getProperties(*unwound.node);
+                appendUnwoundNodeProperties(unwound, {properties.begin(), properties.end()},
+                    false /* onlyRead */, plan);
             }
         }
         appendAccumulate(plan);

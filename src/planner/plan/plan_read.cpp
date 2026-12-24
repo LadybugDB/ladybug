@@ -105,9 +105,11 @@ static bool hasOnlyLocalTables(const main::ClientContext& context, const NodeExp
     });
 }
 
-// Whether a write runs between the operator that put the expression into scope and this one.
+// Whether a write runs between the operator that put the expression into scope and this one. A
+// CREATE does not count: it changes no property of a node that is already in the rows.
 static bool isWrittenSinceRead(const LogicalOperator& op, const Expression& expression) {
-    if (LogicalOperatorUtils::isUpdate(op.getOperatorType())) {
+    if (op.getOperatorType() != LogicalOperatorType::INSERT &&
+        LogicalOperatorUtils::isUpdate(op.getOperatorType())) {
         return true;
     }
     for (auto i = 0u; i < op.getNumChildren(); ++i) {

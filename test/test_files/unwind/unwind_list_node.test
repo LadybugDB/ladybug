@@ -454,6 +454,18 @@ B|5000|5000|1000|5999
 ---- 2
 1|[10,10]
 2|[10,10]
+-STATEMENT MATCH (x:A) WHERE x.id < 3 WITH collect(x) AS xs UNWIND xs AS a MATCH (a)-[:S]->(c) SET c.flag = 12 CREATE p = (a)-[:T]->(a) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[12,12]
+2|[12,12]
+-STATEMENT MATCH (x:A) WHERE x.id < 3 WITH collect(x) AS xs UNWIND xs AS a MATCH (a)-[:S]->(c) SET c.flag = 14 CREATE (:A {id: a.id + 30}) CREATE p = (a)-[:T]->(a) CREATE q = (a)-[:T]->(a) RETURN a.id, properties(nodes(p), 'flag'), properties(nodes(q), 'flag');
+---- 2
+1|[14,14]|[14,14]
+2|[14,14]|[14,14]
+-STATEMENT MATCH (x:A) WHERE x.id < 3 WITH collect(x) AS xs UNWIND xs AS a MATCH (a)-[:S]->(c) SET c.flag = 13 WITH a MATCH p = (a) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[13]
+2|[13]
 # Each branch of a UNION builds its own list, so a write in one does not make the other's stale.
 -STATEMENT MATCH (x:A) WHERE x.id < 3 SET x.flag = 11 RETURN x.id AS id, [x.flag] AS flags UNION ALL MATCH (x:A) WHERE x.id = 3 WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.id AS id, properties(nodes(p), 'flag') AS flags;
 ---- 3
@@ -465,3 +477,8 @@ B|5000|5000|1000|5999
 ---- 2
 1|[12]
 2|[12]
+# The path of a CREATE has no properties for a node that the query deleted.
+-STATEMENT MATCH (x:A) WHERE x.id < 3 WITH collect(x) AS xs UNWIND xs AS a MATCH (a)-[:S]->(c) DETACH DELETE c CREATE p = (a), (:A {id: a.id + 20}) RETURN a.id, properties(nodes(p), 'flag');
+---- 2
+1|[]
+2|[]
