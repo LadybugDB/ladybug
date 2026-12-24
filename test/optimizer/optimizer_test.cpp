@@ -4678,6 +4678,11 @@ TEST_F(OptimizerTest, AccumulateDropsUnusedColumns) {
         auto result = conn->query(stmt);
         ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
     }
+    auto addNames = [](std::set<std::string>& names, const binder::expression_vector& exprs) {
+        for (auto& expr : exprs) {
+            names.insert(expr->hasAlias() ? expr->getAlias() : expr->toString());
+        }
+    };
     auto payloads = [&](const std::string& query) {
         auto plan = getRoot(query);
         std::vector<planner::LogicalOperator*> ops;
@@ -4685,9 +4690,19 @@ TEST_F(OptimizerTest, AccumulateDropsUnusedColumns) {
             ops);
         std::set<std::string> names;
         for (auto* op : ops) {
-            for (auto& expr : op->constCast<planner::LogicalAccumulate>().getPayloads()) {
-                names.insert(expr->hasAlias() ? expr->getAlias() : expr->toString());
-            }
+            addNames(names, op->constCast<planner::LogicalAccumulate>().getPayloads());
+        }
+        return names;
+    };
+    auto joinBuilds = [&](const std::string& query) {
+        auto plan = getRoot(query);
+        std::vector<planner::LogicalOperator*> ops;
+        collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::HASH_JOIN,
+            ops);
+        std::set<std::string> names;
+        for (auto* op : ops) {
+            addNames(names,
+                op->constCast<planner::LogicalHashJoin>().getExpressionsToMaterialize());
         }
         return names;
     };
@@ -4703,6 +4718,14 @@ TEST_F(OptimizerTest, AccumulateDropsUnusedColumns) {
     EXPECT_EQ(row(follows + "RETURN f.name"), "u2\n");
     EXPECT_TRUE(payloads(follows + "RETURN f.name, size(likes)").contains("likes"));
     EXPECT_EQ(row(follows + "RETURN f.name, size(likes)"), "u2|1\n");
+    // After a write, the rows with the list are the build side of the hash join with the MATCH.
+    const std::string written = "MATCH (u:acc_user)-[:acc_posted]->(p:acc_post) "
+                                "WITH u, collect(p.likes) AS likes SET u.name = 'u1' "
+                                "WITH u, likes MATCH (u)-[:acc_follows]->(f:acc_user) ";
+    EXPECT_FALSE(joinBuilds(written + "RETURN f.name").contains("likes"));
+    EXPECT_EQ(row(written + "RETURN f.name"), "u2\n");
+    EXPECT_TRUE(joinBuilds(written + "RETURN f.name, size(likes)").contains("likes"));
+    EXPECT_EQ(row(written + "RETURN f.name, size(likes)"), "u2|1\n");
     // The planner adds the ACCUMULATE for the subquery.
     const std::string unwound = "MATCH (x:acc_user) WITH collect(x) AS xs UNWIND xs AS a "
                                 "MATCH (a)-[:acc_follows]->(f) ";
