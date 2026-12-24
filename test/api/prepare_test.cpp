@@ -488,6 +488,16 @@ TEST_F(ApiTest, RepeatedPreparedExportDatabase) {
         expectExported();
         std::filesystem::remove_all(exportPath);
     }
+    // A plain EXPLAIN does not run the export, so its plan can be reused.
+    for (const std::string prefix : {"EXPLAIN ", "EXPLAIN LOGICAL "}) {
+        auto stmt = exportConn.prepare(prefix + "EXPORT DATABASE '" + exportPath + "'");
+        ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+        for (auto i = 0; i < 2; i++) {
+            auto result = exportConn.execute(stmt.get());
+            ASSERT_TRUE(result->isSuccess()) << prefix << result->getErrorMessage();
+        }
+        std::filesystem::remove_all(exportPath);
+    }
 }
 
 TEST_F(ApiTest, ParameterWith) {

@@ -985,10 +985,10 @@ void recyclePooledPhysicalPlan(CachedPreparedStatement* cachedStatement,
 }
 
 // Mapping an EXPORT DATABASE plan checks and creates the target directory, so every execution has
-// to map its own. The export can be inside a PROFILE.
+// to map its own. A PROFILE runs the export inside it, a plain EXPLAIN does not.
 bool isExportDatabase(const planner::LogicalPlan& plan) {
     auto op = plan.getLastOperator();
-    if (op->getOperatorType() == LogicalOperatorType::EXPLAIN) {
+    if (plan.isProfile()) {
         op = op->getChild(0);
     }
     return op->getOperatorType() == LogicalOperatorType::EXPORT_DATABASE;
