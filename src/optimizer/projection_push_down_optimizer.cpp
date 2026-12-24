@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "binder/expression/lambda_expression.h"
+#include "binder/expression/subquery_expression.h"
 #include "binder/expression_visitor.h"
 #include "function/gds/gds_function_collection.h"
 #include "function/gds/rec_joins.h"
@@ -279,6 +280,13 @@ void ProjectionPushDownOptimizer::visitMerge(LogicalOperator* op) {
     for (auto& info : merge.getOnMatchSetRelInfos()) {
         visitSetInfo(info);
     }
+    // A node MERGE that gets no column besides its keys returns one row per node it creates (see
+    // LogicalMerge), so dropping an aggregate that nothing reads would change the number of rows.
+    for (auto& expression : merge.getChild(0)->getSchema()->getExpressionsInScope()) {
+        if (expression->expressionType == ExpressionType::AGGREGATE_FUNCTION) {
+            collectExpressionsInUse(expression);
+        }
+    }
     collectInternalIDsForPropertiesInUse(op->getChild(0).get());
 }
 
@@ -457,6 +465,22 @@ void ProjectionPushDownOptimizer::collectExpressionsInUse(
         }
         return;
     }
+    case ExpressionType::SUBQUERY: {
+        // The count of a COUNT subquery is computed by its own aggregate, which collectChildren()
+        // does not return.
+        collectExpressionsInUse(expression->constCast<SubqueryExpression>().getCountStarExpr());
+        for (auto& child : ExpressionChildrenCollector::collectChildren(*expression)) {
+            collectExpressionsInUse(child);
+        }
+        return;
+    }
+    case ExpressionType::AGGREGATE_FUNCTION: {
+        aggregatesInUse.insert(expression);
+        for (auto& child : ExpressionChildrenCollector::collectChildren(*expression)) {
+            collectExpressionsInUse(child);
+        }
+        return;
+    }
     default:
         for (auto& child : ExpressionChildrenCollector::collectChildren(*expression)) {
             collectExpressionsInUse(child);
@@ -481,6 +505,11 @@ binder::expression_vector ProjectionPushDownOptimizer::pruneExpressions(
         } break;
         case ExpressionType::PATTERN: {
             if (nodeOrRelInUse.contains(expression)) {
+                expressionsAfterPruning.insert(expression);
+            }
+        } break;
+        case ExpressionType::AGGREGATE_FUNCTION: {
+            if (aggregatesInUse.contains(expression)) {
                 expressionsAfterPruning.insert(expression);
             }
         } break;

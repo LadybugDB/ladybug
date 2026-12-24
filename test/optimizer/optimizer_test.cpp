@@ -27,6 +27,7 @@
 #include "planner/join_order/cost_model.h"
 #include "planner/operator/extend/logical_extend.h"
 #include "planner/operator/extend/logical_recursive_extend.h"
+#include "planner/operator/logical_accumulate.h"
 #include "planner/operator/logical_filter.h"
 #include "planner/operator/logical_hash_join.h"
 #include "planner/operator/logical_intersect.h"
@@ -4660,6 +4661,65 @@ TEST_F(OptimizerTest, LookupJoinDiscountsLargeFilteredOuter) {
     auto result = conn->query(query);
     ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
     ASSERT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 3000);
+}
+
+// A column that nothing above an ACCUMULATE reads is not buffered there, also if it is a collected
+// list, which every row would copy.
+TEST_F(OptimizerTest, AccumulateDropsUnusedColumns) {
+    for (auto stmt : {
+             "CREATE NODE TABLE acc_user(id INT64 PRIMARY KEY, name STRING);",
+             "CREATE NODE TABLE acc_post(id INT64 PRIMARY KEY, likes INT64);",
+             "CREATE REL TABLE acc_posted(FROM acc_user TO acc_post);",
+             "CREATE REL TABLE acc_follows(FROM acc_user TO acc_user);",
+             "CREATE (u:acc_user {id: 1, name: 'u1'}), (f:acc_user {id: 2, name: 'u2'}), "
+             "(p:acc_post {id: 1, likes: 3}), (u)-[:acc_posted]->(p), "
+             "(u)-[:acc_follows]->(f);",
+         }) {
+        auto result = conn->query(stmt);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    auto payloads = [&](const std::string& query) {
+        auto plan = getRoot(query);
+        std::vector<planner::LogicalOperator*> ops;
+        collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::ACCUMULATE,
+            ops);
+        std::set<std::string> names;
+        for (auto* op : ops) {
+            for (auto& expr : op->constCast<planner::LogicalAccumulate>().getPayloads()) {
+                names.insert(expr->hasAlias() ? expr->getAlias() : expr->toString());
+            }
+        }
+        return names;
+    };
+    auto row = [&](const std::string& query) {
+        auto result = conn->query(query);
+        return result->isSuccess() ? result->getNext()->toString() : result->getErrorMessage();
+    };
+    // The planner adds the ACCUMULATE for the subquery.
+    const std::string unwound = "MATCH (x:acc_user) WITH collect(x) AS xs UNWIND xs AS a "
+                                "MATCH (a)-[:acc_follows]->(f) ";
+    const std::string exists = "EXISTS { MATCH (a)-[:acc_posted]->() }";
+    EXPECT_FALSE(payloads(unwound + "RETURN f.id, " + exists).contains("xs"));
+    EXPECT_EQ(row(unwound + "RETURN f.id, " + exists), "2|True\n");
+    EXPECT_TRUE(payloads(unwound + "RETURN f.id, size(xs), " + exists).contains("xs"));
+    EXPECT_EQ(row(unwound + "RETURN f.id, size(xs), " + exists), "2|2|True\n");
+    // The list is read only by a subquery, a lambda, an ORDER BY or an UNWIND.
+    for (auto end : {
+             "WHERE EXISTS { MATCH (q:acc_post) WHERE q.likes IN likes } RETURN f.id",
+             "WHERE any(l IN likes WHERE l = 3) RETURN f.id",
+             "RETURN f.id ORDER BY size(likes)",
+             "UNWIND likes AS l RETURN f.id",
+         }) {
+        EXPECT_EQ(row("MATCH (u:acc_user)-[:acc_posted]->(p:acc_post) "
+                      "WITH u, collect(p.likes) AS likes "
+                      "MATCH (u)-[:acc_follows]->(f:acc_user) " +
+                      std::string(end)),
+            "2\n");
+    }
+    // The count of a COUNT subquery is an aggregate too.
+    EXPECT_EQ(row("MATCH (u:acc_user {id: 1}) RETURN u.id, COUNT { MATCH (p:acc_post) "
+                  "WHERE p.id >= u.id } AS c"),
+        "1|1\n");
 }
 
 } // namespace testing
