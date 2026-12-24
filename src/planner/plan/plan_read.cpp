@@ -143,6 +143,9 @@ bool Planner::tryAppendElementProperties(const UnwoundNode& unwound,
             return false;
         }
         auto field = binder.getExpressionBinder()->bindStructPropertyExpression(element, name);
+        // This binder numbers names from 0 again, so the literal with the field's name could get
+        // the name of a variable of the query, e.g. _0_id.
+        field->getChild(1)->setUniqueName("_field_" + property->getUniqueName());
         field->setUniqueName(property->getUniqueName());
         outputs.insert({field, property});
         projected.push_back(std::move(field));

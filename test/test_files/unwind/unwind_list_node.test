@@ -482,3 +482,22 @@ B|5000|5000|1000|5999
 ---- 2
 1|[]
 2|[]
+
+# A variable of the query can have the name of a property that is read from the list element.
+-CASE VariableNamedLikeProperty
+-STATEMENT CREATE NODE TABLE A(id INT64 PRIMARY KEY, flag INT64, v INT64);
+---- ok
+-STATEMENT CREATE (:A {id: 1, flag: 5, v: 1}), (:A {id: 2, flag: 6, v: 1});
+---- ok
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs, collect(x.id) AS ids UNWIND ids AS id UNWIND xs AS a MATCH p = (a) RETURN id, properties(nodes(p), 'id'), properties(nodes(p), 'flag');
+---- 4
+1|[1]|[5]
+1|[2]|[6]
+2|[1]|[5]
+2|[2]|[6]
+-STATEMENT MATCH (x:A) WITH collect(x) AS xs, collect(x.id) AS ids UNWIND ids AS id UNWIND xs AS a CREATE p = (a), (:A {id: 10 * a.id + id}) RETURN id, properties(nodes(p), 'id'), properties(nodes(p), 'flag');
+---- 4
+1|[1]|[5]
+1|[2]|[6]
+2|[1]|[5]
+2|[2]|[6]
