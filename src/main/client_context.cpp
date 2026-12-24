@@ -984,6 +984,16 @@ void recyclePooledPhysicalPlan(CachedPreparedStatement* cachedStatement,
     pool.push_back(std::move(plan));
 }
 
+// Mapping an EXPORT DATABASE plan checks and creates the target directory, so every execution has
+// to map its own. The export can be inside a PROFILE.
+bool isExportDatabase(const planner::LogicalPlan& plan) {
+    auto op = plan.getLastOperator();
+    if (op->getOperatorType() == LogicalOperatorType::EXPLAIN) {
+        op = op->getChild(0);
+    }
+    return op->getOperatorType() == LogicalOperatorType::EXPORT_DATABASE;
+}
+
 } // namespace
 
 bool ClientContext::isCachedPlanAllowedFor(const PreparedStatement& preparedStatement) const {
@@ -1061,7 +1071,8 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
                                                isCachedPlanAllowedFor(*preparedStatement) &&
                                                !cachedStatement->hasBakedParameters &&
                                                !cachedStatement->hasUncommittedCatalogChanges &&
-                                               !cachedStatement->usesAttachedDatabase;
+                                               !cachedStatement->usesAttachedDatabase &&
+                                               !isExportDatabase(*cachedStatement->logicalPlan);
                 if (cachedPlanAllowed && cachedStatement->physicalPlanCache) {
                     // Fast path: reuse a pooled plan when available, else clone the cached
                     // operator tree template. Avoids the PlanMapper::mapOperator recursion
