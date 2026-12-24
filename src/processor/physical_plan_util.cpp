@@ -1,6 +1,7 @@
 #include "processor/physical_plan_util.h"
 
 #include "processor/operator/aggregate/hash_aggregate.h"
+#include "processor/operator/aggregate/packed_filtered_count.h"
 #include "processor/operator/aggregate/simple_aggregate.h"
 #include "processor/operator/hash_join/hash_join_build.h"
 #include "processor/operator/order_by/order_by.h"
@@ -51,6 +52,9 @@ void PhysicalPlanUtil::releaseExecutionState(PhysicalOperator& op) {
         break;
     case PhysicalOperatorType::TOP_K:
         releaseIf<TopK>(op);
+        break;
+    case PhysicalOperatorType::PACKED_FILTERED_COUNT:
+        releaseIf<PackedFilteredCount>(op);
         break;
     case PhysicalOperatorType::RECURSIVE_EXTEND:
         releaseIf<RecursiveExtend>(op);

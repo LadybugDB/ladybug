@@ -14,10 +14,13 @@
 #include "function/gds/gds.h"
 #include "planner/operator/logical_plan.h"
 #include "planner/operator/sip/logical_semi_masker.h"
+#include "processor/operator/aggregate/packed_filtered_count.h"
+#include "processor/physical_plan.h"
 #include "processor/result/factorized_table.h"
 
 using namespace lbug::common;
 using namespace lbug::main;
+using namespace lbug::processor;
 using namespace lbug::testing;
 
 static void checkTuple(lbug::processor::FlatTuple* tuple, const std::string& groundTruth) {
@@ -2104,6 +2107,48 @@ TEST_F(ApiTest, ExecutionReleasesVarLengthRows) {
             "MATCH (a:N {id: 0}), (b:N {id: 1}) CREATE (a)-[:R]->(b), (a)-[:R]->(b), "
             "(b)-[:R]->(a), (b)-[:R]->(a)"},
         "MATCH (a:N {id: $id})-[:R*1..19]->(b:N) RETURN count(*)", "id", 0);
+}
+
+static const PhysicalOperator* findOperator(const PhysicalOperator* op, PhysicalOperatorType type) {
+    if (op->getOperatorType() == type) {
+        return op;
+    }
+    for (auto i = 0u; i < op->getNumChildren(); i++) {
+        if (auto* found = findOperator(op->getChild(i), type)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+// These counts live on the heap, so the state is checked instead of the buffer pool.
+TEST_F(ApiTest, ExecutionReleasesPackedFilteredCounts) {
+    for (auto query : {"CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))",
+             "CREATE REL TABLE K(FROM P TO P)", "UNWIND range(0, 19) AS i CREATE (:P {id: i})",
+             "MATCH (a:P), (b:P) WHERE b.id = (a.id + 4) % 20 CREATE (a)-[:K]->(b)",
+             "CALL enable_packed_path_extend=true"}) {
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    auto prepared =
+        conn->prepare("MATCH (a:P)-[:K]->(b:P) WHERE (a.id + b.id) % 10 = 0 RETURN a.id, count(*)");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    for (auto run = 0; run < 2; run++) {
+        auto result = conn->execute(prepared.get());
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ((std::vector<std::string>{"13|1", "18|1", "3|1", "8|1"}),
+            TestHelper::convertResultToString(*result));
+        ASSERT_TRUE(cachedPlanExists(conn.get(), *prepared));
+        const auto& manager = conn->getClientContext()->getCachedPreparedStatementManager();
+        const auto& plan = manager.getCachedStatement(prepared->getName())->physicalPlanCache;
+        auto* op =
+            findOperator(plan->lastOperator.get(), PhysicalOperatorType::PACKED_FILTERED_COUNT);
+        ASSERT_NE(op, nullptr);
+        const auto& state = dynamic_cast<const PackedFilteredCount&>(*op).getSharedState();
+        ASSERT_TRUE(state.counts.empty());
+        ASSERT_EQ(state.counts.bucket_count(), decltype(state.counts)().bucket_count());
+        ASSERT_EQ(state.finalizedCounts.capacity(), 0u);
+    }
 }
 
 // The result of a cached plan stays readable while the same statement runs again. A guard: it
