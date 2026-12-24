@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -643,6 +644,156 @@ TEST_F(WalTest, OrdinaryCommitSyncsRegisteredNamespace) {
     EXPECT_EQ(failingFSPtr->getParentDirectorySyncCount(), 1);
     EXPECT_TRUE(failingFSPtr->wasParentDirectorySynced(
         lbug::storage::StorageUtils::getWALFilePath("failing-sync://db")));
+}
+
+// With asynchronous_commit on, a commit returns once its records are in the file, while the sync is
+// still running, and closing the file waits for that sync.
+TEST_F(WalTest, AsynchronousCommitDoesNotWaitForTheSync) {
+    VirtualFileSystem vfs;
+    auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+    auto* failingFSPtr = failingFS.get();
+    vfs.registerFileSystem(std::move(failingFS));
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    lbug::storage::WAL wal("failing-sync://db", false /* readOnly */, false /* enableChecksums */,
+        &vfs);
+    auto first = committedLocalWAL(context, "first");
+    auto second = committedLocalWAL(context, "second");
+
+    failingFSPtr->blockNextSync();
+    EXPECT_EQ(commitError(wal, *first, context), "");
+    failingFSPtr->waitForBlockedSync();
+    EXPECT_EQ(commitError(wal, *second, context), "");
+    const auto walPath = lbug::storage::StorageUtils::getWALFilePath("failing-sync://db");
+    EXPECT_EQ(failingFSPtr->getFileSize(walPath), wal.getFileSize());
+
+    std::atomic<bool> rotated = false;
+    std::thread rotation([&] {
+        EXPECT_TRUE(wal.rotateForCheckpoint(context));
+        rotated = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(rotated);
+    failingFSPtr->releaseSync();
+    rotation.join();
+    EXPECT_FALSE(failingFSPtr->fileOrPathExists(walPath));
+}
+
+TEST_F(WalTest, ClosingSyncsAsynchronousCommits) {
+    VirtualFileSystem vfs;
+    auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+    auto* failingFSPtr = failingFS.get();
+    vfs.registerFileSystem(std::move(failingFS));
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    auto wal = std::make_unique<lbug::storage::WAL>("failing-sync://db", false /* readOnly */,
+        false /* enableChecksums */, &vfs);
+    auto localWAL = committedLocalWAL(context, "first");
+    EXPECT_EQ(commitError(*wal, *localWAL, context), "");
+    wal.reset();
+    EXPECT_EQ(failingFSPtr->getSyncCount(), 1);
+}
+
+// Commits that arrive during a background sync are synced too when the database closes meanwhile.
+TEST_F(WalTest, ClosingDuringABackgroundSyncSyncsLaterCommits) {
+    VirtualFileSystem vfs;
+    auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+    auto* failingFSPtr = failingFS.get();
+    vfs.registerFileSystem(std::move(failingFS));
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    auto wal = std::make_unique<lbug::storage::WAL>("failing-sync://db", false /* readOnly */,
+        false /* enableChecksums */, &vfs);
+    auto first = committedLocalWAL(context, "first");
+    auto second = committedLocalWAL(context, "second");
+    failingFSPtr->blockNextSync();
+    EXPECT_EQ(commitError(*wal, *first, context), "");
+    failingFSPtr->waitForBlockedSync();
+    EXPECT_EQ(commitError(*wal, *second, context), "");
+    std::thread close([&] { wal.reset(); });
+    // Lets the close request reach the thread before its sync ends.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    failingFSPtr->releaseSync();
+    close.join();
+    EXPECT_EQ(failingFSPtr->getSyncCount(), 2);
+}
+
+// A checkpoint that keeps the active WAL syncs the asynchronous commits this way before it starts.
+TEST_F(WalTest, SyncCommitsWaitsForAsynchronousCommits) {
+    VirtualFileSystem vfs;
+    auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+    auto* failingFSPtr = failingFS.get();
+    vfs.registerFileSystem(std::move(failingFS));
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    lbug::storage::WAL wal("failing-sync://db", false /* readOnly */, false /* enableChecksums */,
+        &vfs);
+    auto localWAL = committedLocalWAL(context, "first");
+    failingFSPtr->blockNextSync();
+    EXPECT_EQ(commitError(wal, *localWAL, context), "");
+    std::atomic<bool> synced = false;
+    std::thread sync([&] {
+        wal.syncCommits();
+        synced = true;
+    });
+    failingFSPtr->waitForBlockedSync();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(synced);
+    failingFSPtr->releaseSync();
+    sync.join();
+    EXPECT_EQ(failingFSPtr->getSyncCount(), 1);
+}
+
+TEST_F(WalTest, SynchronousCommitSyncsEarlierAsynchronousCommits) {
+    VirtualFileSystem vfs;
+    auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+    auto* failingFSPtr = failingFS.get();
+    vfs.registerFileSystem(std::move(failingFS));
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    lbug::storage::WAL wal("failing-sync://db", false /* readOnly */, false /* enableChecksums */,
+        &vfs);
+    auto first = committedLocalWAL(context, "first");
+    auto second = committedLocalWAL(context, "second");
+
+    failingFSPtr->blockNextSync();
+    EXPECT_EQ(commitError(wal, *first, context), "");
+    failingFSPtr->waitForBlockedSync();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=false;")->isSuccess());
+    std::atomic<bool> committed = false;
+    std::thread secondCommit([&] {
+        EXPECT_EQ(commitError(wal, *second, context), "");
+        committed = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(committed);
+    failingFSPtr->releaseSync();
+    secondCommit.join();
+    EXPECT_EQ(failingFSPtr->getSyncCount(), 2);
+}
+
+// A failed background sync has no commit to fail, so the next write reports it.
+TEST_F(WalTest, FailedBackgroundSyncFailsTheNextCommit) {
+    VirtualFileSystem vfs;
+    auto failingFS = std::make_unique<FailingSyncFileSystem>(true /* failSync */);
+    auto* failingFSPtr = failingFS.get();
+    vfs.registerFileSystem(std::move(failingFS));
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    lbug::storage::WAL wal("failing-sync://db", false /* readOnly */, false /* enableChecksums */,
+        &vfs);
+    auto first = committedLocalWAL(context, "first");
+    auto second = committedLocalWAL(context, "second");
+
+    failingFSPtr->blockNextSync();
+    EXPECT_EQ(commitError(wal, *first, context), "");
+    failingFSPtr->waitForBlockedSync();
+    failingFSPtr->releaseSync();
+    while (!wal.isPoisoned()) {
+        std::this_thread::yield();
+    }
+    const auto error = commitError(wal, *second, context);
+    EXPECT_NE(error.find("panic state"), std::string::npos) << error;
 }
 
 // The ABORT record of a transaction that failed after its COMMIT record became durable must be
@@ -1682,6 +1833,23 @@ static void commitLargeTornTailRecord(lbug::main::Connection& connection) {
         connection
             .query(std::format("CREATE (:tornbig {{id: 1, s: '{}'}})", std::string(32768, 'x')))
             ->isSuccess());
+}
+
+TEST_F(WalTest, AsynchronousCommitsAroundPinnedCheckpointRecover) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    commitTornTailTables(*conn);
+    auto reader = std::make_unique<lbug::main::Connection>(database.get());
+    ASSERT_TRUE(reader->query("BEGIN TRANSACTION READ ONLY;")->isSuccess());
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE torn4(id INT64 PRIMARY KEY)")->isSuccess());
+    reader.reset();
+    conn.reset();
+    database.reset();
+    createDBAndConn();
+    EXPECT_EQ(tornTailTableCount(*conn), 4u);
 }
 
 // A damaged record with intact records after it is not a torn tail: lenient replay refuses to open

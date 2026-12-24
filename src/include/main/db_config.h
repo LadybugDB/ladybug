@@ -31,6 +31,7 @@ struct DBConfig {
     bool enableSpillingToDisk;
     uint64_t physicalPlanPoolPerThread;
     bool enableInMemoryHashIndex;
+    bool asynchronousCommit = false;
 #if defined(__APPLE__)
     uint32_t threadQos;
 #endif

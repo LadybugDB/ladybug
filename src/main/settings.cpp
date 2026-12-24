@@ -231,6 +231,15 @@ common::Value AutoCheckpointSetting::getSetting(const ClientContext* context) {
     return common::Value(context->getDBConfig()->autoCheckpoint);
 }
 
+void AsynchronousCommitSetting::setContext(ClientContext* context, const common::Value& parameter) {
+    parameter.validateType(inputType);
+    context->getDBConfigUnsafe()->asynchronousCommit = parameter.getValue<bool>();
+}
+
+common::Value AsynchronousCommitSetting::getSetting(const ClientContext* context) {
+    return common::Value(context->getDBConfig()->asynchronousCommit);
+}
+
 void ForceCheckpointClosingDBSetting::setContext(ClientContext* context,
     const common::Value& parameter) {
     parameter.validateType(inputType);
