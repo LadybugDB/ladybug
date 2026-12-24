@@ -27,6 +27,7 @@
 #include "planner/operator/persistent/logical_set.h"
 #include "planner/operator/scan/logical_index_look_up.h"
 #include "planner/operator/scan/logical_query_primary_key_lookup.h"
+#include "planner/operator/sip/logical_semi_masker.h"
 
 using namespace lbug::common;
 using namespace lbug::planner;
@@ -37,6 +38,11 @@ namespace lbug {
 namespace optimizer {
 
 void ProjectionPushDownOptimizer::rewrite(LogicalPlan* plan) {
+    visitOperator(plan->getLastOperator().get());
+}
+
+void ProjectionPushDownOptimizer::pruneAccumulates(LogicalPlan* plan) {
+    onlyAccumulates = true;
     visitOperator(plan->getLastOperator().get());
 }
 
@@ -54,6 +60,9 @@ void ProjectionPushDownOptimizer::visitOperator(LogicalOperator* op) {
 }
 
 void ProjectionPushDownOptimizer::visitPathPropertyProbe(LogicalOperator* op) {
+    if (onlyAccumulates) {
+        return;
+    }
     auto& pathPropertyProbe = op->cast<LogicalPathPropertyProbe>();
     auto child = pathPropertyProbe.getChild(0);
     DASSERT(child->getOperatorType() == LogicalOperatorType::RECURSIVE_EXTEND);
@@ -80,6 +89,9 @@ void ProjectionPushDownOptimizer::visitExtend(LogicalOperator* op) {
     auto& extend = op->cast<LogicalExtend>();
     const auto boundNodeID = extend.getBoundNode()->getInternalID();
     collectExpressionsInUse(boundNodeID);
+    if (onlyAccumulates) {
+        return;
+    }
     const auto nbrNodeID = extend.getNbrNode()->getInternalID();
     extend.setScanNbrID(propertiesInUse.contains(nbrNodeID));
 }
@@ -95,6 +107,16 @@ void ProjectionPushDownOptimizer::visitAccumulate(LogicalOperator* op) {
         return;
     }
     preAppendProjection(op, 0, expressionsAfterPruning);
+}
+
+void ProjectionPushDownOptimizer::visitSemiMasker(LogicalOperator* op) {
+    auto& semiMasker = op->constCast<LogicalSemiMasker>();
+    collectExpressionsInUse(semiMasker.getKey());
+    if (semiMasker.getKeyType() == SemiMaskKeyType::NODE_ID_LIST) {
+        auto& extraInfo = semiMasker.getExtraKeyInfo()->constCast<ExtraNodeIDListKeyInfo>();
+        collectExpressionsInUse(extraInfo.srcNodeID);
+        collectExpressionsInUse(extraInfo.dstNodeID);
+    }
 }
 
 void ProjectionPushDownOptimizer::visitFilter(LogicalOperator* op) {
@@ -113,7 +135,8 @@ void ProjectionPushDownOptimizer::visitHashJoin(LogicalOperator* op) {
         collectExpressionsInUse(probeJoinKey);
         collectExpressionsInUse(buildJoinKey);
     }
-    if (hashJoin.getJoinType() == JoinType::MARK) { // no need to perform push down for mark join.
+    if (onlyAccumulates ||
+        hashJoin.getJoinType() == JoinType::MARK) { // no need to perform push down for mark join.
         return;
     }
     auto expressionsBeforePruning = hashJoin.getExpressionsToMaterialize();
@@ -146,6 +169,9 @@ void ProjectionPushDownOptimizer::visitIntersect(LogicalOperator* op) {
         auto childIdx = i + 1; // skip probe
         auto keyNodeID = intersect.getKeyNodeID(i);
         collectExpressionsInUse(keyNodeID);
+        if (onlyAccumulates) {
+            continue;
+        }
         // Note: we have a potential bug under intersect.cpp. The following code ensures build key
         // and intersect key always appear as the first and second column. Should be removed once
         // the bug is fixed.
@@ -176,6 +202,7 @@ void ProjectionPushDownOptimizer::visitProjection(LogicalOperator* op) {
     // Projection operator defines the start of a projection push down until the next projection
     // operator is seen.
     ProjectionPushDownOptimizer optimizer(this->semantic);
+    optimizer.onlyAccumulates = onlyAccumulates;
     auto& projection = op->constCast<LogicalProjection>();
     for (auto& expression : projection.getExpressionsToProject()) {
         optimizer.collectExpressionsInUse(expression);
@@ -383,6 +410,9 @@ void ProjectionPushDownOptimizer::visitCopyFrom(LogicalOperator* op) {
 }
 
 void ProjectionPushDownOptimizer::visitTableFunctionCall(LogicalOperator* op) {
+    if (onlyAccumulates) {
+        return;
+    }
     auto& tableFunctionCall = op->cast<LogicalTableFunctionCall>();
     std::vector<bool> columnSkips;
     auto expressionInUseByName = [](const auto& expressionsInUse, const auto& column) {

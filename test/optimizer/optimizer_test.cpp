@@ -4695,6 +4695,14 @@ TEST_F(OptimizerTest, AccumulateDropsUnusedColumns) {
         auto result = conn->query(query);
         return result->isSuccess() ? result->getNext()->toString() : result->getErrorMessage();
     };
+    // The semi mask on f adds the ACCUMULATE.
+    const std::string follows = "MATCH (u:acc_user)-[:acc_posted]->(p:acc_post) "
+                                "WITH u, collect(p.likes) AS likes "
+                                "MATCH (u)-[:acc_follows]->(f:acc_user) ";
+    EXPECT_FALSE(payloads(follows + "RETURN f.name").contains("likes"));
+    EXPECT_EQ(row(follows + "RETURN f.name"), "u2\n");
+    EXPECT_TRUE(payloads(follows + "RETURN f.name, size(likes)").contains("likes"));
+    EXPECT_EQ(row(follows + "RETURN f.name, size(likes)"), "u2|1\n");
     // The planner adds the ACCUMULATE for the subquery.
     const std::string unwound = "MATCH (x:acc_user) WITH collect(x) AS xs UNWIND xs AS a "
                                 "MATCH (a)-[:acc_follows]->(f) ";

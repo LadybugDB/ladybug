@@ -25,6 +25,8 @@ namespace optimizer {
 class ProjectionPushDownOptimizer : public LogicalOperatorVisitor {
 public:
     void rewrite(planner::LogicalPlan* plan);
+    // Prunes only the inputs of accumulates, for the ones that were added after rewrite() ran.
+    void pruneAccumulates(planner::LogicalPlan* plan);
     explicit ProjectionPushDownOptimizer(common::PathSemantic semantic) : semantic(semantic) {};
 
 private:
@@ -49,6 +51,7 @@ private:
     void visitMerge(planner::LogicalOperator* op) override;
     void visitCopyFrom(planner::LogicalOperator* op) override;
     void visitTableFunctionCall(planner::LogicalOperator*) override;
+    void visitSemiMasker(planner::LogicalOperator* op) override;
 
     void visitSetInfo(const binder::BoundSetPropertyInfo& info);
     void visitInsertInfo(const planner::LogicalInsertInfo& info);
@@ -67,6 +70,8 @@ private:
     binder::expression_set nodeOrRelInUse;
     binder::expression_set aggregatesInUse;
     common::PathSemantic semantic;
+    // Set by pruneAccumulates(): visit functions of other operators only collect what is in use.
+    bool onlyAccumulates = false;
 };
 
 } // namespace optimizer
