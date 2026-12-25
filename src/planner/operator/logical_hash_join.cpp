@@ -174,20 +174,45 @@ binder::expression_vector LogicalHashJoin::getJoinNodeIDs(
 }
 
 bool LogicalHashJoin::requireFlatProbeKeys() const {
-    // Flatten for multiple join keys.
-    if (joinConditions.size() > 1) {
-        return true;
-    }
-    // Flatten for left join.
+    // Flatten for left and count joins (unmatched probe rows need NULL/0 payloads).
     if (joinType == JoinType::LEFT || joinType == JoinType::COUNT) {
         return true; // TODO(Guodong): fix this. We shouldn't require flatten.
     }
-    auto& [probeKey, buildKey] = joinConditions[0];
-    // Flatten for non-ID-based join.
-    if (probeKey->dataType.getLogicalTypeID() != LogicalTypeID::INTERNAL_ID) {
+    auto probeSchema = children[0]->getSchema();
+    auto buildSchema = children[1]->getSchema();
+    const auto probeKeyGroupPos = probeSchema->getGroupPos(*joinConditions[0].first);
+    if (probeSchema->getGroup(probeKeyGroupPos)->isFlat()) {
         return true;
     }
-    return !isUniqueKeyPreservingSubtree(*children[1], buildKey.get());
+    // A PACKED_EXTEND parent (bound) group is left unflat in the schema even though
+    // ScanRelTable flattens it at runtime (selSize == 1). Flattening here avoids unflat
+    // multi-pass overhead on 1-row batches and prevents aliasing/mutating a parent
+    // SelectionVector referenced by child PackedChildSlices.
+    if (!probeSchema->getChildGroups(probeKeyGroupPos).empty()) {
+        return true;
+    }
+    for (auto i = 1u; i < joinConditions.size(); ++i) {
+        if (probeSchema->getGroupPos(*joinConditions[i].first) != probeKeyGroupPos) {
+            return true;
+        }
+    }
+    if (joinType == JoinType::INNER) {
+        if (buildSchema->getNumGroups() == 1) {
+            return false;
+        }
+        // Build side has multiple groups (unflat FT columns): only unflat-probe when a single
+        // unique ID key guarantees 0-or-1 match.
+        if (joinConditions.size() > 1) {
+            return true;
+        }
+        auto& [probeKey, buildKey] = joinConditions[0];
+        if (probeKey->dataType.getLogicalTypeID() != LogicalTypeID::INTERNAL_ID) {
+            return true;
+        }
+        return !isUniqueKeyPreservingSubtree(*children[1], buildKey.get());
+    }
+    // JoinType::MARK: probe keys in the same unflat group only check existence.
+    return false;
 }
 
 } // namespace planner

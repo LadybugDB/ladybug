@@ -72,6 +72,7 @@ enum class PhysicalOperatorType : uint8_t {
     FLATTEN,
     GROUPED_REACHABLE_COUNT,
     HASH_JOIN_BUILD,
+    HASH_JOIN_FINALIZE,
     HASH_JOIN_PROBE,
     IMPORT_DATABASE,
     INDEX_LOOKUP,

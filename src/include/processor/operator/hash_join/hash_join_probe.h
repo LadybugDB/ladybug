@@ -11,19 +11,27 @@ namespace processor {
 
 struct ProbeState {
     explicit ProbeState()
-        : matchedSelVector{common::DEFAULT_VECTOR_CAPACITY}, nextMatchedTupleIdx{0} {
+        : matchedSelVector{common::DEFAULT_VECTOR_CAPACITY}, nextMatchedTupleIdx{0},
+          numRemaining{0} {
         matchedTuples = std::make_unique<uint8_t*[]>(common::DEFAULT_VECTOR_CAPACITY);
         probedTuples = std::make_unique<uint8_t*[]>(common::DEFAULT_VECTOR_CAPACITY);
+        probeHashes = std::make_unique<common::hash_t[]>(common::DEFAULT_VECTOR_CAPACITY);
+        remainingPos = std::make_unique<common::sel_t[]>(common::DEFAULT_VECTOR_CAPACITY);
         matchedSelVector.setToFiltered();
     }
 
     // Each key corresponds to a pointer with the same hash value from the ht directory.
     std::unique_ptr<uint8_t*[]> probedTuples;
+    // Hash values corresponding to active entries in probedTuples.
+    std::unique_ptr<common::hash_t[]> probeHashes;
+    // Probe-side vector positions for active entries in probedTuples.
+    std::unique_ptr<common::sel_t[]> remainingPos;
     // Pointers to tuples in ht that actually matched.
     std::unique_ptr<uint8_t*[]> matchedTuples;
     // Selective index mapping each probed tuple to its probe side key vector.
     common::SelectionVector matchedSelVector;
     common::sel_t nextMatchedTupleIdx;
+    common::sel_t numRemaining;
 };
 
 struct ProbeDataInfo {

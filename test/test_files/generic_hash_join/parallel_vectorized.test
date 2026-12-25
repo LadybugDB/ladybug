@@ -1,0 +1,157 @@
+-DATASET CSV empty
+
+--
+
+-CASE ParallelBuildAndVectorizedMultiPassProbe
+-STATEMENT CREATE NODE TABLE L(id INT64, k1 INT64, k2 INT64, val INT64, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE NODE TABLE R(id INT64, k1 INT64, k2 INT64, val INT64, PRIMARY KEY (id));
+---- ok
+-STATEMENT COPY L FROM (UNWIND range(0, 9999) AS i RETURN i, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END, i % 4, i % 7);
+---- ok
+-STATEMENT COPY R FROM (UNWIND range(0, 19999) AS i RETURN i, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END, i % 4, i % 11);
+---- ok
+# Many-to-many single-key join: each non-null k1 matches 4 rows in R (multi-pass unflat probe)
+-STATEMENT CALL threads=4;
+---- ok
+-STATEMENT MATCH (a:L), (b:R) WHERE a.k1 = b.k1 RETURN COUNT(*), SUM(a.val), SUM(b.val);
+---- 1
+36000|107980|179968
+-STATEMENT MATCH (a:L), (b:R) WHERE a.k1 = b.k1 AND a.k2 = b.k2 RETURN COUNT(*), SUM(a.val + b.val);
+---- 1
+36000|287948
+# Selective join (hits bloom-tagged slot fast rejection)
+-STATEMENT MATCH (a:L), (b:R) WHERE a.k1 = b.k1 AND b.id < 4000 RETURN COUNT(*), SUM(b.val);
+---- 1
+7200|35958
+# Empty build side
+-STATEMENT MATCH (a:L), (b:R) WHERE a.k1 = b.k1 AND b.id < 0 RETURN COUNT(*);
+---- 1
+0
+# Verify single-threaded matches multi-threaded identically
+-STATEMENT CALL threads=1;
+---- ok
+-STATEMENT MATCH (a:L), (b:R) WHERE a.k1 = b.k1 RETURN COUNT(*), SUM(a.val), SUM(b.val);
+---- 1
+36000|107980|179968
+-STATEMENT MATCH (a:L), (b:R) WHERE a.k1 = b.k1 AND a.k2 = b.k2 RETURN COUNT(*), SUM(a.val + b.val);
+---- 1
+36000|287948
+
+-CASE UnflatMarkJoinNonIdAndMultiKey
+-STATEMENT CREATE NODE TABLE L(id INT64, k1 INT64, k2 INT64, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE NODE TABLE R(id INT64, k1 INT64, k2 INT64, PRIMARY KEY (id));
+---- ok
+-STATEMENT COPY L FROM (UNWIND range(0, 9999) AS i RETURN i, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5000 END, i % 4);
+---- ok
+-STATEMENT COPY R FROM (UNWIND range(0, 9999) AS i RETURN i, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 2500 END, i % 4);
+---- ok
+-STATEMENT CALL threads=4;
+---- ok
+# MARK join with unflat multi-key non-ID probe
+-STATEMENT MATCH (a:L) WHERE EXISTS { MATCH (b:R) WHERE a.k1 = b.k1 AND a.k2 = b.k2 } RETURN COUNT(*);
+---- 1
+4000
+-STATEMENT MATCH (a:L) WHERE NOT EXISTS { MATCH (b:R) WHERE a.k1 = b.k1 AND a.k2 = b.k2 } RETURN COUNT(*);
+---- 1
+6000
+# MARK join with empty build side must still output all probe rows as unmatched
+-STATEMENT MATCH (a:L) WHERE EXISTS { MATCH (b:R) WHERE a.k1 = b.k1 AND b.id < 0 } RETURN COUNT(*);
+---- 1
+0
+-STATEMENT MATCH (a:L) WHERE NOT EXISTS { MATCH (b:R) WHERE a.k1 = b.k1 AND b.id < 0 } RETURN COUNT(*);
+---- 1
+10000
+
+-CASE StringAndDoubleKeysAndMultiGroupBuild
+-STATEMENT CREATE NODE TABLE S1(id INT64, sk STRING, dk DOUBLE, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE NODE TABLE S2(id INT64, sk STRING, dk DOUBLE, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE REL TABLE LINK(FROM S2 TO S2);
+---- ok
+-STATEMENT COPY S1 FROM (UNWIND range(0, 4999) AS i RETURN i, CASE WHEN i % 10 = 0 THEN NULL ELSE 'key_' + CAST(i % 1000 AS STRING) END, CASE WHEN i % 10 = 0 THEN NULL ELSE CAST(i % 1000 AS DOUBLE) + 0.5 END);
+---- ok
+-STATEMENT COPY S2 FROM (UNWIND range(0, 4999) AS i RETURN i, CASE WHEN i % 10 = 0 THEN NULL ELSE 'key_' + CAST(i % 1000 AS STRING) END, CASE WHEN i % 10 = 0 THEN NULL ELSE CAST(i % 1000 AS DOUBLE) + 0.5 END);
+---- ok
+-STATEMENT COPY LINK FROM (UNWIND range(0, 1999) AS i RETURN i, (i + 1) % 2000);
+---- ok
+-STATEMENT CALL threads=4;
+---- ok
+# STRING key join (exercises matchUnFlatPrimitiveKeyPass<ku_string_t>)
+-STATEMENT MATCH (a:S1), (b:S2) WHERE a.sk = b.sk RETURN COUNT(*);
+---- 1
+22500
+# DOUBLE key join (exercises matchUnFlatPrimitiveKeyPass<double>)
+-STATEMENT MATCH (a:S1), (b:S2) WHERE a.dk = b.dk RETURN COUNT(*);
+---- 1
+22500
+# Multi-group build side (buildSchema->getNumGroups() > 1 via rel extend on build side)
+-STATEMENT MATCH (a:S1), (b:S2)-[:LINK]->(c:S2) WHERE a.id = b.id AND c.id >= 0 RETURN COUNT(*);
+---- 1
+2000
+
+-CASE PackedPathExtendWithHashJoin
+-STATEMENT CREATE NODE TABLE P(id INT64, val INT64, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE NODE TABLE Q(id INT64, val INT64, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM P TO P);
+---- ok
+-STATEMENT COPY P FROM (UNWIND range(0, 499) AS i RETURN i, i % 13);
+---- ok
+-STATEMENT COPY Q FROM (UNWIND range(0, 499) AS i RETURN i, i % 7);
+---- ok
+-STATEMENT COPY E FROM (UNWIND range(0, 99) AS a UNWIND range(0, 19) AS k RETURN a, (a * 7 + k) % 500);
+---- ok
+-STATEMENT CALL threads=4;
+---- ok
+# Child (nbr) group probed against a selective hash join with PackedFilteredCount above it
+-STATEMENT CALL enable_packed_path_extend=false;
+---- ok
+-STATEMENT MATCH (a:P)-[:E]->(b:P) WHERE b.id < 250 AND (a.val + b.val) % 10 = 0 RETURN a.id, COUNT(*) AS c ORDER BY a.id LIMIT 5;
+---- 5
+0|3
+1|2
+2|1
+3|1
+4|2
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (q:Q) WHERE b.id = q.id AND q.id < 250 AND (a.val + b.val) % 10 = 0 RETURN COUNT(*), SUM(a.id);
+---- 1
+130|6335
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (q:Q) WHERE b.id = q.id AND q.id < 250 AND (a.val + b.val) % 10 = 0 RETURN a.id, COUNT(*) AS c ORDER BY a.id LIMIT 5;
+---- 5
+0|3
+1|2
+2|1
+3|1
+4|2
+-STATEMENT CALL enable_packed_path_extend=true;
+---- ok
+-STATEMENT MATCH (a:P)-[:E]->(b:P) WHERE b.id < 250 AND (a.val + b.val) % 10 = 0 RETURN a.id, COUNT(*) AS c ORDER BY a.id LIMIT 5;
+---- 5
+0|3
+1|2
+2|1
+3|1
+4|2
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (q:Q) WHERE b.id = q.id AND q.id < 250 AND (a.val + b.val) % 10 = 0 RETURN COUNT(*), SUM(a.id);
+---- 1
+130|6335
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (q:Q) WHERE b.id = q.id AND q.id < 250 AND (a.val + b.val) % 10 = 0 RETURN a.id, COUNT(*) AS c ORDER BY a.id LIMIT 5;
+---- 5
+0|3
+1|2
+2|1
+3|1
+4|2
+# Parent (bound) group probed against hash join under enable_packed_path_extend=true
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (q:Q) WHERE a.id = q.id AND q.id < 50 AND (a.val + b.val) % 10 = 0 RETURN COUNT(*), SUM(a.id);
+---- 1
+101|2528
+-STATEMENT CALL enable_packed_path_extend=false;
+---- ok
+-STATEMENT MATCH (a:P)-[:E]->(b:P), (q:Q) WHERE a.id = q.id AND q.id < 50 AND (a.val + b.val) % 10 = 0 RETURN COUNT(*), SUM(a.id);
+---- 1
+101|2528
