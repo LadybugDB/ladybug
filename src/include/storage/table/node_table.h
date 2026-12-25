@@ -302,6 +302,11 @@ public:
 
     void commit(main::ClientContext* context, catalog::TableCatalogEntry* tableEntry,
         LocalTable* localTable) override;
+    // Re-check this transaction's staged primary keys against the latest committed state
+    // before publication, so a key committed by a concurrent writer after this transaction's
+    // snapshot cannot be inserted twice.
+    void validateLocalPrimaryKeysBeforeCommit(const transaction::Transaction& transaction,
+        LocalNodeTable& localNodeTable) const;
     bool checkpoint(main::ClientContext* context, catalog::TableCatalogEntry* tableEntry,
         PageAllocator& pageAllocator, const transaction::Transaction* snapshotTxn = nullptr,
         uint64_t epochWatermark = 0,

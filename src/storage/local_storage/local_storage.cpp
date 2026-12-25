@@ -371,11 +371,24 @@ void LocalStorage::rollbackConstraintChanges() {
 
 void LocalStorage::commit() {
     committedNodeStartOffsets.clear();
+    auto transaction = transaction::Transaction::Get(clientContext);
+    // Re-check staged primary keys against the latest committed state before mutating committed
+    // table storage, so a concurrent writer that committed the same key after this transaction's
+    // snapshot causes a clean commit-time abort with zero partial state applied.
+    if (transaction != nullptr && !transaction->isRecovery()) {
+        for (auto& [_, localTable] : tables) {
+            if (localTable->getTableType() == TableType::NODE &&
+                localTable->getNumTotalRows() > 0) {
+                dynamic_cast_checked<const NodeTable&>(localTable->getTable())
+                    .validateLocalPrimaryKeysBeforeCommit(*transaction,
+                        localTable->cast<LocalNodeTable>());
+            }
+        }
+    }
     // Re-check all staged UNIQUE constraint insertions against the latest committed ART indexes
     // under the commit publication lock before mutating committed table storage. A concurrent
     // writer conflict aborts cleanly with zero partial state applied.
     validateConstraintDeltasBeforeCommit();
-    auto transaction = transaction::Transaction::Get(clientContext);
     const auto commitNodeKey = [&](const LocalTableKey& key) {
         auto* localTable = tables.at(key).get();
         if (localTable->getNumTotalRows() == 0) {

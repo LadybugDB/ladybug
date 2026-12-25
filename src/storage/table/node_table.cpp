@@ -1044,6 +1044,57 @@ DataChunk NodeTable::constructDataChunkForColumns(const std::vector<column_id_t>
     return constructDataChunk(memoryManager, std::move(types));
 }
 
+void NodeTable::validateLocalPrimaryKeysBeforeCommit(const Transaction& transaction,
+    LocalNodeTable& localNodeTable) const {
+    if (transaction.isRecovery() || transaction.getCommitTS() == INVALID_TRANSACTION ||
+        localNodeTable.getNumTotalRows() == 0) {
+        return;
+    }
+    // If no commit landed between this transaction's snapshot and its own commit, its insert
+    // checks already covered every committed row. Otherwise re-check against the latest state.
+    if (transaction.getCommitTS() <= transaction.getStartTS() + 1) {
+        return;
+    }
+    // The view sees every earlier committed row plus this transaction's own deletes, but not
+    // its staged inserts (which are still only in local storage).
+    Transaction committedView(TransactionType::WRITE, transaction.getID(),
+        transaction.getCommitTS(), transaction.getClientContext());
+    auto dataChunk = constructDataChunkForColumns({pkColumnID});
+    std::vector<ValueVector*> outVectors = {&dataChunk.getValueVectorMutable(0)};
+    auto scanState = std::make_unique<NodeTableScanState>(nullptr, outVectors, dataChunk.state);
+    scanState->source = TableScanSource::UNCOMMITTED;
+    scanState->setToTable(&transaction, const_cast<NodeTable*>(this), {pkColumnID}, {});
+    auto& localGroups = localNodeTable.getNodeGroups();
+    for (node_group_idx_t groupIdx = 0; groupIdx < localGroups.getNumNodeGroups(); ++groupIdx) {
+        auto* nodeGroup = localGroups.getNodeGroupNoLock(groupIdx);
+        if (nodeGroup->getNumChunkedGroups() == 0) {
+            continue;
+        }
+        scanState->nodeGroup = nodeGroup;
+        scanState->nodeGroupIdx = groupIdx;
+        nodeGroup->initializeScanState(&transaction, *scanState);
+        while (true) {
+            const auto scanResult = nodeGroup->scan(&transaction, *scanState);
+            if (scanResult == NODE_GROUP_SCAN_EMPTY_RESULT) {
+                break;
+            }
+            auto* pkVector = scanState->outputVectors[0];
+            const auto& selVector = pkVector->state->getSelVector();
+            for (auto i = 0u; i < selVector.getSelSize(); ++i) {
+                const auto pos = selVector[i];
+                if (pkVector->isNull(pos)) {
+                    throw RuntimeException(ExceptionMessage::nullPKException());
+                }
+                offset_t existingOffset = INVALID_OFFSET;
+                if (lookupPK(&committedView, pkVector, pos, existingOffset)) {
+                    throw RuntimeException(ExceptionMessage::duplicatePKException(
+                        pkVector->getAsValue(pos)->toString()));
+                }
+            }
+        }
+    }
+}
+
 void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntry,
     LocalTable* localTable) {
     const auto startNodeOffset = nodeGroups->getNumTotalRows();
