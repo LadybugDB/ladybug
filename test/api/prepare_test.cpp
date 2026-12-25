@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -453,6 +454,50 @@ TEST_F(ApiTest, PrepareExport) {
     auto preparedStatement = conn->prepare("EXPORT DATABASE '" + newDBPath + '\'');
     auto result = conn->execute(preparedStatement.get());
     ASSERT_TRUE(result->isSuccess());
+}
+
+TEST_F(ApiTest, RepeatedPreparedExportDatabase) {
+    // The second execution used to overwrite the directory and write a wrong indptr file.
+    systemConfig->bufferPoolSize = 64 * 1024 * 1024;
+    Database exportedDB(":memory:", *systemConfig);
+    Connection exportConn(&exportedDB);
+    for (const auto& query : {"CREATE NODE TABLE P(id INT64 PRIMARY KEY)",
+             "CREATE REL TABLE K(FROM P TO P)", "UNWIND range(1, 4) AS i CREATE (:P {id: i})",
+             "MATCH (a:P), (b:P) WHERE (a.id = 1 AND b.id > 1) OR (a.id = 3 AND b.id = 4) "
+             "CREATE (a)-[:K]->(b)"}) {
+        ASSERT_TRUE(exportConn.query(query)->isSuccess());
+    }
+    const auto exportPath = TestHelper::getTempDir("repeated_export_db") + "/exported";
+    for (const std::string prefix : {"", "PROFILE "}) {
+        auto stmt = exportConn.prepare(prefix + "EXPORT DATABASE '" + exportPath + "'");
+        ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+        auto expectExported = [&]() {
+            auto result = exportConn.execute(stmt.get());
+            ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+            auto indptr = conn->query("LOAD FROM '" + exportPath + "/indptr_K.parquet' RETURN *");
+            ASSERT_TRUE(indptr->isSuccess()) << indptr->getErrorMessage();
+            ASSERT_EQ((std::vector<std::string>{"0", "3", "3", "4", "4"}),
+                TestHelper::convertResultToString(*indptr, true /* checkOutputOrder */));
+        };
+        expectExported();
+        auto refused = exportConn.execute(stmt.get());
+        ASSERT_FALSE(refused->isSuccess()) << prefix;
+        ASSERT_EQ("Runtime exception: Directory " + exportPath + " already exists.",
+            refused->getErrorMessage());
+        std::filesystem::remove_all(exportPath);
+        expectExported();
+        std::filesystem::remove_all(exportPath);
+    }
+    // A plain EXPLAIN does not run the export, so its plan can be reused.
+    for (const std::string prefix : {"EXPLAIN ", "EXPLAIN LOGICAL "}) {
+        auto stmt = exportConn.prepare(prefix + "EXPORT DATABASE '" + exportPath + "'");
+        ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+        for (auto i = 0; i < 2; i++) {
+            auto result = exportConn.execute(stmt.get());
+            ASSERT_TRUE(result->isSuccess()) << prefix << result->getErrorMessage();
+        }
+        std::filesystem::remove_all(exportPath);
+    }
 }
 
 TEST_F(ApiTest, ParameterWith) {
@@ -1654,6 +1699,24 @@ TEST_F(ApiTest, RepeatedFileScanCachedPlanExecution1161) {
     ASSERT_EQ(3, runWithV(0));
     ASSERT_EQ(103, runWithV(100));
     ASSERT_EQ(3, runWithV(0));
+}
+
+TEST_F(ApiTest, RepeatedCSVExportCachedPlanExecution2034) {
+    // Regression test for https://github.com/LadybugDB/ladybug/issues/2034: a re-executed export
+    // wrote after the end of the previous one, which left NUL bytes at the start of the file.
+    const auto csvPath = TestHelper::getTempDir("export2034") + "/export2034.csv";
+    auto stmt = conn->prepare("COPY (UNWIND [1, 2, 3] AS x WITH x WHERE x > $n RETURN x) TO '" +
+                              csvPath + "' (header=true)");
+    ASSERT_TRUE(stmt->isSuccess()) << stmt->getErrorMessage();
+    auto exportWithN = [&](int64_t n) {
+        auto result = conn->execute(stmt.get(), std::make_pair(std::string("n"), n));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        std::ifstream in(csvPath, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    ASSERT_EQ("x\n1\n2\n3\n", exportWithN(0));
+    ASSERT_EQ("x\n1\n2\n3\n", exportWithN(0));
+    ASSERT_EQ("x\n3\n", exportWithN(2));
 }
 
 TEST_F(ApiTest, PreparedCreateAfterAlterTableAdd1158) {
