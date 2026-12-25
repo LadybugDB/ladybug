@@ -2321,6 +2321,19 @@ True
 -STATEMENT RETURN LIST_CAT(null, null)
 ---- 1
 
+-CASE ListHasAllLargeLists
+-STATEMENT UNWIND [0, 1000] AS base
+    WITH base, list_reverse(range(base + 1, base + 256)) + [NULL] AS ids,
+         range(base + 1, base + 192) + [NULL, base + 1] AS required
+    RETURN base, list_has_all(ids, required), list_has_all(ids, required + [0]), ids[1] ORDER BY base
+---- 2
+0|True|False|256
+1000|True|False|1256
+-STATEMENT WITH list_transform(range(1, 256), x -> 'long-string-prefix-' + CAST(x AS STRING)) AS ids
+    RETURN list_has_all(ids, list_reverse(ids)), list_has_all(ids, ids + ['long-string-prefix-0'])
+---- 1
+True|False
+
 -CASE ListContainsStoredNullElements
 -STATEMENT CREATE NODE TABLE StoredLists(id INT64 PRIMARY KEY, l STRING[])
 ---- ok
