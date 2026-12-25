@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <type_traits>
+#include <vector>
+
 #include "common/exception/binder.h"
 #include "common/exception/message.h"
 #include "common/type_utils.h"
@@ -11,27 +15,67 @@ namespace lbug {
 namespace function {
 
 struct ListHasAll {
+    static constexpr uint64_t MIN_SCANS_TO_SORT = 32;
+
+    template<typename T>
+    static std::vector<T> sortedMembers(const list_entry_t& list, const ValueVector& vector) {
+        auto data = ListVector::getDataVector(&vector);
+        auto values = reinterpret_cast<const T*>(ListVector::getListValues(&vector, list));
+        std::vector<T> keys;
+        keys.reserve(list.size);
+        for (auto i = 0u; i < list.size; ++i) {
+            if (!data->isNull(list.offset + i)) {
+                keys.push_back(values[i]);
+            }
+        }
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    }
+
+    template<typename T>
+    static bool containsAll(list_entry_t& left, list_entry_t& right, ValueVector& leftVector,
+        ValueVector& rightVector, ValueVector& resultVector) {
+        auto rightData = ListVector::getDataVector(&rightVector);
+        auto values = reinterpret_cast<T*>(ListVector::getListValues(&rightVector, right));
+        uint64_t scanned = 0;
+        std::vector<T> keys;
+        for (auto i = 0u; i < right.size; ++i) {
+            if (rightData->isNull(right.offset + i)) {
+                continue;
+            }
+            if constexpr ((std::is_integral_v<T> && !std::is_same_v<T, bool>) ||
+                          std::is_same_v<T, string_t>) {
+                // ListPosition counts the elements examined on each hit. Charge for both
+                // building the keys and probing them so repeated early hits keep scanning.
+                if (keys.empty() && scanned > MIN_SCANS_TO_SORT * (uint64_t{left.size} + i) &&
+                    right.size - i >= MIN_SCANS_TO_SORT) {
+                    keys = sortedMembers<T>(left, leftVector);
+                }
+                if (!keys.empty()) {
+                    if (!std::binary_search(keys.begin(), keys.end(), values[i])) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            int64_t pos = 0;
+            ListPosition::operation(left, values[i], pos, leftVector, *rightData, resultVector);
+            if (pos == 0) {
+                return false;
+            }
+            scanned += pos;
+        }
+        return true;
+    }
+
     static void operation(common::list_entry_t& left, common::list_entry_t& right, uint8_t& result,
         common::ValueVector& leftVector, common::ValueVector& rightVector,
         common::ValueVector& resultVector) {
-        int64_t pos = 0;
-        auto rightDataVector = ListVector::getDataVector(&rightVector);
-        result = true;
-        for (auto i = 0u; i < right.size; i++) {
-            common::TypeUtils::visit(ListType::getChildType(rightVector.dataType).getPhysicalType(),
-                [&]<typename T>(T) {
-                    if (rightDataVector->isNull(right.offset + i)) {
-                        return;
-                    }
-                    ListPosition::operation(left,
-                        *(T*)ListVector::getListValuesWithOffset(&rightVector, right, i), pos,
-                        leftVector, *ListVector::getDataVector(&rightVector), resultVector);
-                    result = (pos != 0);
-                });
-            if (!result) {
-                return;
-            }
-        }
+        result = right.size == 0 ||
+                 TypeUtils::visit(ListType::getChildType(rightVector.dataType).getPhysicalType(),
+                     [&]<typename T>(T) {
+                         return containsAll<T>(left, right, leftVector, rightVector, resultVector);
+                     });
     }
 };
 
