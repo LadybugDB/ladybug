@@ -20,6 +20,8 @@ AggregateFunction::AggregateFunction(const AggregateFunction& other)
     updatePosFunc = other.updatePosFunc;
     combineFunc = other.combineFunc;
     finalizeFunc = other.finalizeFunc;
+    updateStatesFunc = other.updateStatesFunc;
+    combineStatesFunc = other.combineStatesFunc;
     paramRewriteFunc = other.paramRewriteFunc;
     initialNullAggregateState = createInitialNullAggregateState();
 }

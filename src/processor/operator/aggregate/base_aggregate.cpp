@@ -79,6 +79,55 @@ void BaseAggregateSharedState::HashTableQueue::appendTuple(std::span<uint8_t> tu
     }
 }
 
+void BaseAggregateSharedState::HashTableQueue::appendTuples(std::span<const uint8_t* const> tuples,
+    uint32_t numBytesPerTuple) {
+    DASSERT(numBytesPerTuple == tableSchema.getNumBytesPerTuple());
+    size_t offset = 0;
+    const size_t totalTuples = tuples.size();
+    while (offset < totalTuples) {
+        const size_t remaining = totalTuples - offset;
+        auto* block = headBlock.load();
+        if (block == nullptr) {
+            std::lock_guard lock{firstBlockMtx};
+            if (headBlock.load() == nullptr) {
+                headBlock.store(new TupleBlock(memoryManager, tableSchema.copy()));
+            }
+            continue;
+        }
+        const uint64_t capacity = block->table.getNumTuplesPerBlock();
+        // Fast path: if we have at least a full block of tuples, fill a dedicated TupleBlock
+        // with zero contention and push it directly to queuedTuples.
+        if (remaining >= capacity) {
+            auto* fullBlock = new TupleBlock(memoryManager, tableSchema.copy());
+            for (uint64_t i = 0; i < capacity; ++i) {
+                memcpy(fullBlock->table.getTuple(i), tuples[offset + i], numBytesPerTuple);
+            }
+            fullBlock->numTuplesReserved.store(capacity, std::memory_order_relaxed);
+            fullBlock->numTuplesWritten.store(capacity, std::memory_order_release);
+            queuedTuples.push(fullBlock);
+            offset += capacity;
+            continue;
+        }
+        const uint64_t startPos = block->numTuplesReserved.fetch_add(remaining);
+        if (startPos < capacity) {
+            const uint64_t toWrite = std::min<uint64_t>(remaining, capacity - startPos);
+            for (uint64_t i = 0; i < toWrite; ++i) {
+                memcpy(block->table.getTuple(startPos + i), tuples[offset + i], numBytesPerTuple);
+            }
+            block->numTuplesWritten.fetch_add(toWrite);
+            offset += toWrite;
+            continue;
+        }
+        // No more space in the block, allocate and replace it.
+        auto* newBlock = new TupleBlock(memoryManager, tableSchema.copy());
+        if (headBlock.compare_exchange_strong(block, newBlock)) {
+            queuedTuples.push(block);
+        } else {
+            delete newBlock;
+        }
+    }
+}
+
 void BaseAggregateSharedState::HashTableQueue::mergeInto(AggregateHashTable& hashTable) {
     TupleBlock* partitionToMerge = nullptr;
     auto headBlock = this->headBlock.load();

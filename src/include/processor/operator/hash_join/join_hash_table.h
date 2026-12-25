@@ -52,7 +52,7 @@ public:
     void resetForReuse() {
         factorizedTable->clear();
         hashSlotsBlocks.clear();
-        maxNumHashSlots = 0;
+        setMaxNumHashSlots(0);
     }
     uint8_t** getPrevTuple(const uint8_t* tuple) const {
         return (uint8_t**)(tuple + prevPtrColOffset);
