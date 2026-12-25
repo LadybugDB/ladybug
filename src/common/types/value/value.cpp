@@ -806,7 +806,7 @@ void Value::serialize(Serializer& serializer) const {
         using T = std::remove_cvref_t<decltype(value)>;
         static_assert(std::is_trivially_copyable_v<T>);
         T zero{};
-        std::memset(&zero, 0, sizeof(T));
+        std::memset(static_cast<void*>(&zero), 0, sizeof(T));
         serializer.serializeValue(isNull_ ? zero : value);
     };
 
