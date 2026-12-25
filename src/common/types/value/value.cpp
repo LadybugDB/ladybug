@@ -1,5 +1,7 @@
 #include "common/types/value/value.h"
 
+#include <cstring>
+#include <type_traits>
 #include <utility>
 
 #include "common/exception/binder.h"
@@ -800,51 +802,59 @@ void Value::serialize(Serializer& serializer) const {
     serializer.serializeValue(isNull_);
     serializer.serializeValue(childrenSize);
 
+    const auto serializeFixedValue = [&](const auto& value) {
+        using T = std::remove_cvref_t<decltype(value)>;
+        static_assert(std::is_trivially_copyable_v<T>);
+        T zero{};
+        std::memset(&zero, 0, sizeof(T));
+        serializer.serializeValue(isNull_ ? zero : value);
+    };
+
     switch (dataType.getPhysicalType()) {
     case PhysicalTypeID::BOOL: {
-        serializer.serializeValue(val.booleanVal);
+        serializeFixedValue(val.booleanVal);
     } break;
     case PhysicalTypeID::INT64: {
-        serializer.serializeValue(val.int64Val);
+        serializeFixedValue(val.int64Val);
     } break;
     case PhysicalTypeID::INT32: {
-        serializer.serializeValue(val.int32Val);
+        serializeFixedValue(val.int32Val);
     } break;
     case PhysicalTypeID::INT16: {
-        serializer.serializeValue(val.int16Val);
+        serializeFixedValue(val.int16Val);
     } break;
     case PhysicalTypeID::INT8: {
-        serializer.serializeValue(val.int8Val);
+        serializeFixedValue(val.int8Val);
     } break;
     case PhysicalTypeID::UINT64: {
-        serializer.serializeValue(val.uint64Val);
+        serializeFixedValue(val.uint64Val);
     } break;
     case PhysicalTypeID::UINT32: {
-        serializer.serializeValue(val.uint32Val);
+        serializeFixedValue(val.uint32Val);
     } break;
     case PhysicalTypeID::UINT16: {
-        serializer.serializeValue(val.uint16Val);
+        serializeFixedValue(val.uint16Val);
     } break;
     case PhysicalTypeID::UINT8: {
-        serializer.serializeValue(val.uint8Val);
+        serializeFixedValue(val.uint8Val);
     } break;
     case PhysicalTypeID::INT128: {
-        serializer.serializeValue(val.int128Val);
+        serializeFixedValue(val.int128Val);
     } break;
     case PhysicalTypeID::DOUBLE: {
-        serializer.serializeValue(val.doubleVal);
+        serializeFixedValue(val.doubleVal);
     } break;
     case PhysicalTypeID::FLOAT: {
-        serializer.serializeValue(val.floatVal);
+        serializeFixedValue(val.floatVal);
     } break;
     case PhysicalTypeID::INTERVAL: {
-        serializer.serializeValue(val.intervalVal);
+        serializeFixedValue(val.intervalVal);
     } break;
     case PhysicalTypeID::INTERNAL_ID: {
-        serializer.serializeValue(val.internalIDVal);
+        serializeFixedValue(val.internalIDVal);
     } break;
     case PhysicalTypeID::UINT128: {
-        serializer.serializeValue(val.uint128Val);
+        serializeFixedValue(val.uint128Val);
     } break;
     case PhysicalTypeID::STRING:
     case PhysicalTypeID::JSON: {
