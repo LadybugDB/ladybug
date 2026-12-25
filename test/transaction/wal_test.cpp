@@ -55,7 +55,8 @@ protected:
 
 class FailingSyncFileSystem final : public FileSystem, public DirectorySyncFileSystem {
 public:
-    explicit FailingSyncFileSystem(bool failSync) : failSync{failSync} {}
+    explicit FailingSyncFileSystem(bool failSync, bool handleWALFiles = false)
+        : failSync{failSync}, handleWALFiles{handleWALFiles} {}
 
     void setFailSync(bool fail) {
         std::unique_lock lck{mtx};
@@ -111,7 +112,8 @@ public:
     }
 
     bool canHandleFile(const std::string_view path) const override {
-        return path.starts_with("failing-sync://");
+        return path.starts_with("failing-sync://") ||
+               (handleWALFiles && path.find(".wal") != std::string_view::npos);
     }
 
     std::unique_ptr<FileInfo> openFile(const std::string& path, FileOpenFlags flags,
@@ -252,6 +254,7 @@ protected:
 
 private:
     bool failSync;
+    const bool handleWALFiles;
     bool failRemove = false;
     bool failAfterRename = false;
     bool failDirectorySync = false;
@@ -716,6 +719,96 @@ TEST_F(WalTest, ClosingDuringABackgroundSyncSyncsLaterCommits) {
     failingFSPtr->releaseSync();
     close.join();
     EXPECT_EQ(failingFSPtr->getSyncCount(), 2);
+}
+
+TEST_F(WalTest, BackgroundSyncDoesNotStartBeforeTheInterval) {
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    for (const auto interval : {50, 200, 399}) {
+        VirtualFileSystem vfs;
+        auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+        auto* failingFSPtr = failingFS.get();
+        vfs.registerFileSystem(std::move(failingFS));
+        lbug::storage::WAL wal("failing-sync://db", false /* readOnly */,
+            false /* enableChecksums */, &vfs);
+        wal.setBackgroundSyncInterval(std::chrono::milliseconds(interval));
+        auto localWAL = committedLocalWAL(context, "first");
+        failingFSPtr->blockNextSync();
+        const auto start = std::chrono::steady_clock::now();
+        EXPECT_EQ(commitError(wal, *localWAL, context), "");
+        failingFSPtr->waitForBlockedSync();
+        EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(interval));
+        failingFSPtr->releaseSync();
+    }
+}
+
+TEST_F(WalTest, LongBackgroundSyncIntervalDelaysNothingElse) {
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    for (const std::string action : {"close", "syncCommits", "rotate", "shorten"}) {
+        VirtualFileSystem vfs;
+        auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+        auto* failingFSPtr = failingFS.get();
+        vfs.registerFileSystem(std::move(failingFS));
+        auto wal = std::make_unique<lbug::storage::WAL>("failing-sync://db", false /* readOnly */,
+            false /* enableChecksums */, &vfs);
+        wal->setBackgroundSyncInterval(std::chrono::seconds(20));
+        auto localWAL = committedLocalWAL(context, "first");
+        const auto start = std::chrono::steady_clock::now();
+        EXPECT_EQ(commitError(*wal, *localWAL, context), "");
+        // Lets the background thread start its wait.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        EXPECT_EQ(failingFSPtr->getSyncCount(), 0) << action;
+        if (action == "syncCommits") {
+            wal->syncCommits();
+        } else if (action == "rotate") {
+            EXPECT_TRUE(wal->rotateForCheckpoint(context));
+        } else if (action == "shorten") {
+            failingFSPtr->blockNextSync();
+            wal->setBackgroundSyncInterval(std::chrono::milliseconds(1));
+            failingFSPtr->waitForBlockedSync();
+            failingFSPtr->releaseSync();
+        }
+        wal.reset();
+        EXPECT_GE(failingFSPtr->getSyncCount(), 1) << action;
+        EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(15)) << action;
+    }
+}
+
+TEST_F(WalTest, TurningAsynchronousCommitOffSyncsEarlierCommits) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    auto walFS =
+        std::make_unique<FailingSyncFileSystem>(false /* failSync */, true /* handleWALFiles */);
+    auto* walFSPtr = walFS.get();
+    database->registerFileSystem(std::move(walFS));
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit_interval_ms=300000;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE T(id INT64 PRIMARY KEY);")->isSuccess());
+    EXPECT_EQ(walFSPtr->getSyncCount(), 0);
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=false;")->isSuccess());
+    EXPECT_EQ(walFSPtr->getSyncCount(), 1);
+}
+
+TEST_F(WalTest, AsynchronousCommitIntervalIsChecked) {
+    const auto current = [&] {
+        return conn->query("CALL current_setting('asynchronous_commit_interval_ms') RETURN *;")
+            ->getNext()
+            ->getValue(0)
+            ->toString();
+    };
+    EXPECT_EQ(current(), "200");
+    for (const auto* value : {"0", "-1", "300001"}) {
+        auto result = conn->query(std::format("CALL asynchronous_commit_interval_ms={};", value));
+        ASSERT_FALSE(result->isSuccess()) << value;
+        EXPECT_NE(result->getErrorMessage().find("must be between 1 and 300000"), std::string::npos)
+            << result->getErrorMessage();
+    }
+    EXPECT_EQ(current(), "200");
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit_interval_ms=300000;")->isSuccess());
+    EXPECT_EQ(current(), "300000");
 }
 
 // A checkpoint that keeps the active WAL syncs the asynchronous commits this way before it starts.

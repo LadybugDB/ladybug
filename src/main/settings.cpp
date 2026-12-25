@@ -14,6 +14,7 @@
 #include "storage/buffer_manager/buffer_manager.h"
 #include "storage/buffer_manager/memory_manager.h"
 #include "storage/storage_utils.h"
+#include "storage/wal/wal.h"
 #include <format>
 
 namespace lbug {
@@ -233,11 +234,31 @@ common::Value AutoCheckpointSetting::getSetting(const ClientContext* context) {
 
 void AsynchronousCommitSetting::setContext(ClientContext* context, const common::Value& parameter) {
     parameter.validateType(inputType);
-    context->getDBConfigUnsafe()->asynchronousCommit = parameter.getValue<bool>();
+    const auto enable = parameter.getValue<bool>();
+    context->getDBConfigUnsafe()->asynchronousCommit = enable;
+    if (!enable) {
+        storage::WAL::Get(*context)->syncCommits();
+    }
 }
 
 common::Value AsynchronousCommitSetting::getSetting(const ClientContext* context) {
     return common::Value(context->getDBConfig()->asynchronousCommit);
+}
+
+void AsynchronousCommitIntervalSetting::setContext(ClientContext* context,
+    const common::Value& parameter) {
+    parameter.validateType(inputType);
+    const auto interval = parameter.getValue<int64_t>();
+    if (interval < 1 || interval > MAX_INTERVAL_MS) {
+        throw common::RuntimeException(
+            std::format("{} must be between 1 and {}, got {}.", name, MAX_INTERVAL_MS, interval));
+    }
+    storage::WAL::Get(*context)->setBackgroundSyncInterval(std::chrono::milliseconds(interval));
+}
+
+common::Value AsynchronousCommitIntervalSetting::getSetting(const ClientContext* context) {
+    return common::Value(
+        static_cast<int64_t>(storage::WAL::Get(*context)->getBackgroundSyncInterval().count()));
 }
 
 void ForceCheckpointClosingDBSetting::setContext(ClientContext* context,

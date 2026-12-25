@@ -23,8 +23,6 @@ using namespace lbug::common;
 namespace lbug {
 namespace storage {
 
-static constexpr auto BACKGROUND_SYNC_INTERVAL = std::chrono::milliseconds(200);
-
 WAL::FrozenWALAdoptionGuard::FrozenWALAdoptionGuard(WAL& wal) : wal{wal} {
     std::unique_lock lck{wal.mtx};
     wal.adoptFrozenWAL = true;
@@ -107,6 +105,17 @@ void WAL::syncCommits() {
     std::unique_lock lck{mtx};
     throwIfPoisonedNoLock();
     waitForDurabilityNoLock(appendedCommitSequence, lck);
+}
+
+void WAL::setBackgroundSyncInterval(std::chrono::milliseconds interval) {
+    std::unique_lock lck{mtx};
+    backgroundSyncInterval = interval;
+    backgroundSyncCV.notify_one();
+}
+
+std::chrono::milliseconds WAL::getBackgroundSyncInterval() {
+    std::unique_lock lck{mtx};
+    return backgroundSyncInterval;
 }
 
 void WAL::logAndFlushCheckpoint(main::ClientContext* context) {
@@ -389,6 +398,15 @@ void WAL::startBackgroundSyncNoLock() {
     }
 }
 
+// Lets later commits join the sync.
+void WAL::waitForSyncIntervalNoLock(std::unique_lock<std::mutex>& lck) {
+    const auto start = std::chrono::steady_clock::now();
+    while (!stopBackgroundSyncRequested &&
+           std::chrono::steady_clock::now() < start + backgroundSyncInterval) {
+        backgroundSyncCV.wait_until(lck, start + backgroundSyncInterval);
+    }
+}
+
 void WAL::runBackgroundSync() {
     std::unique_lock lck{mtx};
     const auto hasWork = [&]() {
@@ -396,9 +414,7 @@ void WAL::runBackgroundSync() {
     };
     while (true) {
         backgroundSyncCV.wait(lck, [&]() { return stopBackgroundSyncRequested || hasWork(); });
-        // Lets later commits join this sync; the last one runs right away.
-        backgroundSyncCV.wait_for(lck, BACKGROUND_SYNC_INTERVAL,
-            [&]() { return stopBackgroundSyncRequested; });
+        waitForSyncIntervalNoLock(lck);
         waitForSyncInProgressNoLock(lck);
         if (hasWork()) {
             syncInProgress = true;

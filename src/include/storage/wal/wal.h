@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -50,6 +51,9 @@ public:
     void logAbort(uint64_t abortedBlockStart);
     // Waits until every commit appended so far is synced, also the asynchronous ones.
     void syncCommits();
+    // Also applies to a background sync that is already waiting.
+    void setBackgroundSyncInterval(std::chrono::milliseconds interval);
+    std::chrono::milliseconds getBackgroundSyncInterval();
     // Removes the pinned-checkpoint marker first, so it never vouches for a record whose shadow is
     // not applied yet.
     void logAndFlushCheckpoint(main::ClientContext* context);
@@ -110,6 +114,7 @@ private:
     // must first wait for that sync.
     void waitForSyncInProgressNoLock(std::unique_lock<std::mutex>& lck);
     void startBackgroundSyncNoLock();
+    void waitForSyncIntervalNoLock(std::unique_lock<std::mutex>& lck);
     void runBackgroundSync();
     void stopBackgroundSync();
     void flushAndSyncNoLock();
@@ -148,6 +153,7 @@ private:
 
     std::condition_variable backgroundSyncCV;
     std::thread backgroundSyncThread;
+    std::chrono::milliseconds backgroundSyncInterval{200};
     bool stopBackgroundSyncRequested = false;
 };
 
