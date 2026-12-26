@@ -29,13 +29,11 @@ std::unique_ptr<UpdatingClause> Transformer::transformCreate(CypherParser::OC_Cr
 std::unique_ptr<UpdatingClause> Transformer::transformMerge(CypherParser::OC_MergeContext& ctx) {
     auto mergeClause = std::make_unique<MergeClause>(transformPattern(*ctx.oC_Pattern()));
     for (auto& mergeActionCtx : ctx.oC_MergeAction()) {
-        if (mergeActionCtx->MATCH()) {
-            for (auto& setItemCtx : mergeActionCtx->oC_Set()->oC_SetItem()) {
-                mergeClause->addOnMatchSetItems(transformSetItem(*setItemCtx));
-            }
-        } else {
-            for (auto& setItemCtx : mergeActionCtx->oC_Set()->oC_SetItem()) {
-                mergeClause->addOnCreateSetItems(transformSetItem(*setItemCtx));
+        for (auto& setItem : transformSetItems(*mergeActionCtx->oC_Set())) {
+            if (mergeActionCtx->MATCH()) {
+                mergeClause->addOnMatchSetItems(std::move(setItem));
+            } else {
+                mergeClause->addOnCreateSetItems(std::move(setItem));
             }
         }
     }
@@ -44,20 +42,28 @@ std::unique_ptr<UpdatingClause> Transformer::transformMerge(CypherParser::OC_Mer
 
 std::unique_ptr<UpdatingClause> Transformer::transformSet(CypherParser::OC_SetContext& ctx) {
     auto setClause = std::make_unique<SetClause>();
+    for (auto& setItem : transformSetItems(ctx)) {
+        setClause->addSetItem(std::move(setItem));
+    }
+    return setClause;
+}
+
+std::vector<parsed_expr_pair> Transformer::transformSetItems(CypherParser::OC_SetContext& ctx) {
+    std::vector<parsed_expr_pair> setItems;
     if (ctx.iC_Properties()) {
         auto child = transformAtom(*ctx.oC_Atom());
         for (auto i = 0u; i < ctx.iC_Properties()->oC_PropertyKeyName().size(); ++i) {
             auto propertyKeyName = createPropertyExpression(
                 *ctx.iC_Properties()->oC_PropertyKeyName(i), child->copy());
             auto expression = transformExpression(*ctx.iC_Properties()->oC_Expression(i));
-            setClause->addSetItem(make_pair(std::move(propertyKeyName), std::move(expression)));
+            setItems.emplace_back(std::move(propertyKeyName), std::move(expression));
         }
     } else {
         for (auto& setItem : ctx.oC_SetItem()) {
-            setClause->addSetItem(transformSetItem(*setItem));
+            setItems.push_back(transformSetItem(*setItem));
         }
     }
-    return setClause;
+    return setItems;
 }
 
 parsed_expr_pair Transformer::transformSetItem(CypherParser::OC_SetItemContext& ctx) {
