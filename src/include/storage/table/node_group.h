@@ -169,6 +169,8 @@ public:
         TableScanState& state) const;
     void initializeScanState(const transaction::Transaction* transaction,
         const common::SharedMutexUniqLock& lock, TableScanState& state) const;
+    void initializeScanState(const transaction::Transaction* transaction,
+        const common::SharedLock& lock, TableScanState& state) const;
     virtual NodeGroupScanResult scan(const transaction::Transaction* transaction,
         TableScanState& state) const;
 
@@ -314,7 +316,7 @@ private:
         const std::vector<const Column*>& columns,
         const transaction::Transaction* transaction) const;
 
-    virtual NodeGroupScanResult scanInternal(const common::SharedMutexUniqLock& lock,
+    virtual NodeGroupScanResult scanInternal(const common::SharedLock& lock,
         transaction::Transaction* transaction, TableScanState& state,
         common::offset_t startOffsetInGroup, common::offset_t numRowsToScan) const;
 

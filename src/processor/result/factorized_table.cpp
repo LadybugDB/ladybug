@@ -1,10 +1,14 @@
 #include "processor/result/factorized_table.h"
 
+#include <array>
 #include <cstdint>
+#include <type_traits>
 
 #include "common/assert.h"
 #include "common/exception/runtime.h"
 #include "common/null_buffer.h"
+#include "common/types/string_t.h"
+#include "common/vector/auxiliary_buffer.h"
 #include "common/vector/value_vector.h"
 #include "storage/buffer_manager/memory_manager.h"
 
@@ -13,6 +17,85 @@ using namespace lbug::storage;
 
 namespace lbug {
 namespace processor {
+
+#if defined(__GNUC__) || defined(__clang__)
+#define LBUG_PREFETCH_READ(addr) __builtin_prefetch((addr), 0, 1)
+#else
+#define LBUG_PREFETCH_READ(addr) ((void)0)
+#endif
+
+namespace {
+
+constexpr uint64_t PREFETCH_DISTANCE = 8;
+
+inline bool isFixedWidthRowType(PhysicalTypeID physicalType) {
+    switch (physicalType) {
+    case PhysicalTypeID::STRUCT:
+    case PhysicalTypeID::ARRAY:
+    case PhysicalTypeID::LIST:
+    case PhysicalTypeID::STRING:
+    case PhysicalTypeID::JSON:
+        return false;
+    default:
+        return true;
+    }
+}
+
+inline bool isStringRowType(PhysicalTypeID physicalType) {
+    return physicalType == PhysicalTypeID::STRING || physicalType == PhysicalTypeID::JSON;
+}
+
+template<typename Func>
+inline void dispatchFixedWidth(uint32_t valueSize, Func&& func) {
+    switch (valueSize) {
+    case 1:
+        func(std::integral_constant<uint32_t, 1>{});
+        break;
+    case 2:
+        func(std::integral_constant<uint32_t, 2>{});
+        break;
+    case 4:
+        func(std::integral_constant<uint32_t, 4>{});
+        break;
+    case 8:
+        func(std::integral_constant<uint32_t, 8>{});
+        break;
+    case 16:
+        func(std::integral_constant<uint32_t, 16>{});
+        break;
+    default:
+        func(valueSize);
+        break;
+    }
+}
+
+inline void copyStringToRowData(const string_t& srcStr, uint8_t* rowData,
+    InMemOverflowBuffer* rowOverflowBuffer) {
+    // Default-construct so bytes past len are always zeroed for short strings (MSan/byte-equality).
+    string_t dstStr;
+    if (string_t::isShortString(srcStr.len)) {
+        dstStr.setShortString(srcStr);
+    } else {
+        dstStr.overflowPtr =
+            reinterpret_cast<uint64_t>(rowOverflowBuffer->allocateSpace(srcStr.len));
+        dstStr.setLongString(srcStr);
+    }
+    memcpy(rowData, &dstStr, sizeof(string_t));
+}
+
+inline void copyStringFromRowData(const uint8_t* rowData, string_t& dstStr,
+    InMemOverflowBuffer* overflowBuf) {
+    string_t srcStr;
+    memcpy(&srcStr, rowData, sizeof(string_t));
+    if (string_t::isShortString(srcStr.len)) {
+        dstStr.setShortString(srcStr);
+    } else {
+        dstStr.overflowPtr = reinterpret_cast<uint64_t>(overflowBuf->allocateSpace(srcStr.len));
+        dstStr.setLongString(srcStr);
+    }
+}
+
+} // namespace
 
 static constexpr uint64_t ZERO_ON_CLAIM_GRANULE = 4096;
 
@@ -49,6 +132,7 @@ void DataBlock::truncate(uint64_t numBytes) {
 }
 void DataBlock::resetNumTuplesAndFreeSize() {
     freeSize = block->getBuffer().size();
+    numUninitializedBytes = freeSize;
     numTuples = 0;
 }
 void DataBlock::resetToZero() {
@@ -62,14 +146,13 @@ void DataBlock::preventDestruction() {
 void DataBlock::copyTuples(DataBlock* blockToCopyFrom, ft_tuple_idx_t tupleIdxToCopyFrom,
     DataBlock* blockToCopyInto, ft_tuple_idx_t tupleIdxToCopyTo, uint32_t numTuplesToCopy,
     uint32_t numBytesPerTuple) {
-    for (auto i = 0u; i < numTuplesToCopy; i++) {
-        memcpy(blockToCopyInto->getData() + (tupleIdxToCopyTo * numBytesPerTuple),
-            blockToCopyFrom->getData() + (tupleIdxToCopyFrom * numBytesPerTuple), numBytesPerTuple);
-        tupleIdxToCopyFrom++;
-        tupleIdxToCopyTo++;
+    const auto totalBytes = static_cast<size_t>(numTuplesToCopy) * numBytesPerTuple;
+    if (totalBytes > 0) {
+        memmove(blockToCopyInto->getData() + (tupleIdxToCopyTo * numBytesPerTuple),
+            blockToCopyFrom->getData() + (tupleIdxToCopyFrom * numBytesPerTuple), totalBytes);
     }
     blockToCopyInto->numTuples += numTuplesToCopy;
-    blockToCopyInto->freeSize -= (numTuplesToCopy * numBytesPerTuple);
+    blockToCopyInto->freeSize -= totalBytes;
     blockToCopyInto->numUninitializedBytes =
         std::min(blockToCopyInto->numUninitializedBytes, blockToCopyInto->freeSize);
 }
@@ -132,12 +215,49 @@ FactorizedTable::~FactorizedTable() {
     inMemOverflowBuffer->preventDestruction();
 }
 
+template<typename Callback>
+void FactorizedTable::allocateFlatTupleBlocks(uint64_t numTuplesToAppend, Callback&& onBlock) {
+    const auto numBytesPerTuple = tableSchema.getNumBytesPerTuple();
+    while (numTuplesToAppend > 0) {
+        if (flatTupleBlockCollection->needAllocation(numBytesPerTuple)) {
+            auto newBlock = std::make_unique<DataBlock>(memoryManager, flatTupleBlockSize,
+                true /* zeroOnClaim */);
+            flatTupleBlockCollection->append(std::move(newBlock));
+        }
+        auto* block = flatTupleBlockCollection->getLastBlock();
+        const auto numTuplesInCurBlock =
+            std::min(numTuplesToAppend, block->freeSize / numBytesPerTuple);
+        onBlock(BlockAppendingInfo{block->claim(numTuplesInCurBlock * numBytesPerTuple),
+            numTuplesInCurBlock});
+        block->numTuples += numTuplesInCurBlock;
+        numTuplesToAppend -= numTuplesInCurBlock;
+    }
+}
+
 void FactorizedTable::append(const std::vector<ValueVector*>& vectors) {
-    auto numTuplesToAppend = computeNumTuplesToAppend(vectors);
-    auto appendInfos = allocateFlatTupleBlocks(numTuplesToAppend);
+    const auto numTuplesToAppend = computeNumTuplesToAppend(vectors);
+    constexpr size_t STACK_APPEND_CAPACITY = 4;
+    std::array<BlockAppendingInfo, STACK_APPEND_CAPACITY> stackInfos{BlockAppendingInfo{nullptr, 0},
+        BlockAppendingInfo{nullptr, 0}, BlockAppendingInfo{nullptr, 0},
+        BlockAppendingInfo{nullptr, 0}};
+    std::vector<BlockAppendingInfo> heapInfos;
+    size_t numAppendInfos = 0;
+    allocateFlatTupleBlocks(numTuplesToAppend, [&](const BlockAppendingInfo& info) {
+        if (heapInfos.empty() && numAppendInfos < STACK_APPEND_CAPACITY) {
+            stackInfos[numAppendInfos++] = info;
+        } else {
+            if (heapInfos.empty()) {
+                heapInfos.assign(stackInfos.begin(), stackInfos.begin() + numAppendInfos);
+            }
+            heapInfos.push_back(info);
+        }
+    });
+    const std::span<const BlockAppendingInfo> appendInfos =
+        heapInfos.empty() ? std::span<const BlockAppendingInfo>(stackInfos.data(), numAppendInfos) :
+                            std::span<const BlockAppendingInfo>(heapInfos.data(), heapInfos.size());
     for (auto i = 0u; i < vectors.size(); i++) {
         auto numAppendedTuples = 0ul;
-        for (auto& blockAppendInfo : appendInfos) {
+        for (const auto& blockAppendInfo : appendInfos) {
             copyVectorToColumn(*vectors[i], blockAppendInfo, numAppendedTuples, i);
             numAppendedTuples += blockAppendInfo.numTuplesToAppend;
         }
@@ -148,23 +268,9 @@ void FactorizedTable::append(const std::vector<ValueVector*>& vectors) {
 
 void FactorizedTable::resize(uint64_t numTuples) {
     if (numTuples > this->numTuples) {
-        auto numTuplesToAdd = numTuples - this->numTuples;
-        auto numBytesPerTuple = tableSchema.getNumBytesPerTuple();
-        while (flatTupleBlockCollection->needAllocation(numTuplesToAdd * numBytesPerTuple)) {
-            auto newBlock = std::make_unique<DataBlock>(memoryManager, flatTupleBlockSize,
-                true /* zeroOnClaim */);
-            flatTupleBlockCollection->append(std::move(newBlock));
-            auto numTuplesToAddInBlock =
-                std::min(static_cast<uint32_t>(numTuplesToAdd), numFlatTuplesPerBlock);
-            auto block = flatTupleBlockCollection->getLastBlock();
-            block->claim(numBytesPerTuple * numTuplesToAddInBlock);
-            block->numTuples += numTuplesToAddInBlock;
-            numTuplesToAdd -= numTuplesToAddInBlock;
-        }
-        DASSERT(numTuplesToAdd < numFlatTuplesPerBlock);
-        auto block = flatTupleBlockCollection->getLastBlock();
-        block->claim(numBytesPerTuple * numTuplesToAdd);
-        block->numTuples += numTuplesToAdd;
+        // Fill remaining space in the current last block before allocating new blocks so every
+        // non-last block stays packed with numFlatTuplesPerBlock tuples.
+        allocateFlatTupleBlocks(numTuples - this->numTuples, [](const BlockAppendingInfo&) {});
     } else {
         auto numTuplesRemaining = numTuples;
         DASSERT(flatTupleBlockCollection->getBlocks().size() == 1);
@@ -198,11 +304,41 @@ void FactorizedTable::scan(std::span<ValueVector*> vectors, ft_tuple_idx_t tuple
     uint64_t numTuplesToScan, std::span<ft_col_idx_t> colIdxesToScan) const {
     DASSERT(tupleIdx + numTuplesToScan <= numTuples);
     DASSERT(vectors.size() == colIdxesToScan.size());
-    std::unique_ptr<uint8_t*[]> tuplesToRead = std::make_unique<uint8_t*[]>(numTuplesToScan);
-    for (auto i = 0u; i < numTuplesToScan; i++) {
-        tuplesToRead[i] = getTuple(tupleIdx + i);
+    if (numTuplesToScan == 0) {
+        for (auto i = 0u; i < colIdxesToScan.size(); i++) {
+            auto* vector = vectors[i];
+            vector->resetAuxiliaryBuffer();
+            const ft_col_idx_t colIdx = colIdxesToScan[i];
+            if (!vector->state->isFlat()) {
+                vector->state->getSelVectorUnsafe().setSelSize(0);
+                if (hasNoNullGuarantee(colIdx)) {
+                    vector->setAllNonNull();
+                }
+            }
+        }
+        return;
     }
-    lookup(vectors, colIdxesToScan, tuplesToRead.get(), 0 /* startPos */, numTuplesToScan);
+    const auto [startBlockIdx, startOffsetInBlock] = getBlockIdxAndTupleIdxInBlock(tupleIdx);
+    uint8_t* firstTuplePtr = flatTupleBlockCollection->getBlock(startBlockIdx)->getData() +
+                             startOffsetInBlock * tableSchema.getNumBytesPerTuple();
+    for (auto i = 0u; i < colIdxesToScan.size(); i++) {
+        auto* vector = vectors[i];
+        vector->resetAuxiliaryBuffer();
+        const ft_col_idx_t colIdx = colIdxesToScan[i];
+        if (tableSchema.getColumn(colIdx)->isFlat()) {
+            DASSERT(!(vector->state->isFlat() && numTuplesToScan > 1));
+            if (vector->state->isFlat()) {
+                readFlatColToFlatVector(firstTuplePtr, colIdx, *vector,
+                    vector->state->getSelVector()[0]);
+            } else {
+                readFlatColContiguousToUnflatVector(startBlockIdx, startOffsetInBlock, colIdx,
+                    *vector, numTuplesToScan);
+            }
+        } else {
+            DASSERT(!vector->state->isFlat() && numTuplesToScan == 1);
+            readUnflatCol(&firstTuplePtr, colIdx, *vector);
+        }
+    }
 }
 
 void FactorizedTable::lookup(std::span<ValueVector*> vectors,
@@ -244,8 +380,16 @@ void FactorizedTable::lookup(std::vector<ValueVector*>& vectors,
     std::vector<ft_col_idx_t>& colIdxesToScan, std::vector<ft_tuple_idx_t>& tupleIdxesToRead,
     uint64_t startPos, uint64_t numTuplesToRead) const {
     DASSERT(vectors.size() == colIdxesToScan.size());
-    auto tuplesToRead = std::make_unique<uint8_t*[]>(tupleIdxesToRead.size());
     DASSERT(numTuplesToRead > 0);
+    if (numTuplesToRead <= DEFAULT_VECTOR_CAPACITY) {
+        std::array<uint8_t*, DEFAULT_VECTOR_CAPACITY> stackTuples;
+        for (auto i = 0u; i < numTuplesToRead; i++) {
+            stackTuples[i] = getTuple(tupleIdxesToRead[i + startPos]);
+        }
+        lookup(vectors, colIdxesToScan, stackTuples.data(), 0 /* startPos */, numTuplesToRead);
+        return;
+    }
+    auto tuplesToRead = std::make_unique<uint8_t*[]>(numTuplesToRead);
     for (auto i = 0u; i < numTuplesToRead; i++) {
         tuplesToRead[i] = getTuple(tupleIdxesToRead[i + startPos]);
     }
@@ -273,30 +417,146 @@ void FactorizedTable::merge(FactorizedTable& other) {
 }
 
 bool FactorizedTable::hasUnflatCol() const {
-    std::vector<ft_col_idx_t> colIdxes(tableSchema.getNumColumns());
-    iota(colIdxes.begin(), colIdxes.end(), 0);
-    return hasUnflatCol(colIdxes);
+    for (uint32_t i = 0; i < tableSchema.getNumColumns(); i++) {
+        if (!tableSchema.getColumn(i)->isFlat()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint64_t FactorizedTable::getTotalNumFlatTuples() const {
-    auto totalNumFlatTuples = 0ul;
-    for (auto i = 0u; i < getNumTuples(); i++) {
-        totalNumFlatTuples += getNumFlatTuples(i);
+    if (numTuples == 0) {
+        return 0;
+    }
+    // Collect the byte offset of one representative column per distinct unflat group.
+    constexpr size_t STACK_GROUP_CAPACITY = 16;
+    std::array<idx_t, STACK_GROUP_CAPACITY> seenGroupsStack;
+    std::array<ft_col_offset_t, STACK_GROUP_CAPACITY> unflatOffsetsStack;
+    size_t numUnflatGroups = 0;
+    std::vector<idx_t> seenGroupsHeap;
+    std::vector<ft_col_offset_t> unflatOffsetsHeap;
+
+    const auto numCols = tableSchema.getNumColumns();
+    for (uint32_t i = 0; i < numCols; i++) {
+        const auto* column = tableSchema.getColumn(i);
+        if (column->isFlat()) {
+            continue;
+        }
+        const auto groupID = column->getGroupID();
+        bool alreadySeen = false;
+        if (seenGroupsHeap.empty()) {
+            for (size_t j = 0; j < numUnflatGroups; j++) {
+                if (seenGroupsStack[j] == groupID) {
+                    alreadySeen = true;
+                    break;
+                }
+            }
+            if (!alreadySeen) {
+                if (numUnflatGroups < STACK_GROUP_CAPACITY) {
+                    seenGroupsStack[numUnflatGroups] = groupID;
+                    unflatOffsetsStack[numUnflatGroups] = tableSchema.getColOffset(i);
+                    numUnflatGroups++;
+                } else {
+                    seenGroupsHeap.assign(seenGroupsStack.begin(),
+                        seenGroupsStack.begin() + numUnflatGroups);
+                    unflatOffsetsHeap.assign(unflatOffsetsStack.begin(),
+                        unflatOffsetsStack.begin() + numUnflatGroups);
+                    seenGroupsHeap.push_back(groupID);
+                    unflatOffsetsHeap.push_back(tableSchema.getColOffset(i));
+                }
+            }
+        } else {
+            for (auto seen : seenGroupsHeap) {
+                if (seen == groupID) {
+                    alreadySeen = true;
+                    break;
+                }
+            }
+            if (!alreadySeen) {
+                seenGroupsHeap.push_back(groupID);
+                unflatOffsetsHeap.push_back(tableSchema.getColOffset(i));
+            }
+        }
+    }
+
+    if (numUnflatGroups == 0 && unflatOffsetsHeap.empty()) {
+        return numTuples;
+    }
+
+    const std::span<const ft_col_offset_t> unflatOffsets =
+        unflatOffsetsHeap.empty() ?
+            std::span<const ft_col_offset_t>(unflatOffsetsStack.data(), numUnflatGroups) :
+            std::span<const ft_col_offset_t>(unflatOffsetsHeap.data(), unflatOffsetsHeap.size());
+    const auto numBytesPerTuple = tableSchema.getNumBytesPerTuple();
+    uint64_t totalNumFlatTuples = 0;
+    for (const auto& block : flatTupleBlockCollection->getBlocks()) {
+        const uint8_t* tuplePtr = block->getData();
+        const auto blockTuples = block->numTuples;
+        if (unflatOffsets.size() == 1) {
+            const auto offset = unflatOffsets[0];
+            for (uint32_t i = 0; i < blockTuples; i++) {
+                overflow_value_t overflowValue;
+                memcpy(&overflowValue, tuplePtr + offset, sizeof(overflow_value_t));
+                totalNumFlatTuples += overflowValue.numElements;
+                tuplePtr += numBytesPerTuple;
+            }
+        } else {
+            for (uint32_t i = 0; i < blockTuples; i++) {
+                uint64_t flatTuples = 1;
+                for (auto offset : unflatOffsets) {
+                    overflow_value_t overflowValue;
+                    memcpy(&overflowValue, tuplePtr + offset, sizeof(overflow_value_t));
+                    flatTuples *= overflowValue.numElements;
+                }
+                totalNumFlatTuples += flatTuples;
+                tuplePtr += numBytesPerTuple;
+            }
+        }
     }
     return totalNumFlatTuples;
 }
 
 uint64_t FactorizedTable::getNumFlatTuples(ft_tuple_idx_t tupleIdx) const {
-    std::unordered_map<uint32_t, bool> calculatedGroups;
+    constexpr size_t STACK_GROUP_CAPACITY = 16;
+    std::array<idx_t, STACK_GROUP_CAPACITY> seenGroupsStack;
+    size_t numSeen = 0;
+    std::vector<idx_t> seenGroupsHeap;
     uint64_t numFlatTuples = 1;
-    auto tupleBuffer = getTuple(tupleIdx);
-    for (auto i = 0u; i < tableSchema.getNumColumns(); i++) {
-        auto column = tableSchema.getColumn(i);
-        auto groupID = column->getGroupID();
-        if (!calculatedGroups.contains(groupID)) {
-            calculatedGroups[groupID] = true;
-            if (!column->isFlat()) {
-                // Tuple data is packed without alignment padding; use memcpy.
+    const uint8_t* tupleBuffer = getTuple(tupleIdx);
+    for (uint32_t i = 0; i < tableSchema.getNumColumns(); i++) {
+        const auto* column = tableSchema.getColumn(i);
+        if (!column->isFlat()) {
+            const auto groupID = column->getGroupID();
+            bool alreadySeen = false;
+            if (seenGroupsHeap.empty()) {
+                for (size_t j = 0; j < numSeen; j++) {
+                    if (seenGroupsStack[j] == groupID) {
+                        alreadySeen = true;
+                        break;
+                    }
+                }
+                if (!alreadySeen) {
+                    if (numSeen < STACK_GROUP_CAPACITY) {
+                        seenGroupsStack[numSeen++] = groupID;
+                    } else {
+                        seenGroupsHeap.assign(seenGroupsStack.begin(),
+                            seenGroupsStack.begin() + numSeen);
+                        seenGroupsHeap.push_back(groupID);
+                    }
+                }
+            } else {
+                for (auto seen : seenGroupsHeap) {
+                    if (seen == groupID) {
+                        alreadySeen = true;
+                        break;
+                    }
+                }
+                if (!alreadySeen) {
+                    seenGroupsHeap.push_back(groupID);
+                }
+            }
+            if (!alreadySeen) {
                 overflow_value_t overflowValue;
                 memcpy(&overflowValue, tupleBuffer, sizeof(overflow_value_t));
                 numFlatTuples *= overflowValue.numElements;
@@ -385,12 +645,6 @@ void FactorizedTable::clear() {
     inMemOverflowBuffer->resetBuffer();
 }
 
-void FactorizedTable::setOverflowColNull(uint8_t* nullBuffer, ft_col_idx_t colIdx,
-    ft_tuple_idx_t tupleIdx) {
-    NullBuffer::setNull(nullBuffer, tupleIdx);
-    tableSchema.setMayContainsNullsToTrue(colIdx);
-}
-
 // TODO(Guodong): change this function to not use dataChunkPos in ColumnSchema.
 uint64_t FactorizedTable::computeNumTuplesToAppend(
     const std::vector<ValueVector*>& vectorsToAppend) const {
@@ -410,22 +664,9 @@ uint64_t FactorizedTable::computeNumTuplesToAppend(
 
 std::vector<BlockAppendingInfo> FactorizedTable::allocateFlatTupleBlocks(
     uint64_t numTuplesToAppend) {
-    auto numBytesPerTuple = tableSchema.getNumBytesPerTuple();
     std::vector<BlockAppendingInfo> appendingInfos;
-    while (numTuplesToAppend > 0) {
-        if (flatTupleBlockCollection->needAllocation(numBytesPerTuple)) {
-            auto newBlock = std::make_unique<DataBlock>(memoryManager, flatTupleBlockSize,
-                true /* zeroOnClaim */);
-            flatTupleBlockCollection->append(std::move(newBlock));
-        }
-        auto block = flatTupleBlockCollection->getLastBlock();
-        auto numTuplesToAppendInCurBlock =
-            std::min(numTuplesToAppend, block->freeSize / numBytesPerTuple);
-        appendingInfos.emplace_back(block->claim(numTuplesToAppendInCurBlock * numBytesPerTuple),
-            numTuplesToAppendInCurBlock);
-        block->numTuples += numTuplesToAppendInCurBlock;
-        numTuplesToAppend -= numTuplesToAppendInCurBlock;
-    }
+    allocateFlatTupleBlocks(numTuplesToAppend,
+        [&](const BlockAppendingInfo& info) { appendingInfos.push_back(info); });
     return appendingInfos;
 }
 
@@ -456,61 +697,224 @@ uint8_t* FactorizedTable::allocateUnflatTupleBlock(uint32_t numBytes) {
 
 void FactorizedTable::copyFlatVectorToFlatColumn(const ValueVector& vector,
     const BlockAppendingInfo& blockAppendInfo, ft_col_idx_t colIdx) {
-    auto valuePositionInVectorToAppend = vector.state->getSelVector()[0];
-    auto colOffsetInDataBlock = tableSchema.getColOffset(colIdx);
-    auto dstDataPtr = blockAppendInfo.data;
-    for (auto i = 0u; i < blockAppendInfo.numTuplesToAppend; i++) {
-        if (vector.isNull(valuePositionInVectorToAppend)) {
-            setNonOverflowColNull(dstDataPtr + tableSchema.getNullMapOffset(), colIdx);
-        } else {
-            vector.copyToRowData(valuePositionInVectorToAppend, dstDataPtr + colOffsetInDataBlock,
-                inMemOverflowBuffer.get());
+    const auto numTuplesToAppend = blockAppendInfo.numTuplesToAppend;
+    if (numTuplesToAppend == 0) {
+        return;
+    }
+    const auto valuePos = vector.state->getSelVector()[0];
+    const auto colOffset = tableSchema.getColOffset(colIdx);
+    const auto numBytesPerTuple = tableSchema.getNumBytesPerTuple();
+    auto* dstTuple = blockAppendInfo.data;
+    if (vector.isNull(valuePos)) {
+        const auto nullByteOffset =
+            tableSchema.getNullMapOffset() + colIdx / NullBuffer::NUM_NULL_MASKS_PER_BYTE;
+        const uint8_t nullBitMask =
+            static_cast<uint8_t>(1u << (colIdx % NullBuffer::NUM_NULL_MASKS_PER_BYTE));
+        for (auto i = 0u; i < numTuplesToAppend; i++) {
+            dstTuple[nullByteOffset] |= nullBitMask;
+            dstTuple += numBytesPerTuple;
         }
-        dstDataPtr += tableSchema.getNumBytesPerTuple();
+        tableSchema.setMayContainsNullsToTrue(colIdx);
+        return;
+    }
+    const auto physicalType = vector.dataType.getPhysicalType();
+    if (isFixedWidthRowType(physicalType)) {
+        const auto valueSize = vector.getNumBytesPerValue();
+        DASSERT(LogicalTypeUtils::getRowLayoutSize(vector.dataType) == valueSize);
+        const uint8_t* srcVal = vector.getData() + valuePos * valueSize;
+        dispatchFixedWidth(valueSize, [&](auto sizeTag) {
+            const uint32_t SIZE = sizeTag;
+            uint8_t* dst = dstTuple + colOffset;
+            for (auto i = 0u; i < numTuplesToAppend; i++) {
+                memcpy(dst, srcVal, SIZE);
+                dst += numBytesPerTuple;
+            }
+        });
+        return;
+    }
+    if (isStringRowType(physicalType)) {
+        const auto& srcStr = vector.getValue<string_t>(valuePos);
+        uint8_t* dst = dstTuple + colOffset;
+        if (string_t::isShortString(srcStr.len)) {
+            string_t encodedStr;
+            encodedStr.setShortString(srcStr);
+            for (auto i = 0u; i < numTuplesToAppend; i++) {
+                memcpy(dst, &encodedStr, sizeof(string_t));
+                dst += numBytesPerTuple;
+            }
+        } else {
+            // Allocate per row so each row owns its overflow bytes independently.
+            auto* overflowBuf = inMemOverflowBuffer.get();
+            for (auto i = 0u; i < numTuplesToAppend; i++) {
+                copyStringToRowData(srcStr, dst, overflowBuf);
+                dst += numBytesPerTuple;
+            }
+        }
+        return;
+    }
+    for (auto i = 0u; i < numTuplesToAppend; i++) {
+        vector.copyToRowData(valuePos, dstTuple + colOffset, inMemOverflowBuffer.get());
+        dstTuple += numBytesPerTuple;
     }
 }
 
 void FactorizedTable::copyUnflatVectorToFlatColumn(const ValueVector& vector,
     const BlockAppendingInfo& blockAppendInfo, uint64_t numAppendedTuples, ft_col_idx_t colIdx) {
-    auto byteOffsetOfColumnInTuple = tableSchema.getColOffset(colIdx);
-    auto dstTuple = blockAppendInfo.data;
-    if (vector.state->getSelVector().isUnfiltered()) {
-        if (vector.hasNoNullsGuarantee()) {
-            for (auto i = 0u; i < blockAppendInfo.numTuplesToAppend; i++) {
-                vector.copyToRowData(numAppendedTuples + i, dstTuple + byteOffsetOfColumnInTuple,
-                    inMemOverflowBuffer.get());
-                dstTuple += tableSchema.getNumBytesPerTuple();
+    const auto numTuplesToAppend = blockAppendInfo.numTuplesToAppend;
+    if (numTuplesToAppend == 0) {
+        return;
+    }
+    const auto colOffset = tableSchema.getColOffset(colIdx);
+    const auto numBytesPerTuple = tableSchema.getNumBytesPerTuple();
+    const auto nullByteOffset =
+        tableSchema.getNullMapOffset() + colIdx / NullBuffer::NUM_NULL_MASKS_PER_BYTE;
+    const uint8_t nullBitMask =
+        static_cast<uint8_t>(1u << (colIdx % NullBuffer::NUM_NULL_MASKS_PER_BYTE));
+    const auto& selVec = vector.state->getSelVector();
+    const bool isUnfiltered = selVec.isUnfiltered();
+    const bool noNulls = vector.hasNoNullsGuarantee();
+    const auto physicalType = vector.dataType.getPhysicalType();
+    auto* dstTuple = blockAppendInfo.data;
+    bool anyNull = false;
+
+    if (isFixedWidthRowType(physicalType)) {
+        const auto valueSize = vector.getNumBytesPerValue();
+        DASSERT(LogicalTypeUtils::getRowLayoutSize(vector.dataType) == valueSize);
+        const uint8_t* srcData = vector.getData();
+        dispatchFixedWidth(valueSize, [&](auto sizeTag) {
+            const uint32_t SIZE = sizeTag;
+            if (isUnfiltered) {
+                const uint8_t* src = srcData + numAppendedTuples * SIZE;
+                if (noNulls) {
+                    uint8_t* dst = dstTuple + colOffset;
+                    for (auto i = 0u; i < numTuplesToAppend; i++) {
+                        memcpy(dst, src, SIZE);
+                        src += SIZE;
+                        dst += numBytesPerTuple;
+                    }
+                } else {
+                    for (auto i = 0u; i < numTuplesToAppend; i++) {
+                        if (vector.isNull(numAppendedTuples + i)) {
+                            dstTuple[nullByteOffset] |= nullBitMask;
+                            anyNull = true;
+                        } else {
+                            memcpy(dstTuple + colOffset, src, SIZE);
+                        }
+                        src += SIZE;
+                        dstTuple += numBytesPerTuple;
+                    }
+                }
+            } else {
+                const auto* selPos = selVec.getSelectedPositions().data() + numAppendedTuples;
+                if (noNulls) {
+                    uint8_t* dst = dstTuple + colOffset;
+                    for (auto i = 0u; i < numTuplesToAppend; i++) {
+                        memcpy(dst, srcData + static_cast<size_t>(selPos[i]) * SIZE, SIZE);
+                        dst += numBytesPerTuple;
+                    }
+                } else {
+                    for (auto i = 0u; i < numTuplesToAppend; i++) {
+                        const auto pos = selPos[i];
+                        if (vector.isNull(pos)) {
+                            dstTuple[nullByteOffset] |= nullBitMask;
+                            anyNull = true;
+                        } else {
+                            memcpy(dstTuple + colOffset, srcData + static_cast<size_t>(pos) * SIZE,
+                                SIZE);
+                        }
+                        dstTuple += numBytesPerTuple;
+                    }
+                }
+            }
+        });
+    } else if (isStringRowType(physicalType)) {
+        const auto* srcStrings = reinterpret_cast<const string_t*>(vector.getData());
+        auto* overflowBuf = inMemOverflowBuffer.get();
+        if (isUnfiltered) {
+            if (noNulls) {
+                uint8_t* dst = dstTuple + colOffset;
+                for (auto i = 0u; i < numTuplesToAppend; i++) {
+                    copyStringToRowData(srcStrings[numAppendedTuples + i], dst, overflowBuf);
+                    dst += numBytesPerTuple;
+                }
+            } else {
+                for (auto i = 0u; i < numTuplesToAppend; i++) {
+                    const auto pos = numAppendedTuples + i;
+                    if (vector.isNull(pos)) {
+                        dstTuple[nullByteOffset] |= nullBitMask;
+                        anyNull = true;
+                    } else {
+                        copyStringToRowData(srcStrings[pos], dstTuple + colOffset, overflowBuf);
+                    }
+                    dstTuple += numBytesPerTuple;
+                }
             }
         } else {
-            for (auto i = 0u; i < blockAppendInfo.numTuplesToAppend; i++) {
-                if (vector.isNull(numAppendedTuples + i)) {
-                    setNonOverflowColNull(dstTuple + tableSchema.getNullMapOffset(), colIdx);
-                } else {
-                    vector.copyToRowData(numAppendedTuples + i,
-                        dstTuple + byteOffsetOfColumnInTuple, inMemOverflowBuffer.get());
+            const auto* selPos = selVec.getSelectedPositions().data() + numAppendedTuples;
+            if (noNulls) {
+                uint8_t* dst = dstTuple + colOffset;
+                for (auto i = 0u; i < numTuplesToAppend; i++) {
+                    copyStringToRowData(srcStrings[selPos[i]], dst, overflowBuf);
+                    dst += numBytesPerTuple;
                 }
-                dstTuple += tableSchema.getNumBytesPerTuple();
+            } else {
+                for (auto i = 0u; i < numTuplesToAppend; i++) {
+                    const auto pos = selPos[i];
+                    if (vector.isNull(pos)) {
+                        dstTuple[nullByteOffset] |= nullBitMask;
+                        anyNull = true;
+                    } else {
+                        copyStringToRowData(srcStrings[pos], dstTuple + colOffset, overflowBuf);
+                    }
+                    dstTuple += numBytesPerTuple;
+                }
             }
         }
     } else {
-        if (vector.hasNoNullsGuarantee()) {
-            for (auto i = 0u; i < blockAppendInfo.numTuplesToAppend; i++) {
-                vector.copyToRowData(vector.state->getSelVector()[numAppendedTuples + i],
-                    dstTuple + byteOffsetOfColumnInTuple, inMemOverflowBuffer.get());
-                dstTuple += tableSchema.getNumBytesPerTuple();
+        if (isUnfiltered) {
+            if (noNulls) {
+                for (auto i = 0u; i < numTuplesToAppend; i++) {
+                    vector.copyToRowData(numAppendedTuples + i, dstTuple + colOffset,
+                        inMemOverflowBuffer.get());
+                    dstTuple += numBytesPerTuple;
+                }
+            } else {
+                for (auto i = 0u; i < numTuplesToAppend; i++) {
+                    if (vector.isNull(numAppendedTuples + i)) {
+                        dstTuple[nullByteOffset] |= nullBitMask;
+                        anyNull = true;
+                    } else {
+                        vector.copyToRowData(numAppendedTuples + i, dstTuple + colOffset,
+                            inMemOverflowBuffer.get());
+                    }
+                    dstTuple += numBytesPerTuple;
+                }
             }
         } else {
-            for (auto i = 0u; i < blockAppendInfo.numTuplesToAppend; i++) {
-                auto pos = vector.state->getSelVector()[numAppendedTuples + i];
-                if (vector.isNull(pos)) {
-                    setNonOverflowColNull(dstTuple + tableSchema.getNullMapOffset(), colIdx);
-                } else {
-                    vector.copyToRowData(pos, dstTuple + byteOffsetOfColumnInTuple,
+            const auto* selPos = selVec.getSelectedPositions().data() + numAppendedTuples;
+            if (noNulls) {
+                for (auto i = 0u; i < numTuplesToAppend; i++) {
+                    vector.copyToRowData(selPos[i], dstTuple + colOffset,
                         inMemOverflowBuffer.get());
+                    dstTuple += numBytesPerTuple;
                 }
-                dstTuple += tableSchema.getNumBytesPerTuple();
+            } else {
+                for (auto i = 0u; i < numTuplesToAppend; i++) {
+                    const auto pos = selPos[i];
+                    if (vector.isNull(pos)) {
+                        dstTuple[nullByteOffset] |= nullBitMask;
+                        anyNull = true;
+                    } else {
+                        vector.copyToRowData(pos, dstTuple + colOffset, inMemOverflowBuffer.get());
+                    }
+                    dstTuple += numBytesPerTuple;
+                }
             }
         }
+    }
+
+    if (anyNull) {
+        tableSchema.setMayContainsNullsToTrue(colIdx);
     }
 }
 
@@ -545,49 +949,146 @@ overflow_value_t FactorizedTable::appendVectorToUnflatTupleBlocks(const ValueVec
     // See copyVectorToUnflatColumn: flat vectors (single selected value) are allowed and are
     // stored as a one-element unflat value.
     DASSERT(!vector.state->isFlat() || vector.state->getSelVector().getSelSize() == 1);
-    auto numFlatTuplesInVector = vector.state->getSelVector().getSelSize();
-    auto numBytesPerValue = LogicalTypeUtils::getRowLayoutSize(vector.dataType);
-    auto numBytesForData = numBytesPerValue * numFlatTuplesInVector;
-    auto overflowBlockBuffer = allocateUnflatTupleBlock(
+    const auto& selVec = vector.state->getSelVector();
+    const auto numFlatTuplesInVector = selVec.getSelSize();
+    const auto numBytesPerValue = LogicalTypeUtils::getRowLayoutSize(vector.dataType);
+    const auto numBytesForData = numBytesPerValue * numFlatTuplesInVector;
+    auto* overflowBlockBuffer = allocateUnflatTupleBlock(
         numBytesForData + NullBuffer::getNumBytesForNullValues(numFlatTuplesInVector));
-    if (vector.state->getSelVector().isUnfiltered()) {
-        if (vector.hasNoNullsGuarantee()) {
-            auto dstDataBuffer = overflowBlockBuffer;
-            for (auto i = 0u; i < numFlatTuplesInVector; i++) {
-                vector.copyToRowData(i, dstDataBuffer, inMemOverflowBuffer.get());
-                dstDataBuffer += numBytesPerValue;
+    const auto physicalType = vector.dataType.getPhysicalType();
+    const bool isUnfiltered = selVec.isUnfiltered();
+    const bool noNulls = vector.hasNoNullsGuarantee();
+    auto* nullBuf = overflowBlockBuffer + numBytesForData;
+    bool anyNull = false;
+
+    if (isFixedWidthRowType(physicalType)) {
+        DASSERT(vector.getNumBytesPerValue() == numBytesPerValue);
+        const uint8_t* srcData = vector.getData();
+        if (isUnfiltered && noNulls) {
+            if (numBytesForData > 0) {
+                memcpy(overflowBlockBuffer, srcData, numBytesForData);
             }
         } else {
-            auto dstDataBuffer = overflowBlockBuffer;
-            for (auto i = 0u; i < numFlatTuplesInVector; i++) {
-                if (vector.isNull(i)) {
-                    setOverflowColNull(overflowBlockBuffer + numBytesForData, colIdx, i);
+            dispatchFixedWidth(numBytesPerValue, [&](auto sizeTag) {
+                const uint32_t SIZE = sizeTag;
+                uint8_t* dst = overflowBlockBuffer;
+                if (isUnfiltered) {
+                    const uint8_t* src = srcData;
+                    for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                        if (vector.isNull(i)) {
+                            NullBuffer::setNull(nullBuf, i);
+                            anyNull = true;
+                        } else {
+                            memcpy(dst, src, SIZE);
+                        }
+                        src += SIZE;
+                        dst += SIZE;
+                    }
                 } else {
-                    vector.copyToRowData(i, dstDataBuffer, inMemOverflowBuffer.get());
+                    const auto* selPos = selVec.getSelectedPositions().data();
+                    if (noNulls) {
+                        for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                            memcpy(dst, srcData + static_cast<size_t>(selPos[i]) * SIZE, SIZE);
+                            dst += SIZE;
+                        }
+                    } else {
+                        for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                            const auto pos = selPos[i];
+                            if (vector.isNull(pos)) {
+                                NullBuffer::setNull(nullBuf, i);
+                                anyNull = true;
+                            } else {
+                                memcpy(dst, srcData + static_cast<size_t>(pos) * SIZE, SIZE);
+                            }
+                            dst += SIZE;
+                        }
+                    }
                 }
-                dstDataBuffer += numBytesPerValue;
+            });
+        }
+    } else if (isStringRowType(physicalType)) {
+        const auto* srcStrings = reinterpret_cast<const string_t*>(vector.getData());
+        auto* overflowBuf = inMemOverflowBuffer.get();
+        uint8_t* dst = overflowBlockBuffer;
+        if (isUnfiltered) {
+            if (noNulls) {
+                for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                    copyStringToRowData(srcStrings[i], dst, overflowBuf);
+                    dst += sizeof(string_t);
+                }
+            } else {
+                for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                    if (vector.isNull(i)) {
+                        NullBuffer::setNull(nullBuf, i);
+                        anyNull = true;
+                    } else {
+                        copyStringToRowData(srcStrings[i], dst, overflowBuf);
+                    }
+                    dst += sizeof(string_t);
+                }
+            }
+        } else {
+            const auto* selPos = selVec.getSelectedPositions().data();
+            if (noNulls) {
+                for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                    copyStringToRowData(srcStrings[selPos[i]], dst, overflowBuf);
+                    dst += sizeof(string_t);
+                }
+            } else {
+                for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                    const auto pos = selPos[i];
+                    if (vector.isNull(pos)) {
+                        NullBuffer::setNull(nullBuf, i);
+                        anyNull = true;
+                    } else {
+                        copyStringToRowData(srcStrings[pos], dst, overflowBuf);
+                    }
+                    dst += sizeof(string_t);
+                }
             }
         }
     } else {
-        if (vector.hasNoNullsGuarantee()) {
-            auto dstDataBuffer = overflowBlockBuffer;
-            for (auto i = 0u; i < numFlatTuplesInVector; i++) {
-                vector.copyToRowData(vector.state->getSelVector()[i], dstDataBuffer,
-                    inMemOverflowBuffer.get());
-                dstDataBuffer += numBytesPerValue;
+        auto* dstDataBuffer = overflowBlockBuffer;
+        if (isUnfiltered) {
+            if (noNulls) {
+                for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                    vector.copyToRowData(i, dstDataBuffer, inMemOverflowBuffer.get());
+                    dstDataBuffer += numBytesPerValue;
+                }
+            } else {
+                for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                    if (vector.isNull(i)) {
+                        NullBuffer::setNull(nullBuf, i);
+                        anyNull = true;
+                    } else {
+                        vector.copyToRowData(i, dstDataBuffer, inMemOverflowBuffer.get());
+                    }
+                    dstDataBuffer += numBytesPerValue;
+                }
             }
         } else {
-            auto dstDataBuffer = overflowBlockBuffer;
-            for (auto i = 0u; i < numFlatTuplesInVector; i++) {
-                auto pos = vector.state->getSelVector()[i];
-                if (vector.isNull(pos)) {
-                    setOverflowColNull(overflowBlockBuffer + numBytesForData, colIdx, i);
-                } else {
-                    vector.copyToRowData(pos, dstDataBuffer, inMemOverflowBuffer.get());
+            const auto* selPos = selVec.getSelectedPositions().data();
+            if (noNulls) {
+                for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                    vector.copyToRowData(selPos[i], dstDataBuffer, inMemOverflowBuffer.get());
+                    dstDataBuffer += numBytesPerValue;
                 }
-                dstDataBuffer += numBytesPerValue;
+            } else {
+                for (auto i = 0u; i < numFlatTuplesInVector; i++) {
+                    const auto pos = selPos[i];
+                    if (vector.isNull(pos)) {
+                        NullBuffer::setNull(nullBuf, i);
+                        anyNull = true;
+                    } else {
+                        vector.copyToRowData(pos, dstDataBuffer, inMemOverflowBuffer.get());
+                    }
+                    dstDataBuffer += numBytesPerValue;
+                }
             }
         }
+    }
+    if (anyNull) {
+        tableSchema.setMayContainsNullsToTrue(colIdx);
     }
     return overflow_value_t{numFlatTuplesInVector, overflowBlockBuffer};
 }
@@ -598,29 +1099,81 @@ void FactorizedTable::readUnflatCol(uint8_t** tuplesToRead, ft_col_idx_t colIdx,
     memcpy(&overflowColValue, tuplesToRead[0] + tableSchema.getColOffset(colIdx),
         sizeof(overflow_value_t));
     DASSERT(vector.state->getSelVector().isUnfiltered());
-    auto numBytesPerValue = LogicalTypeUtils::getRowLayoutSize(vector.dataType);
-    if (hasNoNullGuarantee(colIdx)) {
+    const auto numElements = overflowColValue.numElements;
+    const auto numBytesPerValue = LogicalTypeUtils::getRowLayoutSize(vector.dataType);
+    const auto physicalType = vector.dataType.getPhysicalType();
+    const bool noNulls = hasNoNullGuarantee(colIdx);
+    const auto* overflowColNullData = overflowColValue.value + numElements * numBytesPerValue;
+
+    if (noNulls) {
         vector.setAllNonNull();
-        auto val = overflowColValue.value;
-        for (auto i = 0u; i < overflowColValue.numElements; i++) {
-            vector.copyFromRowData(i, val);
-            val += numBytesPerValue;
+    }
+
+    if (isFixedWidthRowType(physicalType)) {
+        DASSERT(vector.getNumBytesPerValue() == numBytesPerValue);
+        if (noNulls) {
+            if (numElements > 0) {
+                memcpy(vector.getData(), overflowColValue.value,
+                    static_cast<size_t>(numElements) * numBytesPerValue);
+            }
+        } else {
+            uint8_t* dstData = vector.getData();
+            dispatchFixedWidth(numBytesPerValue, [&](auto sizeTag) {
+                const uint32_t SIZE = sizeTag;
+                const uint8_t* src = overflowColValue.value;
+                uint8_t* dst = dstData;
+                for (auto i = 0u; i < numElements; i++) {
+                    if (NullBuffer::isNull(overflowColNullData, i)) {
+                        vector.setNull(i, true);
+                    } else {
+                        vector.setNull(i, false);
+                        memcpy(dst, src, SIZE);
+                    }
+                    src += SIZE;
+                    dst += SIZE;
+                }
+            });
+        }
+    } else if (isStringRowType(physicalType)) {
+        auto* stringBuffer = StringVector::getInMemOverflowBuffer(&vector);
+        auto* dstStrings = reinterpret_cast<string_t*>(vector.getData());
+        const uint8_t* src = overflowColValue.value;
+        if (noNulls) {
+            for (auto i = 0u; i < numElements; i++) {
+                copyStringFromRowData(src, dstStrings[i], stringBuffer);
+                src += sizeof(string_t);
+            }
+        } else {
+            for (auto i = 0u; i < numElements; i++) {
+                if (NullBuffer::isNull(overflowColNullData, i)) {
+                    vector.setNull(i, true);
+                } else {
+                    vector.setNull(i, false);
+                    copyStringFromRowData(src, dstStrings[i], stringBuffer);
+                }
+                src += sizeof(string_t);
+            }
         }
     } else {
-        auto overflowColNullData =
-            overflowColValue.value + overflowColValue.numElements * numBytesPerValue;
-        auto overflowColData = overflowColValue.value;
-        for (auto i = 0u; i < overflowColValue.numElements; i++) {
-            if (isOverflowColNull(overflowColNullData, i, colIdx)) {
-                vector.setNull(i, true);
-            } else {
-                vector.setNull(i, false);
+        const auto* overflowColData = overflowColValue.value;
+        if (noNulls) {
+            for (auto i = 0u; i < numElements; i++) {
                 vector.copyFromRowData(i, overflowColData);
+                overflowColData += numBytesPerValue;
             }
-            overflowColData += numBytesPerValue;
+        } else {
+            for (auto i = 0u; i < numElements; i++) {
+                if (NullBuffer::isNull(overflowColNullData, i)) {
+                    vector.setNull(i, true);
+                } else {
+                    vector.setNull(i, false);
+                    vector.copyFromRowData(i, overflowColData);
+                }
+                overflowColData += numBytesPerValue;
+            }
         }
     }
-    vector.state->getSelVectorUnsafe().setSelSize(overflowColValue.numElements);
+    vector.state->getSelVectorUnsafe().setSelSize(numElements);
 }
 
 void FactorizedTable::readUnflatCol(const uint8_t* tupleToRead, const SelectionVector& selVector,
@@ -629,28 +1182,85 @@ void FactorizedTable::readUnflatCol(const uint8_t* tupleToRead, const SelectionV
     memcpy(&vectorOverflowValue, tupleToRead + tableSchema.getColOffset(colIdx),
         sizeof(overflow_value_t));
     DASSERT(vector.state->getSelVector().isUnfiltered());
-    auto numBytesPerValue = LogicalTypeUtils::getRowLayoutSize(vector.dataType);
-    if (hasNoNullGuarantee(colIdx)) {
+    const auto selSize = selVector.getSelSize();
+    const auto numBytesPerValue = LogicalTypeUtils::getRowLayoutSize(vector.dataType);
+    const auto physicalType = vector.dataType.getPhysicalType();
+    const bool noNulls = hasNoNullGuarantee(colIdx);
+    const auto* nullData =
+        vectorOverflowValue.value + vectorOverflowValue.numElements * numBytesPerValue;
+
+    if (noNulls) {
         vector.setAllNonNull();
-        auto val = vectorOverflowValue.value;
-        for (auto i = 0u; i < selVector.getSelSize(); i++) {
-            auto pos = selVector[i];
-            vector.copyFromRowData(i, val + pos * numBytesPerValue);
+    }
+
+    if (isFixedWidthRowType(physicalType)) {
+        DASSERT(vector.getNumBytesPerValue() == numBytesPerValue);
+        const uint8_t* srcBase = vectorOverflowValue.value;
+        uint8_t* dstData = vector.getData();
+        dispatchFixedWidth(numBytesPerValue, [&](auto sizeTag) {
+            const uint32_t SIZE = sizeTag;
+            uint8_t* dst = dstData;
+            if (noNulls) {
+                for (auto i = 0u; i < selSize; i++) {
+                    const auto pos = selVector[i];
+                    memcpy(dst, srcBase + static_cast<size_t>(pos) * SIZE, SIZE);
+                    dst += SIZE;
+                }
+            } else {
+                for (auto i = 0u; i < selSize; i++) {
+                    const auto pos = selVector[i];
+                    if (NullBuffer::isNull(nullData, pos)) {
+                        vector.setNull(i, true);
+                    } else {
+                        vector.setNull(i, false);
+                        memcpy(dst, srcBase + static_cast<size_t>(pos) * SIZE, SIZE);
+                    }
+                    dst += SIZE;
+                }
+            }
+        });
+    } else if (isStringRowType(physicalType)) {
+        auto* stringBuffer = StringVector::getInMemOverflowBuffer(&vector);
+        auto* dstStrings = reinterpret_cast<string_t*>(vector.getData());
+        const uint8_t* srcBase = vectorOverflowValue.value;
+        if (noNulls) {
+            for (auto i = 0u; i < selSize; i++) {
+                const auto pos = selVector[i];
+                copyStringFromRowData(srcBase + static_cast<size_t>(pos) * sizeof(string_t),
+                    dstStrings[i], stringBuffer);
+            }
+        } else {
+            for (auto i = 0u; i < selSize; i++) {
+                const auto pos = selVector[i];
+                if (NullBuffer::isNull(nullData, pos)) {
+                    vector.setNull(i, true);
+                } else {
+                    vector.setNull(i, false);
+                    copyStringFromRowData(srcBase + static_cast<size_t>(pos) * sizeof(string_t),
+                        dstStrings[i], stringBuffer);
+                }
+            }
         }
     } else {
-        auto nullData =
-            vectorOverflowValue.value + vectorOverflowValue.numElements * numBytesPerValue;
-        for (auto i = 0u; i < selVector.getSelSize(); i++) {
-            auto pos = selVector[i];
-            if (isOverflowColNull(nullData, pos, colIdx)) {
-                vector.setNull(i, true);
-            } else {
-                vector.setNull(i, false);
-                vector.copyFromRowData(i, vectorOverflowValue.value + pos * numBytesPerValue);
+        if (noNulls) {
+            const auto* val = vectorOverflowValue.value;
+            for (auto i = 0u; i < selSize; i++) {
+                const auto pos = selVector[i];
+                vector.copyFromRowData(i, val + pos * numBytesPerValue);
+            }
+        } else {
+            for (auto i = 0u; i < selSize; i++) {
+                const auto pos = selVector[i];
+                if (NullBuffer::isNull(nullData, pos)) {
+                    vector.setNull(i, true);
+                } else {
+                    vector.setNull(i, false);
+                    vector.copyFromRowData(i, vectorOverflowValue.value + pos * numBytesPerValue);
+                }
             }
         }
     }
-    vector.state->getSelVectorUnsafe().setSelSize(selVector.getSelSize());
+    vector.state->getSelVectorUnsafe().setSelSize(selSize);
 }
 
 void FactorizedTable::readFlatColToFlatVector(uint8_t* tupleToRead, ft_col_idx_t colIdx,
@@ -676,25 +1286,335 @@ void FactorizedTable::readFlatCol(uint8_t** tuplesToRead, ft_col_idx_t colIdx, V
 void FactorizedTable::readFlatColToUnflatVector(uint8_t** tuplesToRead, ft_col_idx_t colIdx,
     ValueVector& vector, uint64_t numTuplesToRead) const {
     vector.state->getSelVectorUnsafe().setSelSize(numTuplesToRead);
-    if (hasNoNullGuarantee(colIdx)) {
+    const bool noNulls = hasNoNullGuarantee(colIdx);
+    if (noNulls) {
         vector.setAllNonNull();
-        for (auto i = 0u; i < numTuplesToRead; i++) {
-            auto positionInVectorToWrite = vector.state->getSelVector()[i];
-            auto srcData = tuplesToRead[i] + tableSchema.getColOffset(colIdx);
-            vector.copyFromRowData(positionInVectorToWrite, srcData);
-        }
-    } else {
-        for (auto i = 0u; i < numTuplesToRead; i++) {
-            auto positionInVectorToWrite = vector.state->getSelVector()[i];
-            auto dataBuffer = tuplesToRead[i];
-            if (isNonOverflowColNull(dataBuffer + tableSchema.getNullMapOffset(), colIdx)) {
-                vector.setNull(positionInVectorToWrite, true);
+    }
+    if (numTuplesToRead == 0) {
+        return;
+    }
+    const auto colOffset = tableSchema.getColOffset(colIdx);
+    const auto nullByteOffset =
+        tableSchema.getNullMapOffset() + colIdx / NullBuffer::NUM_NULL_MASKS_PER_BYTE;
+    const uint8_t nullBitMask =
+        static_cast<uint8_t>(1u << (colIdx % NullBuffer::NUM_NULL_MASKS_PER_BYTE));
+    const auto& selVec = vector.state->getSelVector();
+    const bool isUnfiltered = selVec.isUnfiltered();
+    const auto physicalType = vector.dataType.getPhysicalType();
+
+    if (isFixedWidthRowType(physicalType)) {
+        const auto valueSize = vector.getNumBytesPerValue();
+        DASSERT(LogicalTypeUtils::getRowLayoutSize(vector.dataType) == valueSize);
+        uint8_t* dstData = vector.getData();
+        dispatchFixedWidth(valueSize, [&](auto sizeTag) {
+            const uint32_t SIZE = sizeTag;
+            if (isUnfiltered) {
+                uint8_t* dst = dstData;
+                if (noNulls) {
+                    for (uint64_t i = 0; i < numTuplesToRead; i++) {
+                        if (i + PREFETCH_DISTANCE < numTuplesToRead) {
+                            LBUG_PREFETCH_READ(tuplesToRead[i + PREFETCH_DISTANCE] + colOffset);
+                        }
+                        memcpy(dst, tuplesToRead[i] + colOffset, SIZE);
+                        dst += SIZE;
+                    }
+                } else {
+                    for (uint64_t i = 0; i < numTuplesToRead; i++) {
+                        if (i + PREFETCH_DISTANCE < numTuplesToRead) {
+                            LBUG_PREFETCH_READ(tuplesToRead[i + PREFETCH_DISTANCE] + colOffset);
+                        }
+                        const auto* tuple = tuplesToRead[i];
+                        if ((tuple[nullByteOffset] & nullBitMask) != 0) {
+                            vector.setNull(i, true);
+                        } else {
+                            vector.setNull(i, false);
+                            memcpy(dst, tuple + colOffset, SIZE);
+                        }
+                        dst += SIZE;
+                    }
+                }
             } else {
-                vector.setNull(positionInVectorToWrite, false);
-                vector.copyFromRowData(positionInVectorToWrite,
-                    dataBuffer + tableSchema.getColOffset(colIdx));
+                const auto* selPos = selVec.getSelectedPositions().data();
+                if (noNulls) {
+                    for (uint64_t i = 0; i < numTuplesToRead; i++) {
+                        if (i + PREFETCH_DISTANCE < numTuplesToRead) {
+                            LBUG_PREFETCH_READ(tuplesToRead[i + PREFETCH_DISTANCE] + colOffset);
+                        }
+                        memcpy(dstData + static_cast<size_t>(selPos[i]) * SIZE,
+                            tuplesToRead[i] + colOffset, SIZE);
+                    }
+                } else {
+                    for (uint64_t i = 0; i < numTuplesToRead; i++) {
+                        if (i + PREFETCH_DISTANCE < numTuplesToRead) {
+                            LBUG_PREFETCH_READ(tuplesToRead[i + PREFETCH_DISTANCE] + colOffset);
+                        }
+                        const auto pos = selPos[i];
+                        const auto* tuple = tuplesToRead[i];
+                        if ((tuple[nullByteOffset] & nullBitMask) != 0) {
+                            vector.setNull(pos, true);
+                        } else {
+                            vector.setNull(pos, false);
+                            memcpy(dstData + static_cast<size_t>(pos) * SIZE, tuple + colOffset,
+                                SIZE);
+                        }
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    if (isStringRowType(physicalType)) {
+        auto* stringBuffer = StringVector::getInMemOverflowBuffer(&vector);
+        auto* dstStrings = reinterpret_cast<string_t*>(vector.getData());
+        if (isUnfiltered) {
+            if (noNulls) {
+                for (uint64_t i = 0; i < numTuplesToRead; i++) {
+                    if (i + PREFETCH_DISTANCE < numTuplesToRead) {
+                        LBUG_PREFETCH_READ(tuplesToRead[i + PREFETCH_DISTANCE] + colOffset);
+                    }
+                    copyStringFromRowData(tuplesToRead[i] + colOffset, dstStrings[i], stringBuffer);
+                }
+            } else {
+                for (uint64_t i = 0; i < numTuplesToRead; i++) {
+                    if (i + PREFETCH_DISTANCE < numTuplesToRead) {
+                        LBUG_PREFETCH_READ(tuplesToRead[i + PREFETCH_DISTANCE] + colOffset);
+                    }
+                    const auto* tuple = tuplesToRead[i];
+                    if ((tuple[nullByteOffset] & nullBitMask) != 0) {
+                        vector.setNull(i, true);
+                    } else {
+                        vector.setNull(i, false);
+                        copyStringFromRowData(tuple + colOffset, dstStrings[i], stringBuffer);
+                    }
+                }
+            }
+        } else {
+            const auto* selPos = selVec.getSelectedPositions().data();
+            if (noNulls) {
+                for (uint64_t i = 0; i < numTuplesToRead; i++) {
+                    if (i + PREFETCH_DISTANCE < numTuplesToRead) {
+                        LBUG_PREFETCH_READ(tuplesToRead[i + PREFETCH_DISTANCE] + colOffset);
+                    }
+                    copyStringFromRowData(tuplesToRead[i] + colOffset, dstStrings[selPos[i]],
+                        stringBuffer);
+                }
+            } else {
+                for (uint64_t i = 0; i < numTuplesToRead; i++) {
+                    if (i + PREFETCH_DISTANCE < numTuplesToRead) {
+                        LBUG_PREFETCH_READ(tuplesToRead[i + PREFETCH_DISTANCE] + colOffset);
+                    }
+                    const auto pos = selPos[i];
+                    const auto* tuple = tuplesToRead[i];
+                    if ((tuple[nullByteOffset] & nullBitMask) != 0) {
+                        vector.setNull(pos, true);
+                    } else {
+                        vector.setNull(pos, false);
+                        copyStringFromRowData(tuple + colOffset, dstStrings[pos], stringBuffer);
+                    }
+                }
             }
         }
+        return;
+    }
+
+    if (noNulls) {
+        for (uint64_t i = 0; i < numTuplesToRead; i++) {
+            const auto pos = selVec[i];
+            vector.copyFromRowData(pos, tuplesToRead[i] + colOffset);
+        }
+    } else {
+        for (uint64_t i = 0; i < numTuplesToRead; i++) {
+            const auto pos = selVec[i];
+            const auto* tuple = tuplesToRead[i];
+            if ((tuple[nullByteOffset] & nullBitMask) != 0) {
+                vector.setNull(pos, true);
+            } else {
+                vector.setNull(pos, false);
+                vector.copyFromRowData(pos, tuple + colOffset);
+            }
+        }
+    }
+}
+
+void FactorizedTable::readFlatColContiguousToUnflatVector(ft_block_idx_t startBlockIdx,
+    ft_block_offset_t startOffsetInBlock, ft_col_idx_t colIdx, ValueVector& vector,
+    uint64_t numTuplesToRead) const {
+    vector.state->getSelVectorUnsafe().setSelSize(numTuplesToRead);
+    const bool noNulls = hasNoNullGuarantee(colIdx);
+    if (noNulls) {
+        vector.setAllNonNull();
+    }
+    if (numTuplesToRead == 0) {
+        return;
+    }
+    const auto colOffset = tableSchema.getColOffset(colIdx);
+    const auto numBytesPerTuple = tableSchema.getNumBytesPerTuple();
+    const auto nullByteOffset =
+        tableSchema.getNullMapOffset() + colIdx / NullBuffer::NUM_NULL_MASKS_PER_BYTE;
+    const uint8_t nullBitMask =
+        static_cast<uint8_t>(1u << (colIdx % NullBuffer::NUM_NULL_MASKS_PER_BYTE));
+    const auto& selVec = vector.state->getSelVector();
+    const bool isUnfiltered = selVec.isUnfiltered();
+    const auto physicalType = vector.dataType.getPhysicalType();
+
+    auto forEachBlockRun = [&](auto&& processRun) {
+        ft_block_idx_t blockIdx = startBlockIdx;
+        ft_block_offset_t offsetInBlock = startOffsetInBlock;
+        uint64_t dstIdx = 0;
+        uint64_t remaining = numTuplesToRead;
+        while (remaining > 0) {
+            const uint64_t count =
+                std::min<uint64_t>(remaining, numFlatTuplesPerBlock - offsetInBlock);
+            const uint8_t* tuplePtr = flatTupleBlockCollection->getBlock(blockIdx)->getData() +
+                                      static_cast<size_t>(offsetInBlock) * numBytesPerTuple;
+            processRun(tuplePtr, dstIdx, count);
+            dstIdx += count;
+            remaining -= count;
+            blockIdx++;
+            offsetInBlock = 0;
+        }
+    };
+
+    if (isFixedWidthRowType(physicalType)) {
+        const auto valueSize = vector.getNumBytesPerValue();
+        DASSERT(LogicalTypeUtils::getRowLayoutSize(vector.dataType) == valueSize);
+        uint8_t* dstData = vector.getData();
+        dispatchFixedWidth(valueSize, [&](auto sizeTag) {
+            const uint32_t SIZE = sizeTag;
+            if (isUnfiltered) {
+                if (noNulls) {
+                    forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+                        const uint8_t* src = tuplePtr + colOffset;
+                        uint8_t* dst = dstData + dstIdx * SIZE;
+                        for (uint64_t i = 0; i < count; i++) {
+                            memcpy(dst, src, SIZE);
+                            src += numBytesPerTuple;
+                            dst += SIZE;
+                        }
+                    });
+                } else {
+                    forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+                        uint8_t* dst = dstData + dstIdx * SIZE;
+                        for (uint64_t i = 0; i < count; i++) {
+                            if ((tuplePtr[nullByteOffset] & nullBitMask) != 0) {
+                                vector.setNull(dstIdx + i, true);
+                            } else {
+                                vector.setNull(dstIdx + i, false);
+                                memcpy(dst, tuplePtr + colOffset, SIZE);
+                            }
+                            tuplePtr += numBytesPerTuple;
+                            dst += SIZE;
+                        }
+                    });
+                }
+            } else {
+                const auto* selPos = selVec.getSelectedPositions().data();
+                if (noNulls) {
+                    forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+                        const uint8_t* src = tuplePtr + colOffset;
+                        for (uint64_t i = 0; i < count; i++) {
+                            memcpy(dstData + static_cast<size_t>(selPos[dstIdx + i]) * SIZE, src,
+                                SIZE);
+                            src += numBytesPerTuple;
+                        }
+                    });
+                } else {
+                    forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+                        for (uint64_t i = 0; i < count; i++) {
+                            const auto pos = selPos[dstIdx + i];
+                            if ((tuplePtr[nullByteOffset] & nullBitMask) != 0) {
+                                vector.setNull(pos, true);
+                            } else {
+                                vector.setNull(pos, false);
+                                memcpy(dstData + static_cast<size_t>(pos) * SIZE,
+                                    tuplePtr + colOffset, SIZE);
+                            }
+                            tuplePtr += numBytesPerTuple;
+                        }
+                    });
+                }
+            }
+        });
+        return;
+    }
+
+    if (isStringRowType(physicalType)) {
+        auto* stringBuffer = StringVector::getInMemOverflowBuffer(&vector);
+        auto* dstStrings = reinterpret_cast<string_t*>(vector.getData());
+        if (isUnfiltered) {
+            if (noNulls) {
+                forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+                    const uint8_t* src = tuplePtr + colOffset;
+                    for (uint64_t i = 0; i < count; i++) {
+                        copyStringFromRowData(src, dstStrings[dstIdx + i], stringBuffer);
+                        src += numBytesPerTuple;
+                    }
+                });
+            } else {
+                forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+                    for (uint64_t i = 0; i < count; i++) {
+                        if ((tuplePtr[nullByteOffset] & nullBitMask) != 0) {
+                            vector.setNull(dstIdx + i, true);
+                        } else {
+                            vector.setNull(dstIdx + i, false);
+                            copyStringFromRowData(tuplePtr + colOffset, dstStrings[dstIdx + i],
+                                stringBuffer);
+                        }
+                        tuplePtr += numBytesPerTuple;
+                    }
+                });
+            }
+        } else {
+            const auto* selPos = selVec.getSelectedPositions().data();
+            if (noNulls) {
+                forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+                    const uint8_t* src = tuplePtr + colOffset;
+                    for (uint64_t i = 0; i < count; i++) {
+                        copyStringFromRowData(src, dstStrings[selPos[dstIdx + i]], stringBuffer);
+                        src += numBytesPerTuple;
+                    }
+                });
+            } else {
+                forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+                    for (uint64_t i = 0; i < count; i++) {
+                        const auto pos = selPos[dstIdx + i];
+                        if ((tuplePtr[nullByteOffset] & nullBitMask) != 0) {
+                            vector.setNull(pos, true);
+                        } else {
+                            vector.setNull(pos, false);
+                            copyStringFromRowData(tuplePtr + colOffset, dstStrings[pos],
+                                stringBuffer);
+                        }
+                        tuplePtr += numBytesPerTuple;
+                    }
+                });
+            }
+        }
+        return;
+    }
+
+    if (noNulls) {
+        forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+            const uint8_t* src = tuplePtr + colOffset;
+            for (uint64_t i = 0; i < count; i++) {
+                vector.copyFromRowData(selVec[dstIdx + i], src);
+                src += numBytesPerTuple;
+            }
+        });
+    } else {
+        forEachBlockRun([&](const uint8_t* tuplePtr, uint64_t dstIdx, uint64_t count) {
+            for (uint64_t i = 0; i < count; i++) {
+                const auto pos = selVec[dstIdx + i];
+                if ((tuplePtr[nullByteOffset] & nullBitMask) != 0) {
+                    vector.setNull(pos, true);
+                } else {
+                    vector.setNull(pos, false);
+                    vector.copyFromRowData(pos, tuplePtr + colOffset);
+                }
+                tuplePtr += numBytesPerTuple;
+            }
+        });
     }
 }
 
