@@ -1,5 +1,6 @@
 #include "graph/on_disk_graph.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "binder/expression/expression_util.h"
@@ -73,6 +74,35 @@ static Schema getSchema(const expression_vector& exprs) {
     return schema;
 }
 
+static bool containsLambda(const Expression& expr) {
+    if (expr.expressionType == ExpressionType::LAMBDA) {
+        return true;
+    }
+    return std::ranges::any_of(ExpressionChildrenCollector::collectChildren(expr),
+        [](const auto& child) { return containsLambda(*child); });
+}
+
+// Leaves the rows on which the predicate is true in the selection of state, as select does for
+// an unflat result.
+static bool selectFlat(evaluator::ExpressionEvaluator& predicate, DataChunkState& state) {
+    auto& selVector = state.getSelVectorUnsafe();
+    const auto selected = selVector.getSelectedPositions();
+    std::vector<sel_t> positions{selected.begin(), selected.end()};
+    selVector.setToFiltered(1);
+    state.setToFlat();
+    auto numSelected = 0u;
+    for (auto pos : positions) {
+        selVector[0] = pos;
+        if (predicate.select(selVector, false /* shouldSetSelVectorToFiltered */)) {
+            positions[numSelected++] = pos;
+        }
+    }
+    state.setToUnflat();
+    std::copy_n(positions.begin(), numSelected, selVector.getMutableBuffer().begin());
+    selVector.setSelSize(numSelected);
+    return numSelected > 0;
+}
+
 static ResultSet getResultSet(Schema* schema, MemoryManager* mm) {
     auto descriptor = ResultSetDescriptor(schema);
     return ResultSet(&descriptor, mm);
@@ -115,6 +145,11 @@ OnDiskGraphNbrScanState::OnDiskGraphNbrScanState(ClientContext* context,
         propertyVectors.valueVectors[i] = getValueVector(property.getType(), mm, state);
     }
     if (predicate != nullptr) {
+        selectRowByRow = containsLambda(*predicate);
+        if (selectRowByRow) {
+            // The evaluators are built for the flat state they are run on.
+            schema.flattenGroup(0);
+        }
         auto mapper = ExpressionMapper(&schema);
         relPredicateEvaluator = mapper.getEvaluator(predicate);
         relPredicateEvaluator->init(resultSet, context);
@@ -254,7 +289,7 @@ std::unique_ptr<VertexScanState> OnDiskGraph::prepareVertexScan(TableCatalogEntr
 }
 
 bool OnDiskGraphNbrScanState::InnerIterator::next(evaluator::ExpressionEvaluator* predicate,
-    SemiMask* nbrNodeMask_, NodeVisibilityCache* nbrVisibility) {
+    bool selectRowByRow, SemiMask* nbrNodeMask_, NodeVisibilityCache* nbrVisibility) {
     bool hasAtLeastOneSelectedValue = false;
     do {
         restoreSelVector(*tableScanState->outState);
@@ -264,9 +299,15 @@ bool OnDiskGraphNbrScanState::InnerIterator::next(evaluator::ExpressionEvaluator
         saveSelVector(*tableScanState->outState);
         hasAtLeastOneSelectedValue = tableScanState->outState->getSelVector().getSelSize() > 0;
         if (predicate != nullptr) {
+            auto& outState = *tableScanState->outState;
             hasAtLeastOneSelectedValue =
-                predicate->select(tableScanState->outState->getSelVectorUnsafe(),
-                    !tableScanState->outState->isFlat());
+                selectRowByRow && !outState.isFlat() ?
+                    selectFlat(*predicate, outState) :
+                    predicate->select(outState.getSelVectorUnsafe(), !outState.isFlat());
+            // A flat predicate that is false leaves the selection as it was.
+            if (!hasAtLeastOneSelectedValue) {
+                continue;
+            }
         }
         if (nbrNodeMask_ != nullptr) {
             auto selectedSize = 0u;
@@ -313,7 +354,7 @@ void OnDiskGraphNbrScanState::startScan(RelDataDirection direction) {
 
 bool OnDiskGraphNbrScanState::next() {
     DASSERT(currentIter != nullptr);
-    if (currentIter->next(relPredicateEvaluator.get(), nbrNodeMask,
+    if (currentIter->next(relPredicateEvaluator.get(), selectRowByRow, nbrNodeMask,
             nbrVisibility ? &*nbrVisibility : nullptr)) {
         return true;
     }
