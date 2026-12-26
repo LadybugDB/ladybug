@@ -95,6 +95,9 @@ void LogicalOperatorVisitor::visitOperatorSwitch(LogicalOperator* op) {
     case LogicalOperatorType::SCAN_NODE_TABLE: {
         visitScanNodeTable(op);
     } break;
+    case LogicalOperatorType::SEMI_MASKER: {
+        visitSemiMasker(op);
+    } break;
     case LogicalOperatorType::SET_PROPERTY: {
         visitSetProperty(op);
     } break;
@@ -137,7 +140,6 @@ void LogicalOperatorVisitor::visitOperatorSwitch(LogicalOperator* op) {
     case LogicalOperatorType::NOOP:
     case LogicalOperatorType::PACKED_EXTEND:
     case LogicalOperatorType::PARTITIONER:
-    case LogicalOperatorType::SEMI_MASKER:
     case LogicalOperatorType::STANDALONE_CALL:
     case LogicalOperatorType::TRANSACTION:
     case LogicalOperatorType::USE_DATABASE:

@@ -357,6 +357,10 @@ void Optimizer::optimize(planner::LogicalPlan* plan, main::ClientContext* contex
                 // guaranteed 1:1; re-run limit push-down so LIMIT caps the masked extend.
                 limitPushDownOptimizer.rewrite(plan);
             }
+            // The accumulates that HashJoinSIPOptimizer adds hold every column in scope, e.g. a
+            // collected list that no later clause reads, which each row would copy.
+            ProjectionPushDownOptimizer(context->getClientConfig()->recursivePatternSemantic)
+                .pruneAccumulates(plan);
         }
 
         auto topKOptimizer = TopKOptimizer();
