@@ -5,6 +5,7 @@
 #include "common/file_system/virtual_file_system.h"
 #include "common/serializer/buffered_file.h"
 #include "common/serializer/in_mem_file_writer.h"
+#include "extension/extension_manager.h"
 #include "main/client_context.h"
 #include "main/database.h"
 #include "main/db_config.h"
@@ -13,6 +14,9 @@
 #include "storage/storage_utils.h"
 #include "storage/wal/checksum_writer.h"
 #include "storage/wal/local_wal.h"
+#include "storage/wal/record/begin_transaction_record.h"
+#include "storage/wal/record/commit_record.h"
+#include "storage/wal/record/load_extension_record.h"
 #include <format>
 
 using namespace lbug::common;
@@ -50,6 +54,7 @@ void WAL::logCommittedWAL(LocalWAL& localWAL, main::ClientContext* context,
     std::unique_lock lck{mtx};
     throwIfPoisonedNoLock();
     initWriter(context);
+    writeLoadedExtensions(*context);
     if (blockStart != nullptr) {
         // No checksum entry is open between records, so the writer's size is the file offset of
         // the block's first record, the offset WALReplayer::dryReplay reads back for it.
@@ -87,6 +92,7 @@ void WAL::logAndFlushCheckpoint(main::ClientContext* context) {
     checkpointRecordMayExist = true;
     addNewWALRecordNoLock(walRecord);
     flushAndSyncNoLock();
+    numLoadedExtensionsLogged = 0;
 }
 
 bool WAL::rotateForCheckpoint(main::ClientContext* /*context*/) {
@@ -468,6 +474,26 @@ void WAL::writeHeader(main::ClientContext& context) {
     serializer->getWriter()->onObjectEnd();
 }
 
+void WAL::writeLoadedExtensions(main::ClientContext& context) {
+    auto* database = context.getDatabase();
+    if (storageManager != nullptr && storageManager != database->getStorageManager()) {
+        return;
+    }
+    const auto* extensionManager = database->getExtensionManager();
+    // A LOAD whose transaction rolled back, or has not committed yet, leaves the extension
+    // loaded without a record of its own.
+    if (extensionManager->getNumDynamicLoadPaths() == numLoadedExtensionsLogged) {
+        return;
+    }
+    const auto loadPaths = extensionManager->getDynamicLoadPaths();
+    addNewWALRecordNoLock(BeginTransactionRecord{});
+    for (const auto& path : loadPaths) {
+        addNewWALRecordNoLock(LoadExtensionRecord{path});
+    }
+    addNewWALRecordNoLock(CommitRecord{});
+    numLoadedExtensionsLogged = loadPaths.size();
+}
+
 void WAL::initWriter(main::ClientContext* context) {
     if (serializer) {
         return;
@@ -489,6 +515,7 @@ void WAL::initWriter(main::ClientContext* context) {
     // The header fits in the new writer's empty buffer, so writing it cannot fail.
     if (fileInfo->getFileSize() == 0) {
         writeHeader(*context);
+        numLoadedExtensionsLogged = 0;
     }
 
     // WAL should always be APPEND only. We don't want to overwrite the file as it may still

@@ -44,6 +44,10 @@ void ExtensionManager::loadExtension(const std::string& path, main::ClientContex
     (*init)(context);
     loadedExtensions.push_back(LoadedExtension(extensionName, fullPath,
         isOfficial ? ExtensionSource::OFFICIAL : ExtensionSource::USER));
+    {
+        std::lock_guard lck{dynamicLoadPathsMtx};
+        dynamicLoadPaths.push_back(path);
+    }
     auto transaction = transaction::Transaction::Get(*context);
     if (transaction->shouldLogToWAL()) {
         transaction->getLocalWAL().logLoadExtension("" /* main catalog */, path);
