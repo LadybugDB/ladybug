@@ -170,7 +170,16 @@ public:
 
     // Deletes key, maintaining gapless structure by replacing it with the last entry in the
     // slot
-    bool deleteKey(KeyType key) {
+    bool deleteKey(KeyType key) { return deleteKeyInternal(key, std::nullopt); }
+
+    // Deletes only the entry matching both key and offset, preserving other MVCC versions under
+    // the same key (e.g. a concurrent writer's committed row when rolling back a failed COPY).
+    bool deleteKeyOffset(KeyType key, common::offset_t value) {
+        return deleteKeyInternal(key, value);
+    }
+
+private:
+    bool deleteKeyInternal(KeyType key, std::optional<common::offset_t> expectedValue) {
         if (this->indexHeader.numEntries == 0) {
             return false;
         }
@@ -183,7 +192,9 @@ public:
             for (auto entryPos = 0u; entryPos < SLOT_CAPACITY; entryPos++) {
                 if (iter.slot->header.isEntryValid(entryPos) &&
                     iter.slot->header.fingerprints[entryPos] == fingerprint &&
-                    equals(key, iter.slot->entries[entryPos].key)) {
+                    equals(key, iter.slot->entries[entryPos].key) &&
+                    (!expectedValue.has_value() ||
+                        iter.slot->entries[entryPos].value == *expectedValue)) {
                     deletedPos = entryPos;
                     break;
                 }
@@ -219,8 +230,6 @@ public:
         }
         return false;
     }
-
-private:
     // Assumes that space has already been allocated for the entry
     bool appendInternal(OwnedType&& key, common::offset_t value, common::hash_t hash,
         visible_func isVisible) {

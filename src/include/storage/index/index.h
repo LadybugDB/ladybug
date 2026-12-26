@@ -182,6 +182,12 @@ public:
         (void)pos;
         discardPrimaryKey(keyVector);
     }
+    // Removes a single (key, offset) entry without affecting other MVCC versions under the same
+    // key (used when rolling back failed COPY/INSERT PK inserts under concurrent writers).
+    virtual void discardPrimaryKeyOffset(common::ValueVector* keyVector, uint64_t pos,
+        common::offset_t /*offset*/) {
+        discardPrimaryKeyAt(keyVector, pos);
+    }
     virtual bool needCommitInsert() const { return false; }
     virtual void commitInsert(transaction::Transaction*, const common::ValueVector&,
         const std::vector<common::ValueVector*>&, InsertState&) {
