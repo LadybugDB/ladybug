@@ -235,6 +235,7 @@ public:
     std::unique_ptr<BoundReadingClause> bindReadingClause(
         const parser::ReadingClause& readingClause);
     std::unique_ptr<BoundReadingClause> bindMatchClause(const parser::ReadingClause& readingClause);
+    static bool isBoundBefore(const Expression& pattern, const BinderScope& scopeBeforeClause);
     std::shared_ptr<Expression> bindMatchedFlag(
         const std::vector<parser::PatternElement>& patternElements,
         const BinderScope& scopeBeforeClause);

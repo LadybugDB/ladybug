@@ -82,7 +82,13 @@ std::unique_ptr<BoundUpdatingClause> Binder::bindInsertClause(
     // bindGraphPattern will update scope.
     auto boundGraphPattern = bindGraphPattern(insertClause.getPatternElementsRef());
     auto insertInfos = bindInsertInfos(boundGraphPattern.queryGraphCollection, patternsScope);
-    return std::make_unique<BoundInsertClause>(std::move(insertInfos));
+    expression_vector paths;
+    for (auto& element : insertClause.getPatternElementsRef()) {
+        if (element.hasPathName()) {
+            paths.push_back(scope.getExpression(element.getPathName()));
+        }
+    }
+    return std::make_unique<BoundInsertClause>(std::move(insertInfos), std::move(paths));
 }
 
 static expression_vector getColumnDataExprs(QueryGraphCollection& collection) {

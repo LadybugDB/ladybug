@@ -48,15 +48,37 @@ void QueryPrimaryKeyLookup::initLocalStateInternal(ResultSet* resultSet,
     }
     scanStates.clear();
     scanStates.reserve(tables.size());
+    tableVectors.clear();
+    tableVectors.resize(tables.size());
     auto* mm = MemoryManager::Get(*context->clientContext);
     for (auto i = 0u; i < tables.size(); ++i) {
-        auto state = createNodeTableScanState(tables[i], nodeIDVector, outVectors, mm);
-        tableInfos[i].initScanState(*state, outVectors, context->clientContext);
+        auto vectors = outVectors;
+        if (tables.size() > 1 && tableInfos[i].castsColumns()) {
+            for (auto& vector : vectors) {
+                auto& tableVector = tableVectors[i].emplace_back(
+                    std::make_shared<ValueVector>(vector->dataType.copy(), mm));
+                tableVector->setState(vector->state);
+                vector = tableVector.get();
+            }
+        }
+        auto state = createNodeTableScanState(tables[i], nodeIDVector, vectors, mm);
+        tableInfos[i].initScanState(*state, vectors, context->clientContext);
         scanStates.push_back(std::move(state));
     }
     keyEvaluator->init(*resultSet, context->clientContext);
     keyIsInternalID =
         keyEvaluator->resultVector->dataType.getLogicalTypeID() == LogicalTypeID::INTERNAL_ID;
+}
+
+void QueryPrimaryKeyLookup::restoreUnmatched() {
+    for (auto* outVector : outVectors) {
+        for (auto pos : unmatchedPositions) {
+            outVector->setNull(pos, true);
+        }
+    }
+    auto& selVector = nodeIDVector->state->getSelVectorUnsafe();
+    std::copy(inputPositions.begin(), inputPositions.end(), selVector.getMutableBuffer().begin());
+    selVector.setToFiltered(inputPositions.size());
 }
 
 bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
@@ -86,24 +108,39 @@ bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
             for (auto& positions : perTablePositions) {
                 positions.clear();
             }
+            inputPositions.clear();
+            unmatchedPositions.clear();
             for (sel_t i = 0; i < numRows; ++i) {
                 const auto inputPos = inputSelVector[i];
                 const auto keyPos = keySelVector[i];
-                if (keyVector->isNull(keyPos)) {
-                    continue;
+                if (keepUnmatched) {
+                    inputPositions.push_back(inputPos);
                 }
-                const auto nodeID = keyVector->getValue<nodeID_t>(keyPos);
-                for (auto t = 0u; t < tables.size(); ++t) {
-                    if (tables[t]->getTableID() == nodeID.tableID) {
-                        nodeIDVector->setValue<nodeID_t>(inputPos, nodeID);
-                        outputBuffer[outputSize++] = inputPos;
-                        perTablePositions[t].push_back(inputPos);
-                        break;
+                auto matched = false;
+                if (!keyVector->isNull(keyPos)) {
+                    const auto nodeID = keyVector->getValue<nodeID_t>(keyPos);
+                    for (auto t = 0u; t < tables.size(); ++t) {
+                        if (tables[t]->getTableID() == nodeID.tableID) {
+                            // A node this query deleted has no row to read.
+                            offset_t offset = INVALID_OFFSET;
+                            if (keepUnmatched && !tables[t]->lookupPKWithTarget(transaction, {},
+                                                     keyVector, keyPos, offset)) {
+                                break;
+                            }
+                            nodeIDVector->setValue<nodeID_t>(inputPos, nodeID);
+                            outputBuffer[outputSize++] = inputPos;
+                            perTablePositions[t].push_back(inputPos);
+                            matched = true;
+                            break;
+                        }
                     }
+                }
+                if (!matched && keepUnmatched) {
+                    unmatchedPositions.push_back(inputPos);
                 }
             }
             outputSelVector.setToFiltered(outputSize);
-        } while (outputSize == 0);
+        } while (outputSize == 0 && (!keepUnmatched || inputPositions.empty()));
         for (auto* outVector : outVectors) {
             outVector->resetAuxiliaryBuffer();
         }
@@ -123,13 +160,25 @@ bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
                 outputBuffer[i] = perTablePositions[t][i];
             }
             outputSelVector.setToFiltered(count);
+            for (auto& tableVector : tableVectors[t]) {
+                tableVector->resetAuxiliaryBuffer();
+            }
             tables[t]->lookupMultiple(transaction, *scanStates[t]);
             tableInfos[t].castColumns();
+            for (auto c = 0u; c < tableVectors[t].size(); ++c) {
+                for (auto pos : perTablePositions[t]) {
+                    outVectors[c]->copyFromVectorData(pos, tableVectors[t][c].get(), pos);
+                }
+            }
         }
         for (sel_t i = 0; i < outputSize; ++i) {
             outputBuffer[i] = allOutputPositions[i];
         }
         outputSelVector.setToFiltered(outputSize);
+        if (!unmatchedPositions.empty()) {
+            restoreUnmatched();
+            outputSize = static_cast<sel_t>(inputPositions.size());
+        }
         metrics->numOutputTuple.increase(outputSize);
         return true;
     }
@@ -175,6 +224,8 @@ bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
         auto& outputSelVector = nodeIDVector->state->getSelVectorUnsafe();
         const auto outputBuffer = outputSelVector.getMutableBuffer();
         outputSize = 0;
+        inputPositions.clear();
+        unmatchedPositions.clear();
         // Probe in chunks. Each chunk resolves the primary-key index afresh and holds one
         // ShadowFile::PairedReadScope, so the hash index takes its paired-read lock once per chunk
         // instead of once per key. Chunking shortens how long a pending checkpoint apply waits
@@ -193,11 +244,15 @@ bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
             for (auto i = chunkStart; i < chunkEnd; ++i) {
                 const auto inputPos = inputSelVector[i];
                 const auto keyPos = keySelVector[i];
-                if (keyVector->isNull(keyPos)) {
-                    continue;
+                if (keepUnmatched) {
+                    inputPositions.push_back(inputPos);
                 }
                 offset_t offset;
-                if (!table->lookupPKWithTarget(transaction, target, keyVector, keyPos, offset)) {
+                if (keyVector->isNull(keyPos) ||
+                    !table->lookupPKWithTarget(transaction, target, keyVector, keyPos, offset)) {
+                    if (keepUnmatched) {
+                        unmatchedPositions.push_back(inputPos);
+                    }
                     continue;
                 }
                 nodeIDVector->setValue<nodeID_t>(inputPos, {offset, table->getTableID()});
@@ -205,15 +260,21 @@ bool QueryPrimaryKeyLookup::getNextTuplesInternal(ExecutionContext* context) {
             }
         }
         outputSelVector.setToFiltered(outputSize);
-    } while (outputSize == 0);
+    } while (outputSize == 0 && (!keepUnmatched || inputPositions.empty()));
     // The out vectors are reused across batches; drop the previous batch's string/list data so the
     // auxiliary buffers do not grow for the whole query (NodeTable::scanInternal does the same).
     // Not resetOutVectors(): its setToUnfiltered would discard the compacted selection.
     for (auto* outVector : scanState->outputVectors) {
         outVector->resetAuxiliaryBuffer();
     }
-    table->lookupMultiple(transaction, *scanState);
-    tableInfo.castColumns();
+    if (outputSize > 0) {
+        table->lookupMultiple(transaction, *scanState);
+        tableInfo.castColumns();
+    }
+    if (!unmatchedPositions.empty()) {
+        restoreUnmatched();
+        outputSize = static_cast<sel_t>(inputPositions.size());
+    }
     // The out vectors live in the same group as the node-id vector, whose state is the one the
     // child drives, and the scan state's out state is that same state. The group's flatness is
     // managed by the operators below us: marking it unflat here would leak into the child's next

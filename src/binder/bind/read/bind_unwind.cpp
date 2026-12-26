@@ -50,15 +50,14 @@ std::unique_ptr<BoundReadingClause> Binder::bindUnwindClause(const ReadingClause
     } else {
         alias = createVariable(aliasName, LogicalType::ANY());
     }
-    std::shared_ptr<Expression> idExpr = nullptr;
+    std::shared_ptr<NodeExpression> node = nullptr;
     if (scope.hasMemorizedTableIDs(boundExpression->getUniqueName())) {
         auto entries = scope.getMemorizedTableEntries(boundExpression->getUniqueName());
-        auto node = createQueryNode(aliasName, entries);
-        idExpr = node->getInternalID();
+        node = createQueryNode(aliasName, entries);
         scope.addNodeReplacement(*alias, node);
     }
     return make_unique<BoundUnwindClause>(std::move(boundExpression), std::move(alias),
-        std::move(idExpr));
+        std::move(node));
 }
 
 } // namespace binder

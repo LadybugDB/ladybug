@@ -1,0 +1,43 @@
+-DATASET CSV empty
+-ATTACH_DATASET attach_db
+--
+
+# A node that UNWIND takes out of a list of attached-database nodes keeps no database name, so a scan
+# by its table ID can read the main database's table with the same ID. Its properties come from the
+# list element instead. A query that reads an attached database cannot write, so they always do.
+-CASE UnwoundNodeOfAttachedDatabase
+-SKIP_FSM_LEAK_CHECK
+-STATEMENT CREATE NODE TABLE Person(name STRING, PRIMARY KEY(name));
+---- ok
+-STATEMENT CREATE (:Person {name: 'x'}), (:Person {name: 'y'}), (:Person {name: 'z'});
+---- ok
+-STATEMENT ATTACH '${DATABASE_PATH}/attach_target.lbdb' AS db1 (DBTYPE lbug);
+---- ok
+-STATEMENT MATCH (x:db1.Person) WITH collect(x) AS xs UNWIND xs AS a RETURN a.name
+---- 3
+a
+b
+c
+-STATEMENT MATCH (x:db1.Person) WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.name, properties(nodes(p), 'name')
+---- 3
+a|[a]
+b|[b]
+c|[c]
+-STATEMENT MATCH (x:db1.Person) WITH collect(x) AS xs UNWIND xs AS a WITH a MATCH (a {name: 'b'}) RETURN a.name
+---- 1
+b
+-STATEMENT MATCH (x:db1.Person) WITH collect(x) AS xs UNWIND xs AS a RETURN a.name, EXISTS { MATCH (a {name: 'b'}) }
+---- 3
+a|False
+b|True
+c|False
+-STATEMENT MATCH (x:db1.Person) WITH collect(x) AS xs CREATE (:Person {name: 'w'}) WITH xs UNWIND xs AS a MATCH p = (a) RETURN a.name, properties(nodes(p), 'name')
+---- error
+Connection exception: Cannot execute write operations in a read-only database!
+-STATEMENT USE db1
+---- ok
+-STATEMENT MATCH (x:Person) WITH collect(x) AS xs UNWIND xs AS a MATCH p = (a) RETURN a.name, properties(nodes(p), 'name')
+---- 3
+a|[a]
+b|[b]
+c|[c]

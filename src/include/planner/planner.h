@@ -249,6 +249,17 @@ public:
     void appendBoundNodeNotNullFilters(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& correlatedExprs, LogicalPlan& innerPlan);
     void planSubqueryIfNecessary(std::shared_ptr<binder::Expression> expression, LogicalPlan& plan);
+    // A node that an UNWIND took out of a list, and the variable of the list element.
+    struct UnwoundNode {
+        std::shared_ptr<binder::NodeExpression> node;
+        std::shared_ptr<binder::Expression> element;
+    };
+    void appendUnwoundNodeProperties(const binder::QueryGraphCollection& queryGraphCollection,
+        const binder::expression_vector& clauseExpressions, bool onlyRead, LogicalPlan& plan);
+    void appendUnwoundNodeProperties(const UnwoundNode& unwound, const binder::expression_set& read,
+        bool onlyRead, LogicalPlan& plan);
+    bool tryAppendElementProperties(const UnwoundNode& unwound,
+        const binder::expression_vector& properties, LogicalPlan& plan);
     // Decorrelates a leg with correlated expressions: computes the decision's analysis inputs
     // from the leg, plans the inner side of the strategy it decides and, for the replay shape
     // (CORRELATED), appends the ACCUMULATE that feeds the replay to outerPlan. The returned leg
@@ -539,6 +550,10 @@ public:
 private:
     main::ClientContext* clientContext;
     PropertyExprCollection propertyExprCollection;
+    std::vector<UnwoundNode> unwoundNodes;
+    // Whether a clause of this single query planned so far writes. A leg's own plan does not show
+    // the outer writes.
+    bool hasPlannedUpdate = false;
     CardinalityEstimator cardinalityEstimator;
     JoinOrderEnumeratorContext context;
     const QueryGraphPlanningInfo* currentQueryGraphPlanningInfo = nullptr;
