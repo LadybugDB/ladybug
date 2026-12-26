@@ -84,6 +84,16 @@ private:
     std::mutex mtx;
 };
 
+struct UncommittedNodeCopyRange {
+    common::offset_t startOffset;
+    common::offset_t numRows;
+};
+
+struct UncommittedNodeCopyEntry {
+    catalog::Catalog* ownerCatalog = nullptr;
+    std::vector<UncommittedNodeCopyRange> ranges;
+};
+
 class LBUG_API Transaction {
     friend class TransactionManager;
 
@@ -180,6 +190,11 @@ public:
 
     void markUncommittedNodeCopy(const storage::NodeTable* table) const;
     bool hasUncommittedNodeCopy(const storage::NodeTable* table) const;
+    void recordUncommittedNodeCopy(const storage::NodeTable* table, catalog::Catalog* ownerCatalog,
+        common::offset_t startOffset, common::offset_t numRows) const;
+    std::unordered_map<const storage::NodeTable*, UncommittedNodeCopyEntry>
+    getUncommittedNodeCopyRanges() const;
+    void clearUncommittedNodeCopyRanges() const;
     void markInMemPKBuildFailed(const storage::NodeTable* table) const;
     bool hasInMemPKBuildFailed(const storage::NodeTable* table) const;
     std::shared_ptr<storage::InMemPKHashIndex> getPrivateInMemPKIndex(
@@ -221,6 +236,9 @@ private:
     mutable std::unordered_map<const storage::NodeTable*,
         std::shared_ptr<storage::InMemPKHashIndex>>
         privateInMemPKIndexes;
+    mutable std::mutex uncommittedCopyRangesMtx;
+    mutable std::unordered_map<const storage::NodeTable*, UncommittedNodeCopyEntry>
+        uncommittedCopyRanges;
 };
 
 // TODO(bmwinger): These shouldn't need to be exported

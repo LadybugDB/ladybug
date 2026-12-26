@@ -25,6 +25,7 @@ class NodeTableCatalogEntry;
 
 namespace transaction {
 class Transaction;
+struct UncommittedNodeCopyRange;
 } // namespace transaction
 
 namespace storage {
@@ -302,11 +303,12 @@ public:
 
     void commit(main::ClientContext* context, catalog::TableCatalogEntry* tableEntry,
         LocalTable* localTable) override;
-    // Re-check this transaction's staged primary keys against the latest committed state
-    // before publication, so a key committed by a concurrent writer after this transaction's
-    // snapshot cannot be inserted twice.
-    void validateLocalPrimaryKeysBeforeCommit(const transaction::Transaction& transaction,
-        LocalNodeTable& localNodeTable) const;
+    // Re-check this transaction's staged primary keys (from LocalNodeTable and/or uncommitted
+    // COPY appends) against the latest committed state before publication, so a key committed
+    // by a concurrent writer after this transaction's snapshot cannot be inserted twice.
+    void validatePrimaryKeysBeforeCommit(const transaction::Transaction& transaction,
+        LocalNodeTable* localNodeTable,
+        std::vector<transaction::UncommittedNodeCopyRange> uncommittedCopyRanges = {}) const;
     bool checkpoint(main::ClientContext* context, catalog::TableCatalogEntry* tableEntry,
         PageAllocator& pageAllocator, const transaction::Transaction* snapshotTxn = nullptr,
         uint64_t epochWatermark = 0,

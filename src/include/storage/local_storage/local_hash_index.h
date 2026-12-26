@@ -53,6 +53,11 @@ public:
         return localInsertions.deleteKey(key);
     }
 
+    bool discard(KeyType key, common::offset_t value) {
+        std::unique_lock xLock{mtx};
+        return localInsertions.deleteKeyOffset(key, value);
+    }
+
     bool insert(OwnedType&& key, common::offset_t value, visible_func isVisible) {
         std::unique_lock xLock{mtx};
         auto iter = localDeletions.find(key);

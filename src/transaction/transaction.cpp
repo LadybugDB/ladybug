@@ -90,6 +90,7 @@ void Transaction::publishCommit() {
     }
     localStorage->commit();
     undoBuffer->commit(clientContext, commitTS);
+    clearUncommittedNodeCopyRanges();
     std::unordered_set<catalog::Catalog*> graphCatalogsToBump;
     catalog::Catalog* mainCatalogToBump = nullptr;
     {
@@ -134,6 +135,7 @@ void Transaction::rollback(storage::WAL*) {
     // this must be rolled back first
     undoBuffer->rollback(clientContext);
     localStorage->rollback();
+    clearUncommittedNodeCopyRanges();
     {
         std::lock_guard lck{changedCatalogsMutex};
         changedCatalogs.clear();
@@ -370,6 +372,35 @@ bool Transaction::hasUncommittedNodeCopy(const storage::NodeTable* table) const 
     }
     std::lock_guard lck{inMemPKCacheMtx};
     return uncommittedCopyNodeTables.contains(table);
+}
+
+void Transaction::recordUncommittedNodeCopy(const storage::NodeTable* table,
+    catalog::Catalog* ownerCatalog, common::offset_t startOffset, common::offset_t numRows) const {
+    if (table == nullptr || numRows == 0 || isDummy()) {
+        return;
+    }
+    std::lock_guard lck{uncommittedCopyRangesMtx};
+    auto& entry = uncommittedCopyRanges[table];
+    if (entry.ownerCatalog == nullptr) {
+        entry.ownerCatalog = ownerCatalog;
+    }
+    if (!entry.ranges.empty() &&
+        entry.ranges.back().startOffset + entry.ranges.back().numRows == startOffset) {
+        entry.ranges.back().numRows += numRows;
+    } else {
+        entry.ranges.push_back(UncommittedNodeCopyRange{startOffset, numRows});
+    }
+}
+
+std::unordered_map<const storage::NodeTable*, UncommittedNodeCopyEntry>
+Transaction::getUncommittedNodeCopyRanges() const {
+    std::lock_guard lck{uncommittedCopyRangesMtx};
+    return uncommittedCopyRanges;
+}
+
+void Transaction::clearUncommittedNodeCopyRanges() const {
+    std::lock_guard lck{uncommittedCopyRangesMtx};
+    uncommittedCopyRanges.clear();
 }
 
 void Transaction::markInMemPKBuildFailed(const storage::NodeTable* table) const {

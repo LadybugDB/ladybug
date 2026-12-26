@@ -485,9 +485,10 @@ TEST_F(EmptyDBTransactionTest, ConcurrentDuplicatePrimaryKeyRejected) {
     }
 }
 
-TEST_F(EmptyDBTransactionTest, ConcurrentDuplicatePrimaryKeyRejectedWithoutHashIndex) {
+TEST_F(EmptyDBTransactionTest, ConcurrentDuplicatePrimaryKeyRejectedWithInMemoryHashIndex) {
     ASSERT_TRUE(conn->query("CALL enable_multi_writes=true;")->isSuccess());
     ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=true;")->isSuccess());
     ASSERT_TRUE(
         conn->query("CREATE NODE TABLE Event(id INT64 PRIMARY KEY, detail STRING);")->isSuccess());
 
@@ -504,12 +505,280 @@ TEST_F(EmptyDBTransactionTest, ConcurrentDuplicatePrimaryKeyRejectedWithoutHashI
         std::string::npos)
         << commitB->getErrorMessage();
 
-    auto scan = conn->query("MATCH (n:Event) RETURN n.id, n.detail ORDER BY n.detail;");
-    ASSERT_TRUE(scan->isSuccess()) << scan->getErrorMessage();
-    ASSERT_EQ(scan->getNumTuples(), 1u);
-    auto row = scan->getNext();
-    EXPECT_EQ(row->getValue(0)->getValue<int64_t>(), 1);
-    EXPECT_EQ(row->getValue(1)->getValue<std::string>(), "A");
+    auto checkSingleRow = [&](lbug::main::Connection& queryConn) {
+        auto scan = queryConn.query("MATCH (n:Event) RETURN n.id, n.detail ORDER BY n.detail;");
+        ASSERT_TRUE(scan->isSuccess()) << scan->getErrorMessage();
+        ASSERT_EQ(scan->getNumTuples(), 1u);
+        auto scanRow = scan->getNext();
+        EXPECT_EQ(scanRow->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(scanRow->getValue(1)->getValue<std::string>(), "A");
+        auto lookup = queryConn.query("MATCH (n:Event {id: 1}) RETURN n.id, n.detail;");
+        ASSERT_TRUE(lookup->isSuccess()) << lookup->getErrorMessage();
+        ASSERT_EQ(lookup->getNumTuples(), 1u);
+        auto lookupRow = lookup->getNext();
+        EXPECT_EQ(lookupRow->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(lookupRow->getValue(1)->getValue<std::string>(), "A");
+    };
+    checkSingleRow(*conn);
+    connA.reset();
+    connB.reset();
+    if (!inMemMode) {
+        conn.reset();
+        database.reset();
+        createDBAndConn();
+        checkSingleRow(*conn);
+    }
+}
+
+TEST_F(EmptyDBTransactionTest, ConcurrentDuplicatePrimaryKeyRejectedWithoutHashIndex) {
+    ASSERT_TRUE(conn->query("CALL enable_multi_writes=true;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Event(id INT64 PRIMARY KEY, detail STRING);")->isSuccess());
+
+    auto connA = std::make_unique<lbug::main::Connection>(database.get());
+    auto connB = std::make_unique<lbug::main::Connection>(database.get());
+    ASSERT_TRUE(connA->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(connA->query("CREATE (:Event {id: 1, detail: 'A'});")->isSuccess());
+    ASSERT_TRUE(connB->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(connB->query("CREATE (:Event {id: 1, detail: 'B'});")->isSuccess());
+    ASSERT_TRUE(connB->query("CREATE (:Event {id: 2, detail: 'B2'});")->isSuccess());
+    ASSERT_TRUE(connA->query("COMMIT;")->isSuccess());
+    auto commitB = connB->query("COMMIT;");
+    ASSERT_FALSE(commitB->isSuccess());
+    EXPECT_NE(commitB->getErrorMessage().find("Found duplicated primary key value 1"),
+        std::string::npos)
+        << commitB->getErrorMessage();
+
+    auto checkSingleRow = [&](lbug::main::Connection& queryConn) {
+        auto scan = queryConn.query("MATCH (n:Event) RETURN n.id, n.detail ORDER BY n.id;");
+        ASSERT_TRUE(scan->isSuccess()) << scan->getErrorMessage();
+        ASSERT_EQ(scan->getNumTuples(), 1u);
+        auto scanRow = scan->getNext();
+        EXPECT_EQ(scanRow->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(scanRow->getValue(1)->getValue<std::string>(), "A");
+        auto lookup = queryConn.query("MATCH (n:Event {id: 1}) RETURN n.id, n.detail;");
+        ASSERT_TRUE(lookup->isSuccess()) << lookup->getErrorMessage();
+        ASSERT_EQ(lookup->getNumTuples(), 1u);
+        auto lookupRow = lookup->getNext();
+        EXPECT_EQ(lookupRow->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(lookupRow->getValue(1)->getValue<std::string>(), "A");
+    };
+    checkSingleRow(*conn);
+    connA.reset();
+    connB.reset();
+    if (!inMemMode) {
+        conn.reset();
+        database.reset();
+        createDBAndConn();
+        ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+        checkSingleRow(*conn);
+    }
+}
+
+TEST_F(EmptyDBTransactionTest, ConcurrentDuplicatePrimaryKeyCopyThenCreateRejected) {
+    ASSERT_TRUE(conn->query("CALL enable_multi_writes=true;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Event(id INT64 PRIMARY KEY, detail STRING);")->isSuccess());
+
+    auto connA = std::make_unique<lbug::main::Connection>(database.get());
+    auto connB = std::make_unique<lbug::main::Connection>(database.get());
+    ASSERT_TRUE(connA->query("BEGIN TRANSACTION;")->isSuccess());
+    auto copyA =
+        connA->query("COPY Event FROM (UNWIND [1, 2] AS i RETURN i, 'A' + CAST(i AS STRING));");
+    ASSERT_TRUE(copyA->isSuccess()) << copyA->getErrorMessage();
+
+    ASSERT_TRUE(connB->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(connB->query("CREATE (:Event {id: 1, detail: 'B'});")->isSuccess());
+    ASSERT_TRUE(connB->query("COMMIT;")->isSuccess());
+
+    auto commitA = connA->query("COMMIT;");
+    ASSERT_FALSE(commitA->isSuccess());
+    EXPECT_NE(commitA->getErrorMessage().find("Found duplicated primary key value 1"),
+        std::string::npos)
+        << commitA->getErrorMessage();
+
+    auto checkSingleRow = [&](lbug::main::Connection& queryConn) {
+        auto scan = queryConn.query("MATCH (n:Event) RETURN n.id, n.detail ORDER BY n.id;");
+        ASSERT_TRUE(scan->isSuccess()) << scan->getErrorMessage();
+        ASSERT_EQ(scan->getNumTuples(), 1u);
+        auto scanRow = scan->getNext();
+        EXPECT_EQ(scanRow->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(scanRow->getValue(1)->getValue<std::string>(), "B");
+        auto lookup = queryConn.query("MATCH (n:Event {id: 1}) RETURN n.id, n.detail;");
+        ASSERT_TRUE(lookup->isSuccess()) << lookup->getErrorMessage();
+        ASSERT_EQ(lookup->getNumTuples(), 1u);
+        auto lookupRow = lookup->getNext();
+        EXPECT_EQ(lookupRow->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(lookupRow->getValue(1)->getValue<std::string>(), "B");
+        auto absent = queryConn.query("MATCH (n:Event {id: 2}) RETURN n.id;");
+        ASSERT_TRUE(absent->isSuccess()) << absent->getErrorMessage();
+        ASSERT_EQ(absent->getNumTuples(), 0u);
+    };
+    checkSingleRow(*conn);
+    connA.reset();
+    connB.reset();
+    if (!inMemMode) {
+        conn.reset();
+        database.reset();
+        createDBAndConn();
+        checkSingleRow(*conn);
+    }
+}
+
+TEST_F(EmptyDBTransactionTest, ConcurrentDuplicatePrimaryKeyCopyVsCopyRejected) {
+    ASSERT_TRUE(conn->query("CALL enable_multi_writes=true;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL auto_checkpoint=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Event(id INT64 PRIMARY KEY, detail STRING);")->isSuccess());
+
+    auto connA = std::make_unique<lbug::main::Connection>(database.get());
+    auto connB = std::make_unique<lbug::main::Connection>(database.get());
+    ASSERT_TRUE(connA->query("BEGIN TRANSACTION;")->isSuccess());
+    auto copyA =
+        connA->query("COPY Event FROM (UNWIND [1, 2] AS i RETURN i, 'A' + CAST(i AS STRING));");
+    ASSERT_TRUE(copyA->isSuccess()) << copyA->getErrorMessage();
+
+    ASSERT_TRUE(connB->query("BEGIN TRANSACTION;")->isSuccess());
+    auto copyB =
+        connB->query("COPY Event FROM (UNWIND [1, 3] AS i RETURN i, 'B' + CAST(i AS STRING));");
+    ASSERT_TRUE(copyB->isSuccess()) << copyB->getErrorMessage();
+
+    ASSERT_TRUE(connA->query("COMMIT;")->isSuccess());
+    auto commitB = connB->query("COMMIT;");
+    ASSERT_FALSE(commitB->isSuccess());
+    EXPECT_NE(commitB->getErrorMessage().find("Found duplicated primary key value 1"),
+        std::string::npos)
+        << commitB->getErrorMessage();
+
+    auto checkWinningCopy = [&](lbug::main::Connection& queryConn) {
+        auto scan = queryConn.query("MATCH (n:Event) RETURN n.id, n.detail ORDER BY n.id;");
+        ASSERT_TRUE(scan->isSuccess()) << scan->getErrorMessage();
+        ASSERT_EQ(scan->getNumTuples(), 2u);
+        auto row1 = scan->getNext();
+        EXPECT_EQ(row1->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(row1->getValue(1)->getValue<std::string>(), "A1");
+        auto row2 = scan->getNext();
+        EXPECT_EQ(row2->getValue(0)->getValue<int64_t>(), 2);
+        EXPECT_EQ(row2->getValue(1)->getValue<std::string>(), "A2");
+
+        auto lookup1 = queryConn.query("MATCH (n:Event {id: 1}) RETURN n.id, n.detail;");
+        ASSERT_TRUE(lookup1->isSuccess()) << lookup1->getErrorMessage();
+        ASSERT_EQ(lookup1->getNumTuples(), 1u);
+        auto lookupRow1 = lookup1->getNext();
+        EXPECT_EQ(lookupRow1->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(lookupRow1->getValue(1)->getValue<std::string>(), "A1");
+
+        auto lookup3 = queryConn.query("MATCH (n:Event {id: 3}) RETURN n.id;");
+        ASSERT_TRUE(lookup3->isSuccess()) << lookup3->getErrorMessage();
+        ASSERT_EQ(lookup3->getNumTuples(), 0u);
+    };
+    checkWinningCopy(*conn);
+    connA.reset();
+    connB.reset();
+    if (!inMemMode) {
+        ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+        conn.reset();
+        database.reset();
+        createDBAndConn();
+        checkWinningCopy(*conn);
+    }
+}
+
+TEST_F(EmptyDBTransactionTest, ConcurrentDuplicatePrimaryKeyCopyThenCreateWithoutHashIndex) {
+    ASSERT_TRUE(conn->query("CALL enable_multi_writes=true;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Event(id INT64 PRIMARY KEY, detail STRING);")->isSuccess());
+
+    auto connA = std::make_unique<lbug::main::Connection>(database.get());
+    auto connB = std::make_unique<lbug::main::Connection>(database.get());
+    ASSERT_TRUE(connA->query("BEGIN TRANSACTION;")->isSuccess());
+    auto copyA =
+        connA->query("COPY Event FROM (UNWIND [1, 2] AS i RETURN i, 'A' + CAST(i AS STRING));");
+    ASSERT_TRUE(copyA->isSuccess()) << copyA->getErrorMessage();
+
+    ASSERT_TRUE(connB->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(connB->query("CREATE (:Event {id: 1, detail: 'B'});")->isSuccess());
+    ASSERT_TRUE(connB->query("COMMIT;")->isSuccess());
+
+    auto commitA = connA->query("COMMIT;");
+    ASSERT_FALSE(commitA->isSuccess());
+    EXPECT_NE(commitA->getErrorMessage().find("Found duplicated primary key value 1"),
+        std::string::npos)
+        << commitA->getErrorMessage();
+
+    auto checkSingleRow = [&](lbug::main::Connection& queryConn) {
+        auto scan = queryConn.query("MATCH (n:Event) RETURN n.id, n.detail ORDER BY n.id;");
+        ASSERT_TRUE(scan->isSuccess()) << scan->getErrorMessage();
+        ASSERT_EQ(scan->getNumTuples(), 1u);
+        auto scanRow = scan->getNext();
+        EXPECT_EQ(scanRow->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(scanRow->getValue(1)->getValue<std::string>(), "B");
+        auto lookup = queryConn.query("MATCH (n:Event {id: 1}) RETURN n.id, n.detail;");
+        ASSERT_TRUE(lookup->isSuccess()) << lookup->getErrorMessage();
+        ASSERT_EQ(lookup->getNumTuples(), 1u);
+        auto lookupRow = lookup->getNext();
+        EXPECT_EQ(lookupRow->getValue(0)->getValue<int64_t>(), 1);
+        EXPECT_EQ(lookupRow->getValue(1)->getValue<std::string>(), "B");
+    };
+    checkSingleRow(*conn);
+    connA.reset();
+    connB.reset();
+    if (!inMemMode) {
+        conn.reset();
+        database.reset();
+        createDBAndConn();
+        ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+        checkSingleRow(*conn);
+    }
+}
+
+TEST_F(EmptyDBTransactionTest, ConcurrentDuplicateStringPrimaryKeyWithoutHashIndexAndReinsert) {
+    ASSERT_TRUE(conn->query("CALL enable_multi_writes=true;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE Event(id STRING PRIMARY KEY, detail STRING);")->isSuccess());
+
+    // Exercises the staged-key-set branch (numStagedRows <= numOtherRows) with STRING PKs.
+    auto connA = std::make_unique<lbug::main::Connection>(database.get());
+    auto connB = std::make_unique<lbug::main::Connection>(database.get());
+    ASSERT_TRUE(connA->query("BEGIN TRANSACTION;")->isSuccess());
+    for (int i = 1; i <= 5; ++i) {
+        ASSERT_TRUE(connA->query(std::format("CREATE (:Event {{id: 'k{}', detail: 'A{}'}});", i, i))
+                        ->isSuccess());
+    }
+    ASSERT_TRUE(connB->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(connB->query("CREATE (:Event {id: 'k3', detail: 'B3'});")->isSuccess());
+    ASSERT_TRUE(connA->query("COMMIT;")->isSuccess());
+    auto commitB = connB->query("COMMIT;");
+    ASSERT_FALSE(commitB->isSuccess());
+    EXPECT_NE(commitB->getErrorMessage().find("Found duplicated primary key value k3"),
+        std::string::npos)
+        << commitB->getErrorMessage();
+
+    // Deleting a committed key and re-inserting it in the same transaction must still commit
+    // even when another writer commits an unrelated key concurrently (commitTS > startTS + 1).
+    ASSERT_TRUE(connA->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(connA->query("MATCH (n:Event {id: 'k1'}) DELETE n;")->isSuccess());
+    ASSERT_TRUE(connA->query("CREATE (:Event {id: 'k1', detail: 'A1_new'});")->isSuccess());
+    ASSERT_TRUE(connB->query("BEGIN TRANSACTION;")->isSuccess());
+    ASSERT_TRUE(connB->query("CREATE (:Event {id: 'k6', detail: 'B6'});")->isSuccess());
+    ASSERT_TRUE(connB->query("COMMIT;")->isSuccess());
+    auto commitA = connA->query("COMMIT;");
+    ASSERT_TRUE(commitA->isSuccess()) << commitA->getErrorMessage();
+
+    auto lookupK1 = conn->query("MATCH (n:Event {id: 'k1'}) RETURN n.detail;");
+    ASSERT_TRUE(lookupK1->isSuccess()) << lookupK1->getErrorMessage();
+    ASSERT_EQ(lookupK1->getNumTuples(), 1u);
+    EXPECT_EQ(lookupK1->getNext()->getValue(0)->getValue<std::string>(), "A1_new");
+
+    auto countRes = conn->query("MATCH (n:Event) RETURN count(n);");
+    ASSERT_TRUE(countRes->isSuccess()) << countRes->getErrorMessage();
+    EXPECT_EQ(countRes->getNext()->getValue(0)->getValue<int64_t>(), 6);
 }
 
 TEST_F(EmptyDBTransactionTest, ConcurrentNodeInsertions) {

@@ -376,12 +376,33 @@ void LocalStorage::commit() {
     // table storage, so a concurrent writer that committed the same key after this transaction's
     // snapshot causes a clean commit-time abort with zero partial state applied.
     if (transaction != nullptr && !transaction->isRecovery()) {
+        auto copyRangesByTable = transaction->getUncommittedNodeCopyRanges();
         for (auto& [_, localTable] : tables) {
             if (localTable->getTableType() == TableType::NODE &&
                 localTable->getNumTotalRows() > 0) {
-                dynamic_cast_checked<const NodeTable&>(localTable->getTable())
-                    .validateLocalPrimaryKeysBeforeCommit(*transaction,
-                        localTable->cast<LocalNodeTable>());
+                const auto& nodeTable =
+                    dynamic_cast_checked<const NodeTable&>(localTable->getTable());
+                std::vector<transaction::UncommittedNodeCopyRange> copyRanges;
+                if (auto it = copyRangesByTable.find(&nodeTable); it != copyRangesByTable.end()) {
+                    copyRanges = std::move(it->second.ranges);
+                    copyRangesByTable.erase(it);
+                }
+                nodeTable.validatePrimaryKeysBeforeCommit(*transaction,
+                    &localTable->cast<LocalNodeTable>(), std::move(copyRanges));
+            }
+        }
+        for (auto& [nodeTable, copyEntry] : copyRangesByTable) {
+            if (copyEntry.ranges.empty()) {
+                continue;
+            }
+            const auto validateCopy = [&]() {
+                nodeTable->validatePrimaryKeysBeforeCommit(*transaction,
+                    nullptr /* localNodeTable */, std::move(copyEntry.ranges));
+            };
+            if (copyEntry.ownerCatalog == nullptr) {
+                validateCopy();
+            } else if (auto* dbManager = main::DatabaseManager::Get(clientContext)) {
+                dbManager->withGraphCatalogIfAlive(copyEntry.ownerCatalog, validateCopy);
             }
         }
     }
