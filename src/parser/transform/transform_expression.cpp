@@ -20,6 +20,44 @@ using namespace lbug::function;
 namespace lbug {
 namespace parser {
 
+// How tightly each operator binds, loosest first, following the expression levels of the grammar.
+enum class Precedence : uint8_t {
+    OR = 1,
+    XOR,
+    AND,
+    NOT,
+    COMPARISON,
+    BITWISE_OR,
+    BITWISE_AND,
+    BIT_SHIFT,
+    ADD_OR_SUBTRACT,
+    MULTIPLY_DIVIDE_MODULO,
+    POWER_OF,
+    STRING_OR_NULL_OPERATOR,
+    LIST_CONTAINS,
+    SUBSCRIPT,
+    NEGATE,
+    FACTORIAL,
+    PROPERTY,
+};
+
+static uint8_t level(Precedence precedence) {
+    return static_cast<uint8_t>(precedence);
+}
+
+// Parentheses are written only where the grammar needs them, so an expression has one raw name
+// however many redundant parentheses it was written with.
+static std::string operandRawName(const ParsedExpression& operand, uint8_t minPrecedence) {
+    auto raw = operand.getRawName();
+    return operand.getPrecedence() < minPrecedence ? "(" + raw + ")" : raw;
+}
+
+static std::string leftAssociativeRawName(const ParsedExpression& left, const std::string& op,
+    const ParsedExpression& right, Precedence precedence) {
+    return operandRawName(left, level(precedence)) + op +
+           operandRawName(right, level(precedence) + 1);
+}
+
 std::unique_ptr<ParsedExpression> Transformer::transformExpression(
     CypherParser::OC_ExpressionContext& ctx) {
     return transformOrExpression(*ctx.oC_OrExpression());
@@ -33,9 +71,10 @@ std::unique_ptr<ParsedExpression> Transformer::transformOrExpression(
         if (!expression) {
             expression = std::move(next);
         } else {
-            auto rawName = expression->getRawName() + " OR " + next->getRawName();
+            auto rawName = leftAssociativeRawName(*expression, " OR ", *next, Precedence::OR);
             expression = std::make_unique<ParsedExpression>(ExpressionType::OR,
                 std::move(expression), std::move(next), rawName);
+            expression->setPrecedence(level(Precedence::OR));
         }
     }
     return expression;
@@ -49,9 +88,10 @@ std::unique_ptr<ParsedExpression> Transformer::transformXorExpression(
         if (!expression) {
             expression = std::move(next);
         } else {
-            auto rawName = expression->getRawName() + " XOR " + next->getRawName();
+            auto rawName = leftAssociativeRawName(*expression, " XOR ", *next, Precedence::XOR);
             expression = std::make_unique<ParsedExpression>(ExpressionType::XOR,
                 std::move(expression), std::move(next), rawName);
+            expression->setPrecedence(level(Precedence::XOR));
         }
     }
     return expression;
@@ -65,9 +105,10 @@ std::unique_ptr<ParsedExpression> Transformer::transformAndExpression(
         if (!expression) {
             expression = std::move(next);
         } else {
-            auto rawName = expression->getRawName() + " AND " + next->getRawName();
+            auto rawName = leftAssociativeRawName(*expression, " AND ", *next, Precedence::AND);
             expression = std::make_unique<ParsedExpression>(ExpressionType::AND,
                 std::move(expression), std::move(next), rawName);
+            expression->setPrecedence(level(Precedence::AND));
         }
     }
     return expression;
@@ -78,12 +119,29 @@ std::unique_ptr<ParsedExpression> Transformer::transformNotExpression(
     auto result = transformComparisonExpression(*ctx.oC_ComparisonExpression());
     if (!ctx.NOT().empty()) {
         for ([[maybe_unused]] auto& _ : ctx.NOT()) {
-            auto rawName = "NOT " + result->toString();
+            auto rawName = "NOT " + operandRawName(*result, level(Precedence::NOT));
             result = std::make_unique<ParsedExpression>(ExpressionType::NOT, std::move(result),
                 std::move(rawName));
+            result->setPrecedence(level(Precedence::NOT));
         }
     }
     return result;
+}
+
+static ExpressionType comparisonType(const std::string& comparisonOperator) {
+    if (comparisonOperator == "=") {
+        return ExpressionType::EQUALS;
+    } else if (comparisonOperator == "<>") {
+        return ExpressionType::NOT_EQUALS;
+    } else if (comparisonOperator == ">") {
+        return ExpressionType::GREATER_THAN;
+    } else if (comparisonOperator == ">=") {
+        return ExpressionType::GREATER_THAN_EQUALS;
+    } else if (comparisonOperator == "<") {
+        return ExpressionType::LESS_THAN;
+    }
+    DASSERT(comparisonOperator == "<=");
+    return ExpressionType::LESS_THAN_EQUALS;
 }
 
 std::unique_ptr<ParsedExpression> Transformer::transformComparisonExpression(
@@ -97,26 +155,10 @@ std::unique_ptr<ParsedExpression> Transformer::transformComparisonExpression(
     auto left = transformBitwiseOrOperatorExpression(*ctx.iC_BitwiseOrOperatorExpression(0));
     auto right = transformBitwiseOrOperatorExpression(*ctx.iC_BitwiseOrOperatorExpression(1));
     auto comparisonOperator = ctx.iC_ComparisonOperator()[0]->getText();
-    if (comparisonOperator == "=") {
-        return std::make_unique<ParsedExpression>(ExpressionType::EQUALS, std::move(left),
-            std::move(right), ctx.getText());
-    } else if (comparisonOperator == "<>") {
-        return std::make_unique<ParsedExpression>(ExpressionType::NOT_EQUALS, std::move(left),
-            std::move(right), ctx.getText());
-    } else if (comparisonOperator == ">") {
-        return std::make_unique<ParsedExpression>(ExpressionType::GREATER_THAN, std::move(left),
-            std::move(right), ctx.getText());
-    } else if (comparisonOperator == ">=") {
-        return std::make_unique<ParsedExpression>(ExpressionType::GREATER_THAN_EQUALS,
-            std::move(left), std::move(right), ctx.getText());
-    } else if (comparisonOperator == "<") {
-        return std::make_unique<ParsedExpression>(ExpressionType::LESS_THAN, std::move(left),
-            std::move(right), ctx.getText());
-    } else {
-        DASSERT(comparisonOperator == "<=");
-        return std::make_unique<ParsedExpression>(ExpressionType::LESS_THAN_EQUALS, std::move(left),
-            std::move(right), ctx.getText());
-    }
+    auto expression = std::make_unique<ParsedExpression>(comparisonType(comparisonOperator),
+        std::move(left), std::move(right), ctx.getText());
+    expression->setPrecedence(level(Precedence::COMPARISON));
+    return expression;
 }
 
 std::unique_ptr<ParsedExpression> Transformer::transformBitwiseOrOperatorExpression(
@@ -127,9 +169,11 @@ std::unique_ptr<ParsedExpression> Transformer::transformBitwiseOrOperatorExpress
         if (!expression) {
             expression = std::move(next);
         } else {
-            auto rawName = expression->getRawName() + " | " + next->getRawName();
+            auto rawName =
+                leftAssociativeRawName(*expression, " | ", *next, Precedence::BITWISE_OR);
             expression = std::make_unique<ParsedFunctionExpression>(BitwiseOrFunction::name,
                 std::move(expression), std::move(next), rawName);
+            expression->setPrecedence(level(Precedence::BITWISE_OR));
         }
     }
     return expression;
@@ -143,9 +187,11 @@ std::unique_ptr<ParsedExpression> Transformer::transformBitwiseAndOperatorExpres
         if (!expression) {
             expression = std::move(next);
         } else {
-            auto rawName = expression->getRawName() + " & " + next->getRawName();
+            auto rawName =
+                leftAssociativeRawName(*expression, " & ", *next, Precedence::BITWISE_AND);
             expression = std::make_unique<ParsedFunctionExpression>(BitwiseAndFunction::name,
                 std::move(expression), std::move(next), rawName);
+            expression->setPrecedence(level(Precedence::BITWISE_AND));
         }
     }
     return expression;
@@ -160,16 +206,14 @@ std::unique_ptr<ParsedExpression> Transformer::transformBitShiftOperatorExpressi
             expression = std::move(next);
         } else {
             auto bitShiftOperator = ctx.iC_BitShiftOperator(i - 1)->getText();
-            auto rawName =
-                expression->getRawName() + " " + bitShiftOperator + " " + next->getRawName();
-            if (bitShiftOperator == "<<") {
-                expression = std::make_unique<ParsedFunctionExpression>(BitShiftLeftFunction::name,
-                    std::move(expression), std::move(next), rawName);
-            } else {
-                DASSERT(bitShiftOperator == ">>");
-                expression = std::make_unique<ParsedFunctionExpression>(BitShiftRightFunction::name,
-                    std::move(expression), std::move(next), rawName);
-            }
+            auto rawName = leftAssociativeRawName(*expression, " " + bitShiftOperator + " ", *next,
+                Precedence::BIT_SHIFT);
+            DASSERT(bitShiftOperator == "<<" || bitShiftOperator == ">>");
+            auto functionName =
+                bitShiftOperator == "<<" ? BitShiftLeftFunction::name : BitShiftRightFunction::name;
+            expression = std::make_unique<ParsedFunctionExpression>(functionName,
+                std::move(expression), std::move(next), rawName);
+            expression->setPrecedence(level(Precedence::BIT_SHIFT));
         }
     }
     return expression;
@@ -185,10 +229,11 @@ std::unique_ptr<ParsedExpression> Transformer::transformAddOrSubtractExpression(
             expression = std::move(next);
         } else {
             auto arithmeticOperator = ctx.iC_AddOrSubtractOperator(i - 1)->getText();
-            auto rawName =
-                expression->getRawName() + " " + arithmeticOperator + " " + next->getRawName();
+            auto rawName = leftAssociativeRawName(*expression, " " + arithmeticOperator + " ",
+                *next, Precedence::ADD_OR_SUBTRACT);
             expression = std::make_unique<ParsedFunctionExpression>(arithmeticOperator,
                 std::move(expression), std::move(next), rawName);
+            expression->setPrecedence(level(Precedence::ADD_OR_SUBTRACT));
         }
     }
     return expression;
@@ -203,10 +248,11 @@ std::unique_ptr<ParsedExpression> Transformer::transformMultiplyDivideModuloExpr
             expression = std::move(next);
         } else {
             auto arithmeticOperator = ctx.iC_MultiplyDivideModuloOperator(i - 1)->getText();
-            auto rawName =
-                expression->getRawName() + " " + arithmeticOperator + " " + next->getRawName();
+            auto rawName = leftAssociativeRawName(*expression, " " + arithmeticOperator + " ",
+                *next, Precedence::MULTIPLY_DIVIDE_MODULO);
             expression = std::make_unique<ParsedFunctionExpression>(arithmeticOperator,
                 std::move(expression), std::move(next), rawName);
+            expression->setPrecedence(level(Precedence::MULTIPLY_DIVIDE_MODULO));
         }
     }
     return expression;
@@ -220,9 +266,10 @@ std::unique_ptr<ParsedExpression> Transformer::transformPowerOfExpression(
         if (!expression) {
             expression = std::move(next);
         } else {
-            auto rawName = expression->getRawName() + " ^ " + next->getRawName();
+            auto rawName = leftAssociativeRawName(*expression, " ^ ", *next, Precedence::POWER_OF);
             expression = std::make_unique<ParsedFunctionExpression>(PowerFunction::name,
                 std::move(expression), std::move(next), rawName);
+            expression->setPrecedence(level(Precedence::POWER_OF));
         }
     }
     return expression;
@@ -243,15 +290,17 @@ std::unique_ptr<ParsedExpression> Transformer::transformUnaryAddSubtractOrFactor
         result = transformPropertyOrLabelsExpression(*ctx.oC_PropertyOrLabelsExpression());
     }
     if (ctx.FACTORIAL()) { // Factorial has a higher precedence
-        auto raw = result->toString() + "!";
+        auto raw = operandRawName(*result, level(Precedence::PROPERTY)) + "!";
         result = std::make_unique<ParsedFunctionExpression>(FactorialFunction::name,
             std::move(result), std::move(raw));
+        result->setPrecedence(level(Precedence::FACTORIAL));
     }
     if (!ctx.MINUS().empty() && !isNumberLiteral) {
         for ([[maybe_unused]] auto& _ : ctx.MINUS()) {
-            auto raw = "-" + result->toString();
+            auto raw = "-" + operandRawName(*result, level(Precedence::NEGATE));
             result = std::make_unique<ParsedFunctionExpression>(NegateFunction::name,
                 std::move(result), std::move(raw));
+            result->setPrecedence(level(Precedence::NEGATE));
         }
     }
     return result;
@@ -275,7 +324,8 @@ std::unique_ptr<ParsedExpression> Transformer::transformStringListNullOperatorEx
             }
             // The grammar gives `x IN y[1:2]` as the operator sequence `IN y`, `[1:2]`.
             // Subscripts up to the next IN apply to y: `x IN (y[1:2])`, not `(x IN y)[1:2]`.
-            auto raw = result->getRawName() + listOperators[i]->getText();
+            auto raw = operandRawName(*result, level(Precedence::LIST_CONTAINS)) +
+                       listOperators[i]->getText();
             auto list = transformPropertyOrLabelsExpression(
                 *listOperators[i]->oC_PropertyOrLabelsExpression());
             while (i + 1 < listOperators.size() && !listOperators[i + 1]->IN()) {
@@ -285,6 +335,7 @@ std::unique_ptr<ParsedExpression> Transformer::transformStringListNullOperatorEx
             }
             result = std::make_unique<ParsedFunctionExpression>(ListContainsFunction::name,
                 std::move(list), std::move(result), std::move(raw));
+            result->setPrecedence(level(Precedence::LIST_CONTAINS));
         }
         return result;
     }
@@ -298,32 +349,35 @@ std::unique_ptr<ParsedExpression> Transformer::transformStringListNullOperatorEx
 std::unique_ptr<ParsedExpression> Transformer::transformStringOperatorExpression(
     CypherParser::OC_StringOperatorExpressionContext& ctx,
     std::unique_ptr<ParsedExpression> propertyExpression) {
-    auto rawExpression = propertyExpression->getRawName() + " " + ctx.getText();
+    auto rawExpression =
+        operandRawName(*propertyExpression, level(Precedence::NEGATE)) + " " + ctx.getText();
     auto right = transformPropertyOrLabelsExpression(*ctx.oC_PropertyOrLabelsExpression());
+    std::string functionName;
     if (ctx.STARTS()) {
-        return std::make_unique<ParsedFunctionExpression>(StartsWithFunction::name,
-            std::move(propertyExpression), std::move(right), rawExpression);
+        functionName = StartsWithFunction::name;
     } else if (ctx.ENDS()) {
-        return std::make_unique<ParsedFunctionExpression>(EndsWithFunction::name,
-            std::move(propertyExpression), std::move(right), rawExpression);
+        functionName = EndsWithFunction::name;
     } else if (ctx.CONTAINS()) {
-        return std::make_unique<ParsedFunctionExpression>(ContainsFunction::name,
-            std::move(propertyExpression), std::move(right), rawExpression);
+        functionName = ContainsFunction::name;
     } else {
         DASSERT(ctx.oC_RegularExpression());
-        return std::make_unique<ParsedFunctionExpression>(RegexpFullMatchFunction::name,
-            std::move(propertyExpression), std::move(right), rawExpression);
+        functionName = RegexpFullMatchFunction::name;
     }
+    auto expression = std::make_unique<ParsedFunctionExpression>(functionName,
+        std::move(propertyExpression), std::move(right), rawExpression);
+    expression->setPrecedence(level(Precedence::STRING_OR_NULL_OPERATOR));
+    return expression;
 }
 
 std::unique_ptr<ParsedExpression> Transformer::transformListOperatorExpression(
     CypherParser::OC_ListOperatorExpressionContext& ctx, std::unique_ptr<ParsedExpression> child) {
     // Subscripts only: transformStringListNullOperatorExpression folds IN itself.
     DASSERT(!ctx.IN());
-    auto raw = child->getRawName() + ctx.getText();
+    auto raw = operandRawName(*child, level(Precedence::SUBSCRIPT)) + ctx.getText();
     if (ctx.COLON() || ctx.DOTDOT()) { // x[:]/x[..]
         auto listSlice =
             std::make_unique<ParsedFunctionExpression>(ListSliceFunction::name, std::move(raw));
+        listSlice->setPrecedence(level(Precedence::SUBSCRIPT));
         listSlice->addChild(std::move(child));
         std::unique_ptr<ParsedExpression> left;
         std::unique_ptr<ParsedExpression> right;
@@ -350,6 +404,7 @@ std::unique_ptr<ParsedExpression> Transformer::transformListOperatorExpression(
     // x[a]
     auto listExtract =
         std::make_unique<ParsedFunctionExpression>(ListExtractFunction::name, std::move(raw));
+    listExtract->setPrecedence(level(Precedence::SUBSCRIPT));
     listExtract->addChild(std::move(child));
     DASSERT(ctx.oC_Expression().size() == 1);
     listExtract->addChild(transformExpression(*ctx.oC_Expression()[0]));
@@ -359,12 +414,14 @@ std::unique_ptr<ParsedExpression> Transformer::transformListOperatorExpression(
 std::unique_ptr<ParsedExpression> Transformer::transformNullOperatorExpression(
     CypherParser::OC_NullOperatorExpressionContext& ctx,
     std::unique_ptr<ParsedExpression> propertyExpression) {
-    auto rawExpression = propertyExpression->getRawName() + " " + ctx.getText();
+    auto rawExpression =
+        operandRawName(*propertyExpression, level(Precedence::NEGATE)) + " " + ctx.getText();
     DASSERT(ctx.IS() && ctx.NULL_());
-    return ctx.NOT() ? std::make_unique<ParsedExpression>(ExpressionType::IS_NOT_NULL,
-                           std::move(propertyExpression), rawExpression) :
-                       std::make_unique<ParsedExpression>(ExpressionType::IS_NULL,
-                           std::move(propertyExpression), rawExpression);
+    auto type = ctx.NOT() ? ExpressionType::IS_NOT_NULL : ExpressionType::IS_NULL;
+    auto expression =
+        std::make_unique<ParsedExpression>(type, std::move(propertyExpression), rawExpression);
+    expression->setPrecedence(level(Precedence::STRING_OR_NULL_OPERATOR));
+    return expression;
 }
 
 std::unique_ptr<ParsedExpression> Transformer::transformPropertyOrLabelsExpression(
@@ -609,16 +666,22 @@ std::unique_ptr<ParsedExpression> Transformer::transformOcQuantifier(
 std::unique_ptr<ParsedExpression> Transformer::createPropertyExpression(
     CypherParser::OC_PropertyKeyNameContext& ctx, std::unique_ptr<ParsedExpression> child) {
     auto key = transformPropertyKeyName(ctx);
-    return std::make_unique<ParsedPropertyExpression>(key, std::move(child),
-        child->toString() + "." + key);
+    auto raw = operandRawName(*child, level(Precedence::PROPERTY)) + "." + key;
+    auto expression =
+        std::make_unique<ParsedPropertyExpression>(key, std::move(child), std::move(raw));
+    expression->setPrecedence(level(Precedence::PROPERTY));
+    return expression;
 }
 
 std::unique_ptr<ParsedExpression> Transformer::createPropertyExpression(
     CypherParser::OC_PropertyLookupContext& ctx, std::unique_ptr<ParsedExpression> child) {
     auto key =
         ctx.STAR() ? InternalKeyword::STAR : transformPropertyKeyName(*ctx.oC_PropertyKeyName());
-    return std::make_unique<ParsedPropertyExpression>(key, std::move(child),
-        child->toString() + ctx.getText());
+    auto raw = operandRawName(*child, level(Precedence::PROPERTY)) + ctx.getText();
+    auto expression =
+        std::make_unique<ParsedPropertyExpression>(key, std::move(child), std::move(raw));
+    expression->setPrecedence(level(Precedence::PROPERTY));
+    return expression;
 }
 
 std::unique_ptr<ParsedExpression> Transformer::transformCaseExpression(
