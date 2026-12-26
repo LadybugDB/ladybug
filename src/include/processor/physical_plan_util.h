@@ -30,6 +30,15 @@ public:
     // FIXED_ORDER. Otherwise returns the root's operatorOrder() (default
     // NO_ORDER).
     static OrderPreservationType getOrderPreservation(const PhysicalOperator& op);
+
+    // Frees the rows the shared states of a plan collected, once a cached plan has finished
+    // executing: the plan's template shares those states and would otherwise keep them until the
+    // next execution. Runs while the result may still be read, and must not claim buffer-pool
+    // memory. A released state need not be usable: prepareForReuse() and initGlobalState() of the
+    // next execution re-arm it before any operator reads it.
+    //
+    // Kept out of PhysicalOperator's vtable so prebuilt extensions stay ABI-compatible.
+    static void releaseExecutionState(PhysicalOperator& op);
 };
 
 } // namespace processor

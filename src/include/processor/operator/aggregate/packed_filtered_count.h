@@ -43,11 +43,12 @@ struct PackedFilteredCountSharedState {
 
     // Re-arm this state for another execution of the same cached physical plan: the object is
     // aliased across clones of that plan, so accumulated counts must be cleared before each
-    // execution.
+    // execution. The containers are replaced because clear() would keep the memory of the vector
+    // and of the map's buckets.
     void resetForReuse() {
         std::unique_lock lck{mtx};
-        counts.clear();
-        finalizedCounts.clear();
+        counts = std::unordered_map<int64_t, uint64_t>();
+        finalizedCounts = std::vector<std::pair<int64_t, uint64_t>>();
         nextOffset = 0;
         finalized = false;
     }
@@ -91,6 +92,10 @@ public:
         sharedState->resetForReuse();
         PhysicalOperator::prepareForReuse(memoryManager);
     }
+
+    void releaseExecutionState() { sharedState->resetForReuse(); }
+
+    const PackedFilteredCountSharedState& getSharedState() const { return *sharedState; }
 
     std::unique_ptr<PhysicalOperator> copy() override {
         return std::make_unique<PackedFilteredCount>(sharedState, info, children[0]->copy(), id,

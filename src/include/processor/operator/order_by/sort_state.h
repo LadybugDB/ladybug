@@ -24,6 +24,13 @@ public:
 
     void init(const OrderByDataInfo& orderByDataInfo);
 
+    void releaseExecutionState() {
+        payloadTables.clear();
+        while (!sortedKeyBlocks->empty()) {
+            sortedKeyBlocks->pop();
+        }
+    }
+
     std::pair<uint64_t, FactorizedTable*> getLocalPayloadTable(
         storage::MemoryManager& memoryManager, const FactorizedTableSchema& payloadTableSchema);
 

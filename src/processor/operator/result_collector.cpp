@@ -62,22 +62,24 @@ void ResultCollector::executeInternal(ExecutionContext* context) {
     }
 }
 
+void ResultCollector::releaseExecutionState() {
+    if (internalResultTable) {
+        sharedState->getTable()->clear();
+    } else {
+        // The QueryResult owns the rows from here on.
+        sharedState->setTable(nullptr);
+    }
+}
+
 void ResultCollector::prepareForReuse(storage::MemoryManager* memoryManager) {
-    auto table = sharedState->getTable();
-    if (internalResultTable || table.use_count() <= 1) {
+    if (internalResultTable) {
         // Internal collectors (union branches, cross-product / accumulate / SIP builds) are
         // only read by other operators of the same plan, which keep references to the same
-        // table object — so it must be cleared in place, never replaced. This is also the
-        // fast path for the root collector when no external QueryResult references the table
-        // anymore: keep the DataBlocks alive and reset the bookkeeping (Phase 2 fast path).
-        table->clear();
+        // table object, so it is cleared in place, never replaced.
+        sharedState->getTable()->clear();
     } else {
-        // The plan root's table is handed to the client via getQueryResult(). A previous
-        // execution's QueryResult still holds it (e.g. overlapping AsyncConnection executions
-        // of the same prepared statement on the cached-plan fast path, which shares one
-        // ResultCollectorSharedState with the plan template), so clearing it would corrupt
-        // that live result. Hand this execution a fresh table with the same schema instead;
-        // the old table stays alive until the QueryResult referencing it is destroyed.
+        // The plan root's table is handed to the client via getQueryResult() and belongs to
+        // that QueryResult, which may still be read. Every execution gets its own table.
         sharedState->setTable(
             std::make_shared<FactorizedTable>(memoryManager, info.tableSchema.copy()));
     }

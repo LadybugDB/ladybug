@@ -14,10 +14,13 @@
 #include "function/gds/gds.h"
 #include "planner/operator/logical_plan.h"
 #include "planner/operator/sip/logical_semi_masker.h"
+#include "processor/operator/aggregate/packed_filtered_count.h"
+#include "processor/physical_plan.h"
 #include "processor/result/factorized_table.h"
 
 using namespace lbug::common;
 using namespace lbug::main;
+using namespace lbug::processor;
 using namespace lbug::testing;
 
 static void checkTuple(lbug::processor::FlatTuple* tuple, const std::string& groundTruth) {
@@ -1841,10 +1844,10 @@ TEST_F(ApiTest, DestroyPreparedStatementWhileAnotherExecutes) {
     ASSERT_EQ(firstWrong, "");
 }
 
-static std::unique_ptr<Database> createSmallBufferPoolDatabase() {
+static std::unique_ptr<Database> createSmallBufferPoolDatabase(uint64_t numThreads = 1) {
     SystemConfig config;
     config.bufferPoolSize = 64 * 1024 * 1024;
-    config.maxNumThreads = 1;
+    config.maxNumThreads = numThreads;
     return std::make_unique<Database>(":memory:", config);
 }
 
@@ -2018,4 +2021,149 @@ TEST_F(ApiTest, PreparedStatementRebindsAfterProjectedGraphDropped) {
     ASSERT_FALSE(result->isSuccess());
     ASSERT_NE(result->getErrorMessage().find("Graph pg does not exist."), std::string::npos)
         << result->getErrorMessage();
+}
+
+// A cached plan's template shares operator states with the plan that ran. A successful execution
+// must not leave the rows those states collected in the buffer pool once its result is closed
+// (#1935). The statement runs twice, so the second execution starts from released states.
+static void assertExecutionReleasesCollectedRows(const std::vector<const char*>& setup,
+    const char* query, const char* parameter, int64_t value, uint64_t numThreads = 1) {
+    auto database = createSmallBufferPoolDatabase(numThreads);
+    auto connection = std::make_unique<Connection>(database.get());
+    for (auto setupQuery : setup) {
+        auto result = connection->query(setupQuery);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    auto prepared = connection->prepare(query);
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    std::vector<std::string> firstTuples;
+    for (auto run = 0; run < 2; run++) {
+        auto result =
+            connection->execute(prepared.get(), std::make_pair(std::string(parameter), value));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        firstTuples.push_back(std::to_string(result->getNumTuples()) + " rows, first " +
+                              result->getNext()->toString());
+    }
+    ASSERT_EQ(firstTuples[0], firstTuples[1]);
+    ASSERT_TRUE(cachedPlanExists(connection.get(), *prepared));
+    auto other = connection->query("UNWIND range(1, 1600000) AS x RETURN count(DISTINCT x)");
+    ASSERT_TRUE(other->isSuccess()) << other->getErrorMessage();
+    checkTuple(other->getNext().get(), "1600000\n");
+}
+
+TEST_F(ApiTest, ExecutionReleasesResultRows) {
+    assertExecutionReleasesCollectedRows({}, "UNWIND range(1, $n) AS x RETURN x", "n", 3000000);
+}
+
+TEST_F(ApiTest, ExecutionReleasesSortedRows) {
+    assertExecutionReleasesCollectedRows({}, "UNWIND range(1, $n) AS x RETURN x ORDER BY x", "n",
+        1000000);
+}
+
+TEST_F(ApiTest, ExecutionReleasesTopKRows) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x RETURN x ORDER BY x LIMIT 500000", "n", 1000000);
+}
+
+TEST_F(ApiTest, ExecutionReleasesGroups) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x WITH x AS k, count(*) AS c RETURN count(*)", "n", 800000);
+}
+
+// Several threads spread the groups over all partitions of the shared state.
+TEST_F(ApiTest, ExecutionReleasesGroupsOfAllPartitions) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x WITH x AS k, count(*) AS c RETURN count(*)", "n", 800000, 4);
+}
+
+TEST_F(ApiTest, ExecutionReleasesDistinctValuesOfGroups) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x WITH x % 1000 AS k, count(DISTINCT x) AS c RETURN count(*)", "n",
+        800000);
+}
+
+TEST_F(ApiTest, ExecutionReleasesCollectedList) {
+    assertExecutionReleasesCollectedRows({}, "UNWIND range(1, $n) AS x RETURN size(collect(x))",
+        "n", 1500000);
+}
+
+TEST_F(ApiTest, ExecutionReleasesHashJoinBuildRows) {
+    assertExecutionReleasesCollectedRows({"CREATE NODE TABLE M(id INT64, PRIMARY KEY(id))",
+                                             "UNWIND range(1, 300000) AS x CREATE (:M {id: x})"},
+        "MATCH (a:M), (b:M) WHERE a.id = b.id AND a.id > $z RETURN count(*)", "z", 0);
+}
+
+TEST_F(ApiTest, ExecutionReleasesUnionBranchRows) {
+    assertExecutionReleasesCollectedRows({},
+        "UNWIND range(1, $n) AS x RETURN x UNION ALL UNWIND range(1, $n) AS x RETURN x", "n",
+        1000000);
+}
+
+// The graph of #1933: two parallel edges each way, so the number of paths doubles with every hop.
+TEST_F(ApiTest, ExecutionReleasesVarLengthRows) {
+    assertExecutionReleasesCollectedRows(
+        {"CREATE NODE TABLE N(id INT64, PRIMARY KEY(id))", "CREATE REL TABLE R(FROM N TO N)",
+            "CREATE (:N {id: 0}), (:N {id: 1})",
+            "MATCH (a:N {id: 0}), (b:N {id: 1}) CREATE (a)-[:R]->(b), (a)-[:R]->(b), "
+            "(b)-[:R]->(a), (b)-[:R]->(a)"},
+        "MATCH (a:N {id: $id})-[:R*1..19]->(b:N) RETURN count(*)", "id", 0);
+}
+
+static const PhysicalOperator* findOperator(const PhysicalOperator* op, PhysicalOperatorType type) {
+    if (op->getOperatorType() == type) {
+        return op;
+    }
+    for (auto i = 0u; i < op->getNumChildren(); i++) {
+        if (auto* found = findOperator(op->getChild(i), type)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+// These counts live on the heap, so the state is checked instead of the buffer pool.
+TEST_F(ApiTest, ExecutionReleasesPackedFilteredCounts) {
+    for (auto query : {"CREATE NODE TABLE P(id INT64, PRIMARY KEY(id))",
+             "CREATE REL TABLE K(FROM P TO P)", "UNWIND range(0, 19) AS i CREATE (:P {id: i})",
+             "MATCH (a:P), (b:P) WHERE b.id = (a.id + 4) % 20 CREATE (a)-[:K]->(b)",
+             "CALL enable_packed_path_extend=true"}) {
+        auto result = conn->query(query);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    auto prepared =
+        conn->prepare("MATCH (a:P)-[:K]->(b:P) WHERE (a.id + b.id) % 10 = 0 RETURN a.id, count(*)");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    for (auto run = 0; run < 2; run++) {
+        auto result = conn->execute(prepared.get());
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ((std::vector<std::string>{"13|1", "18|1", "3|1", "8|1"}),
+            TestHelper::convertResultToString(*result));
+        ASSERT_TRUE(cachedPlanExists(conn.get(), *prepared));
+        const auto& manager = conn->getClientContext()->getCachedPreparedStatementManager();
+        const auto& plan = manager.getCachedStatement(prepared->getName())->physicalPlanCache;
+        auto* op =
+            findOperator(plan->lastOperator.get(), PhysicalOperatorType::PACKED_FILTERED_COUNT);
+        ASSERT_NE(op, nullptr);
+        const auto& state = dynamic_cast<const PackedFilteredCount&>(*op).getSharedState();
+        ASSERT_TRUE(state.counts.empty());
+        ASSERT_EQ(state.counts.bucket_count(), decltype(state.counts)().bucket_count());
+        ASSERT_EQ(state.finalizedCounts.capacity(), 0u);
+    }
+}
+
+// The result of a cached plan stays readable while the same statement runs again. A guard: it
+// passes without the release as well.
+TEST_F(ApiTest, ResultOutlivesReleasedCachedPlan) {
+    auto prepared = conn->prepare("UNWIND range(1, $n) AS x RETURN x ORDER BY x");
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    auto first = conn->execute(prepared.get(), std::make_pair(std::string("n"), int64_t{40000}));
+    ASSERT_TRUE(first->isSuccess()) << first->getErrorMessage();
+    auto second = conn->execute(prepared.get(), std::make_pair(std::string("n"), int64_t{3}));
+    ASSERT_TRUE(second->isSuccess()) << second->getErrorMessage();
+    int64_t sum = 0;
+    while (first->hasNext()) {
+        sum += first->getNext()->getValue(0)->getValue<int64_t>();
+    }
+    ASSERT_EQ(sum, int64_t{40000} * 40001 / 2);
+    ASSERT_EQ(second->getNumTuples(), 3u);
 }

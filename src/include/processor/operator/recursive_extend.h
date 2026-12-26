@@ -49,6 +49,8 @@ public:
         PhysicalOperator::prepareForReuse(memoryManager);
     }
 
+    void releaseExecutionState() { sharedState->resetForReuse(); }
+
     std::unique_ptr<PhysicalOperator> copy() override {
         auto result = std::make_unique<RecursiveExtend>(function->copy(), bindData, sharedState, id,
             printInfo->copy());
