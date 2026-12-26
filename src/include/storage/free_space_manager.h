@@ -33,6 +33,13 @@ public:
     void addUncheckpointedFreePages(PageRange entry);
     void rollbackCheckpoint();
 
+    // Pages of dropped tables and indexes that an open transaction may still read. They are
+    // serialized as free, so they are not lost if the process dies, but are never handed out by
+    // this instance. They are in neither of the other lists, since nothing frees them while the
+    // storage that owns them is in memory. Only the checkpoint thread sets, clears or serializes
+    // the list. Returns whether it changed.
+    bool setRetainedFreePages(free_list_t entries);
+
     common::page_idx_t getMaxNumPagesForSerialization() const;
     void serialize(common::Serializer& serializer) const;
     void deserialize(common::Deserializer& deSer);
@@ -64,6 +71,7 @@ private:
 
     std::vector<sorted_free_list_t> freeLists;
     free_list_t uncheckpointedFreePageRanges;
+    free_list_t retainedFreePageRanges;
     common::row_idx_t numEntries;
     bool needClearEvictedEntries;
 };

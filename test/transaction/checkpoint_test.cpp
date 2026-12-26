@@ -43,6 +43,7 @@
 #include "storage/buffer_manager/memory_manager.h"
 #include "storage/checkpointer.h"
 #include "storage/database_header.h"
+#include "storage/file_handle.h"
 #include "storage/index/index.h"
 #include "storage/optimistic_allocator.h"
 #include "storage/page_allocator.h"
@@ -122,6 +123,10 @@ public:
 
     static std::unique_lock<std::mutex> lockWriteGate(main::ClientContext& context) {
         return std::unique_lock{TransactionManager::Get(context)->mtxForStartingNewTransactions};
+    }
+
+    static void runBeforeNextBegin(main::ClientContext& context, std::function<void()> func) {
+        TransactionManager::Get(context)->beforeNextBegin = std::move(func);
     }
 
     static void ageAutoCheckpointDeferral(main::ClientContext& context) {
@@ -537,6 +542,73 @@ TEST_F(FlakyCheckpointerTest, RecoverFromCheckpointSerializeFailure) {
     };
     FlakyCheckpointer flakyCheckpointer(initFlakyCheckpointer);
     runTest(flakyCheckpointer);
+}
+
+// The DROP and the checkpoint run after executeWithParams has found the cached plan current, just
+// before the statement's auto transaction begins. It is a FlakyCheckpointerTest only for the
+// FlakyCheckpointer hook into beginTransaction.
+TEST_F(FlakyCheckpointerTest, PreparedStatementRebindsAfterDropBeforeItsTransaction) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    const auto run = [](main::Connection& connection, const std::string& statement) {
+        const auto result = connection.query(statement);
+        ASSERT_TRUE(result->isSuccess()) << statement << ": " << result->getErrorMessage();
+    };
+    run(*conn, "CREATE NODE TABLE t(id INT64 PRIMARY KEY, v INT64)");
+    run(*conn, "COPY t FROM (UNWIND range(1, 300000) AS i RETURN i, i * 2)");
+    run(*conn, "CHECKPOINT");
+    const auto statement = conn->prepare("MATCH (n:t) RETURN sum(n.v), count(*)");
+    ASSERT_TRUE(conn->execute(statement.get())->isSuccess());
+    main::Connection other{database.get()};
+    FlakyCheckpointer::runBeforeNextBegin(*getClientContext(*conn), [&]() {
+        run(other, "DROP TABLE t");
+        run(other, "CHECKPOINT");
+    });
+    const auto result = conn->execute(statement.get());
+    ASSERT_FALSE(result->isSuccess());
+    EXPECT_EQ(result->getErrorMessage(), "Binder exception: Table t does not exist.");
+}
+
+// The failed checkpoint is pinned by the reader, so it lists the dropped table's pages as free
+// without freeing them. The retry must still write them out.
+TEST_F(FlakyCheckpointerTest, RetryFailedPinnedCheckpointAfterDrop) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    const auto run = [](main::Connection& connection, const std::string& statement) {
+        const auto result = connection.query(statement);
+        ASSERT_TRUE(result->isSuccess()) << statement << ": " << result->getErrorMessage();
+    };
+    run(*conn, "CALL auto_checkpoint=false");
+    run(*conn, "CREATE NODE TABLE t(id INT64 PRIMARY KEY, v INT64)");
+    run(*conn, "COPY t FROM (UNWIND range(1, 300000) AS i RETURN i, i * 2)");
+    run(*conn, "CHECKPOINT");
+    auto* dataFH = StorageManager::Get(*getClientContext(*conn))->getDataFH();
+    const auto pagesWithTable = dataFH->getNumPages();
+    auto reader = std::make_unique<main::Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    run(*conn, "DROP TABLE t");
+    FlakyCheckpointer flakyCheckpointer([](main::ClientContext& context) {
+        return std::make_unique<FlakyCheckpointerFailsOnSerialization>(context);
+    });
+    flakyCheckpointer.setCheckpointer(*getClientContext(*conn));
+    ASSERT_FALSE(conn->query("CHECKPOINT")->isSuccess());
+    FlakyCheckpointer::resetCheckpointer(*getClientContext(*conn));
+    run(*conn, "CHECKPOINT");
+    const auto count = reader->query("MATCH (n:t) RETURN count(*)");
+    ASSERT_TRUE(count->isSuccess()) << count->getErrorMessage();
+    EXPECT_EQ(count->getNext()->getValue(0)->getValue<int64_t>(), 300000);
+    reader.reset();
+    run(*conn, "CALL force_checkpoint_on_close=false");
+    createDBAndConn();
+    auto* pageManager =
+        StorageManager::Get(*getClientContext(*conn))->getDataFH()->getPageManager();
+    uint64_t numFreePages = 0;
+    for (const auto& entry : pageManager->getFreeEntries(0, pageManager->getNumFreeEntries())) {
+        numFreePages += entry.numPages;
+    }
+    EXPECT_GT(numFreePages, pagesWithTable / 2);
 }
 
 class FlakyCheckpointerFailsOnWritingHeader final : public Checkpointer {
