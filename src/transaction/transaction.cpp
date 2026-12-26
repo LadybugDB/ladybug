@@ -392,6 +392,15 @@ void Transaction::recordUncommittedNodeCopy(const storage::NodeTable* table,
     }
 }
 
+bool Transaction::hasUncommittedNodeCopyRanges(const storage::NodeTable* table) const {
+    if (table == nullptr || isDummy()) {
+        return false;
+    }
+    std::lock_guard lck{uncommittedCopyRangesMtx};
+    const auto it = uncommittedCopyRanges.find(table);
+    return it != uncommittedCopyRanges.end() && !it->second.ranges.empty();
+}
+
 std::unordered_map<const storage::NodeTable*, UncommittedNodeCopyEntry>
 Transaction::getUncommittedNodeCopyRanges() const {
     std::lock_guard lck{uncommittedCopyRangesMtx};

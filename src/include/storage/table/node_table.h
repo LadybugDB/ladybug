@@ -205,7 +205,8 @@ public:
         mutable const NodeGroup* visibleNodeGroup = nullptr;
         std::shared_ptr<IndexHolder> pkIndexHolder;
     };
-    PKLookupTarget getPKLookupTarget(const transaction::Transaction* transaction) const;
+    PKLookupTarget getPKLookupTarget(const transaction::Transaction* transaction,
+        bool allowPublishInMemPKIndex = true) const;
     // Non-native tables (Arrow, IceDisk, and out-of-tree ones such as Lance) override this
     // four-argument form; it resolves the target per call. Batch callers on native tables use
     // lookupPKWithTarget instead.
@@ -256,8 +257,8 @@ public:
     bool canUseInMemPKIndex() const;
     bool hasUsablePrimaryKeyIndex() const;
     std::shared_ptr<InMemPKHashIndex> getOrBuildInMemPKIndex(
-        const transaction::Transaction* transaction,
-        main::ClientContext* clientContext = nullptr) const;
+        const transaction::Transaction* transaction, main::ClientContext* clientContext = nullptr,
+        bool allowPublish = true) const;
     void invalidateInMemPKIndex(common::transaction_t commitTS = common::INVALID_TRANSACTION) const;
     void onCommittedVersionChange(common::transaction_t commitTS) const;
     bool tryEvictInMemPKIndex() const;

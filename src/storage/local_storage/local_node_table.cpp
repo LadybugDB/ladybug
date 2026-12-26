@@ -33,6 +33,10 @@ std::vector<LogicalType> LocalNodeTable::getNodeTableColumnTypes(const Table& ta
 LocalNodeTable::LocalNodeTable(const catalog::TableCatalogEntry* tableEntry, Table& table,
     MemoryManager& mm)
     : LocalTable{table}, startOffset{StorageConstants::MAX_NUM_ROWS_IN_TABLE},
+      pkPhysicalType{dynamic_cast_checked<const NodeTable&>(table)
+                         .getColumn(dynamic_cast_checked<const NodeTable&>(table).getPKColumnID())
+                         .getDataType()
+                         .getPhysicalType()},
       overflowFileHandle(nullptr),
       nodeGroups{mm, getNodeTableColumnTypes(table), false /*enableCompression*/},
       memoryManager{mm} {
@@ -64,12 +68,9 @@ void LocalNodeTable::initNullVectors(const Table& table, MemoryManager& mm) {
 }
 
 void LocalNodeTable::initLocalHashIndex(MemoryManager& mm) {
-    auto& nodeTable = dynamic_cast_checked<const NodeTable&>(table);
     overflowFile = std::make_unique<InMemOverflowFile>(mm);
     overflowFileHandle = overflowFile->addHandle();
-    hashIndex = std::make_unique<LocalHashIndex>(mm,
-        nodeTable.getColumn(nodeTable.getPKColumnID()).getDataType().getPhysicalType(),
-        overflowFileHandle);
+    hashIndex = std::make_unique<LocalHashIndex>(mm, pkPhysicalType, overflowFileHandle);
 }
 
 bool LocalNodeTable::isVisible(const Transaction* transaction, offset_t offset) const {
@@ -207,10 +208,7 @@ bool LocalNodeTable::addColumn(TableAddColumnState& addColumnState) {
 }
 
 void LocalNodeTable::clear(MemoryManager& mm) {
-    auto& nodeTable = dynamic_cast_checked<const NodeTable&>(table);
-    hashIndex = std::make_unique<LocalHashIndex>(mm,
-        nodeTable.getColumn(nodeTable.getPKColumnID()).getDataType().getPhysicalType(),
-        overflowFileHandle);
+    hashIndex = std::make_unique<LocalHashIndex>(mm, pkPhysicalType, overflowFileHandle);
     nodeGroups.clear();
 }
 

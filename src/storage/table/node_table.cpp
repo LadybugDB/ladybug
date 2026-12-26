@@ -1136,10 +1136,12 @@ void NodeTable::validatePrimaryKeysBeforeCommit(const Transaction& transaction,
     }
     coalesceCopyRanges(uncommittedCopyRanges);
 
-    // The view sees every earlier committed row plus this transaction's own deletes (and its
-    // uncommitted COPY appends in nodeGroups, which are excluded via uncommittedCopyRanges).
+    // The view sees every earlier committed row (up to commitTS - 1) plus this transaction's own
+    // deletes (and its uncommitted COPY appends in nodeGroups, which are excluded via
+    // uncommittedCopyRanges). Using commitTS - 1 ensures any in-memory PK index reused or built
+    // here never claims to cover this transaction's upcoming commitTS.
     Transaction committedView(TransactionType::WRITE, transaction.getID(),
-        transaction.getCommitTS(), transaction.getClientContext());
+        transaction.getCommitTS() - 1, transaction.getClientContext());
 
     auto forEachLocalPK = [&](auto&& onKey) {
         if (!hasLocalRows) {
@@ -1224,7 +1226,10 @@ void NodeTable::validatePrimaryKeysBeforeCommit(const Transaction& transaction,
         }
     };
 
-    const auto target = getPKLookupTarget(&committedView);
+    // Do not publish an ephemeral validation index into the shared inMemPKIndex cache: if this
+    // transaction is committing COPY rows (or later aborts), a cache entry built from the
+    // pre-publication snapshot would miss this transaction's COPY rows.
+    const auto target = getPKLookupTarget(&committedView, false /* allowPublishInMemPKIndex */);
     if (target.pkIndex != nullptr || target.inMemPKIndex != nullptr) {
         ShadowFile::PairedReadScope pairedReadScope{target.pairedReadShadowFile};
         if (hasLocalRows) {
@@ -1471,7 +1476,7 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
         }
         std::shared_ptr<InMemPKHashIndex> updated;
         if (existing != nullptr && canUseInMemPKIndex() && commitTS != INVALID_TRANSACTION &&
-            commitTS != 0 &&
+            commitTS != 0 && !transaction->hasUncommittedNodeCopyRanges(this) &&
             existing->getDeltaSize() + localNodeTable.getNumTotalRows() <=
                 InMemPKHashIndex::MAX_DELTA_ENTRIES) {
             const auto newVersion =
@@ -2108,7 +2113,7 @@ bool NodeTable::tryEvictInMemPKIndex() const {
 }
 
 std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transaction* transaction,
-    main::ClientContext* clientContext) const {
+    main::ClientContext* clientContext, bool allowPublish) const {
     if (!canUseInMemPKIndex() || transaction == nullptr ||
         transaction->hasInMemPKBuildFailed(this)) {
         return nullptr;
@@ -2166,6 +2171,10 @@ std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transa
             return inMemPKIndex;
         }
     }
+    if (!allowPublish) {
+        return InMemPKHashIndex::build(*this, memoryManager, transaction, ctx, version,
+            transaction->getStartTS(), false /* useCallerTrx */);
+    }
     std::lock_guard buildLock{inMemPKBuildMtx};
     const auto versionBeforeBuild = inMemPKMutationVersion.load(std::memory_order_acquire);
     // A commit may have landed while this thread waited for the build lock.
@@ -2199,8 +2208,8 @@ std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transa
     return built;
 }
 
-NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(
-    const transaction::Transaction* transaction) const {
+NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(const transaction::Transaction* transaction,
+    bool allowPublishInMemPKIndex) const {
     PKLookupTarget target;
     if (auto holder = tryGetPrimaryKeyIndexHolder(transaction); holder && holder->isLoaded()) {
         auto* pkIdx = holder->getIndex();
@@ -2213,7 +2222,8 @@ NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(
         return target;
     }
     if (canUseInMemPKIndex()) {
-        target.inMemPKIndex = getOrBuildInMemPKIndex(transaction);
+        target.inMemPKIndex = getOrBuildInMemPKIndex(transaction, nullptr /* clientContext */,
+            allowPublishInMemPKIndex);
     }
     return target;
 }

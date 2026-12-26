@@ -192,6 +192,7 @@ public:
     bool hasUncommittedNodeCopy(const storage::NodeTable* table) const;
     void recordUncommittedNodeCopy(const storage::NodeTable* table, catalog::Catalog* ownerCatalog,
         common::offset_t startOffset, common::offset_t numRows) const;
+    bool hasUncommittedNodeCopyRanges(const storage::NodeTable* table) const;
     std::unordered_map<const storage::NodeTable*, UncommittedNodeCopyEntry>
     getUncommittedNodeCopyRanges() const;
     void clearUncommittedNodeCopyRanges() const;

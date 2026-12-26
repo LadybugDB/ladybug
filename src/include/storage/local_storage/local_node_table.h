@@ -68,6 +68,7 @@ private:
     // Disjoint local offset base (StorageConstants::MAX_NUM_ROWS_IN_TABLE), independent of
     // concurrent committed node counts.
     common::offset_t startOffset;
+    common::PhysicalTypeID pkPhysicalType;
     PageCursor overflowCursor;
     std::unique_ptr<OverflowFile> overflowFile;
     OverflowFileHandle* overflowFileHandle;
