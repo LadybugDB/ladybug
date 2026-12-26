@@ -1,4 +1,7 @@
+#include <unordered_set>
+
 #include "binder/binder.h"
+#include "binder/expression/case_expression.h"
 #include "binder/expression/expression_util.h"
 #include "binder/query/return_with_clause/bound_return_clause.h"
 #include "binder/query/return_with_clause/bound_with_clause.h"
@@ -59,6 +62,49 @@ std::unique_ptr<BoundRegularQuery> Binder::bindQuery(const Statement& statement)
     }
     validateIsAllUnionOrUnionAll(*boundRegularQuery);
     return boundRegularQuery;
+}
+
+// A union reads every branch by column position into the columns of its first branch, where
+// items with one name share a column. A repeated item of that branch gets a column of its own
+// from a CASE without alternatives. The CASE copies the item's type, so this runs once binding
+// has typed the statement.
+// The projection after an aggregation evaluates the CASE, so the group keys stay as they are.
+void Binder::separateRepeatedUnionItems(BoundRegularQuery& regularQuery) {
+    if (regularQuery.getNumSingleQueries() < 2) {
+        return;
+    }
+    auto& firstQuery = *regularQuery.getSingleQueryUnsafe(0);
+    auto columns = firstQuery.getStatementResult()->getColumns();
+    if (columns.empty()) {
+        return;
+    }
+    auto columnNames = firstQuery.getStatementResult()->getColumnNames();
+    auto& projectionBody = *firstQuery.getQueryPartUnsafe(firstQuery.getNumQueryParts() - 1)
+                                ->getProjectionBodyUnsafe();
+    // bindReturnClause builds the projection and the result columns from one list, and may append
+    // the IDs of unwound nodes for ORDER BY. No rewriter replaces the expressions of that list.
+    auto projectionExprs = projectionBody.getProjectionExpressions();
+    DASSERT(projectionExprs.size() >= columns.size());
+    std::unordered_set<std::string> names;
+    auto separated = false;
+    for (auto i = 0u; i < columns.size(); ++i) {
+        DASSERT(projectionExprs[i] == columns[i]);
+        if (names.insert(columns[i]->getUniqueName()).second) {
+            continue;
+        }
+        auto item = std::make_shared<CaseExpression>(columns[i]->getDataType().copy(), columns[i],
+            getUniqueExpressionName(columnNames[i]));
+        item->setAlias(columnNames[i]);
+        columns[i] = item;
+        projectionExprs[i] = std::move(item);
+        separated = true;
+    }
+    if (!separated) {
+        return;
+    }
+    projectionBody.setProjectionExpressions(std::move(projectionExprs));
+    firstQuery.setStatementResult(BoundStatementResult(columns, columnNames));
+    *regularQuery.getStatementResultUnsafe() = BoundStatementResult(columns, columnNames);
 }
 
 NormalizedSingleQuery Binder::bindSingleQuery(const SingleQuery& singleQuery) {

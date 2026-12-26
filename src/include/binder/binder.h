@@ -205,6 +205,7 @@ public:
 
     /*** bind query ***/
     std::unique_ptr<BoundRegularQuery> bindQuery(const parser::Statement& statement);
+    void separateRepeatedUnionItems(BoundRegularQuery& regularQuery);
     NormalizedSingleQuery bindSingleQuery(const parser::SingleQuery& singleQuery);
     NormalizedQueryPart bindQueryPart(const parser::QueryPart& queryPart,
         bool hasSubsequentUpdate = false);

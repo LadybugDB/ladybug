@@ -263,5 +263,24 @@ TEST_F(UntypedParameterTest, UnwindRowsWithUntypedFields) {
                               "rows", untypedRows));
 }
 
+// Guard: a repeated item of a union's first branch is given its own column only once its type is
+// known, so a parameter with untyped parts still binds.
+TEST_F(UntypedParameterTest, UnionFirstBranchRepeatsUntypedParameter) {
+    auto query = "RETURN $p AS a, $p AS b UNION ALL RETURN $p AS a, $p AS b";
+    ASSERT_EQ((Rows{"[]|[]", "[]|[]"}), run(query, "p", emptyList()));
+    ASSERT_EQ((Rows{"|", "|"}), run(query, "p", untypedNull()));
+    auto statement = conn->prepare(query);
+    ASSERT_EQ((Rows{"{a: 1, title: }|{a: 1, title: }", "{a: 1, title: }|{a: 1, title: }"}),
+        run(statement.get(), "p",
+            structValue({{"a", Value((int64_t)1)}, {"title", untypedNull()}})));
+    ASSERT_EQ((Rows{"{a: 3, title: t}|{a: 3, title: t}", "{a: 3, title: t}|{a: 3, title: t}"}),
+        run(statement.get(), "p", structValue({{"a", Value((int64_t)3)}, {"title", Value("t")}})));
+    auto row = structValue({{"f", Value("a")}, {"tags", emptyList()}});
+    ASSERT_EQ((Rows{"{f: a, tags: []}|{f: a, tags: []}", "{f: a, tags: []}|{f: a, tags: []}"}),
+        run("UNWIND $rows AS row RETURN row AS a, row AS b UNION ALL UNWIND $rows AS row RETURN "
+            "row AS a, row AS b",
+            "rows", listValue(row.getDataType().copy(), {row})));
+}
+
 } // namespace testing
 } // namespace lbug

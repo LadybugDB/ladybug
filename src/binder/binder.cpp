@@ -124,6 +124,9 @@ std::unique_ptr<BoundStatement> Binder::bind(const Statement& statement) {
             read->cast(LogicalType::STRING());
         }
     }
+    if (boundStatement->getStatementType() == StatementType::QUERY) {
+        separateRepeatedUnionItems(boundStatement->cast<BoundRegularQuery>());
+    }
     return boundStatement;
 }
 
