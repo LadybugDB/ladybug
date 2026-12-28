@@ -649,6 +649,26 @@ TEST_F(WalTest, OrdinaryCommitSyncsRegisteredNamespace) {
         lbug::storage::StorageUtils::getWALFilePath("failing-sync://db")));
 }
 
+TEST_F(WalTest, AsynchronousCommitIntervalIsChecked) {
+    const auto current = [&] {
+        return conn->query("CALL current_setting('asynchronous_commit_interval_ms') RETURN *;")
+            ->getNext()
+            ->getValue(0)
+            ->toString();
+    };
+    EXPECT_EQ(current(), "200");
+    for (const auto* value : {"0", "-1", "300001"}) {
+        auto result = conn->query(std::format("CALL asynchronous_commit_interval_ms={};", value));
+        ASSERT_FALSE(result->isSuccess()) << value;
+        EXPECT_NE(result->getErrorMessage().find("must be between 1 and 300000"), std::string::npos)
+            << result->getErrorMessage();
+    }
+    EXPECT_EQ(current(), "200");
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit_interval_ms=300000;")->isSuccess());
+    EXPECT_EQ(current(), "300000");
+}
+
+#ifndef __SINGLE_THREADED__
 // With asynchronous_commit on, a commit returns once its records are in the file, while the sync is
 // still running, and closing the file waits for that sync.
 TEST_F(WalTest, AsynchronousCommitDoesNotWaitForTheSync) {
@@ -813,25 +833,6 @@ TEST_F(WalTest, TurningAsynchronousCommitOffSyncsEarlierCommits) {
     EXPECT_EQ(walFSPtr->getSyncCount(), 1);
 }
 
-TEST_F(WalTest, AsynchronousCommitIntervalIsChecked) {
-    const auto current = [&] {
-        return conn->query("CALL current_setting('asynchronous_commit_interval_ms') RETURN *;")
-            ->getNext()
-            ->getValue(0)
-            ->toString();
-    };
-    EXPECT_EQ(current(), "200");
-    for (const auto* value : {"0", "-1", "300001"}) {
-        auto result = conn->query(std::format("CALL asynchronous_commit_interval_ms={};", value));
-        ASSERT_FALSE(result->isSuccess()) << value;
-        EXPECT_NE(result->getErrorMessage().find("must be between 1 and 300000"), std::string::npos)
-            << result->getErrorMessage();
-    }
-    EXPECT_EQ(current(), "200");
-    ASSERT_TRUE(conn->query("CALL asynchronous_commit_interval_ms=300000;")->isSuccess());
-    EXPECT_EQ(current(), "300000");
-}
-
 // A checkpoint that keeps the active WAL syncs the asynchronous commits this way before it starts.
 TEST_F(WalTest, SyncCommitsWaitsForAsynchronousCommits) {
     VirtualFileSystem vfs;
@@ -909,6 +910,49 @@ TEST_F(WalTest, FailedBackgroundSyncFailsTheNextCommit) {
     const auto error = commitError(wal, *second, context);
     EXPECT_NE(error.find("panic state"), std::string::npos) << error;
 }
+
+// The synchronous commit syncs everything appended so far, so it covers this one too.
+TEST_F(WalTest, AsynchronousCommitDuringASynchronousOneIsSynced) {
+    VirtualFileSystem vfs;
+    auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+    auto* failingFSPtr = failingFS.get();
+    vfs.registerFileSystem(std::move(failingFS));
+    auto* context = conn->getClientContext();
+    lbug::storage::WAL wal("failing-sync://db", false /* readOnly */, false /* enableChecksums */,
+        &vfs);
+    auto first = committedLocalWAL(context, "first");
+    auto second = committedLocalWAL(context, "second");
+    failingFSPtr->blockNextSync();
+    std::string firstError;
+    std::thread firstCommit([&] { firstError = commitError(wal, *first, context); });
+    failingFSPtr->waitForBlockedSync();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    EXPECT_EQ(commitError(wal, *second, context), "");
+    failingFSPtr->releaseSync();
+    firstCommit.join();
+    EXPECT_EQ(firstError, "");
+    EXPECT_EQ(failingFSPtr->getSyncCount(), 2);
+}
+
+#else
+TEST_F(WalTest, SingleThreadedCommitsStaySynchronous) {
+    VirtualFileSystem vfs;
+    auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+    auto* failingFSPtr = failingFS.get();
+    vfs.registerFileSystem(std::move(failingFS));
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    lbug::storage::WAL wal("failing-sync://db", false /* readOnly */, false /* enableChecksums */,
+        &vfs);
+    lbug::storage::LocalWAL localWAL(*lbug::storage::MemoryManager::Get(*context),
+        false /* enableChecksums */);
+    localWAL.logLoadExtension("" /* main */, "dummy");
+    localWAL.logCommit();
+    uint64_t commitSequence = 0;
+    ASSERT_NO_THROW(wal.logCommittedWAL(localWAL, context, commitSequence));
+    EXPECT_EQ(failingFSPtr->getSyncCount(), 1);
+}
+#endif
 
 // The ABORT record of a transaction that failed after its COMMIT record became durable must be
 // synced too; when that fails, the WAL refuses writes instead.
