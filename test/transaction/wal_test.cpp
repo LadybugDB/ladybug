@@ -775,6 +775,27 @@ TEST_F(WalTest, LongBackgroundSyncIntervalDelaysNothingElse) {
     }
 }
 
+TEST_F(WalTest, LongerIntervalAppliesToAWaitingSync) {
+    auto* context = conn->getClientContext();
+    ASSERT_TRUE(conn->query("CALL asynchronous_commit=true;")->isSuccess());
+    VirtualFileSystem vfs;
+    auto failingFS = std::make_unique<FailingSyncFileSystem>(false /* failSync */);
+    auto* failingFSPtr = failingFS.get();
+    vfs.registerFileSystem(std::move(failingFS));
+    auto wal = std::make_unique<lbug::storage::WAL>("failing-sync://db", false /* readOnly */,
+        false /* enableChecksums */, &vfs);
+    wal->setBackgroundSyncInterval(std::chrono::seconds(1));
+    auto localWAL = committedLocalWAL(context, "first");
+    EXPECT_EQ(commitError(*wal, *localWAL, context), "");
+    // Lets the background thread start its wait.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    wal->setBackgroundSyncInterval(std::chrono::seconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    EXPECT_EQ(failingFSPtr->getSyncCount(), 0);
+    wal.reset();
+    EXPECT_EQ(failingFSPtr->getSyncCount(), 1);
+}
+
 TEST_F(WalTest, TurningAsynchronousCommitOffSyncsEarlierCommits) {
     if (inMemMode || systemConfig->checkpointThreshold == 0) {
         GTEST_SKIP();
