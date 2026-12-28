@@ -1157,16 +1157,20 @@ public:
         return false;
     }
 
-    // Whether zeros run from the record frame at `offset`, over its whole length field, to the end
-    // of the block. No record is empty, so nothing synced starts here: the last
-    // synced commit ended here, and a power loss kept only the older version of the block.
-    bool isBlockTailHole(uint64_t offset) {
-        const auto size = ZERO_BLOCK_SIZE - offset % ZERO_BLOCK_SIZE;
-        if (size < sizeof(uint64_t) || offset > fileSize || size > fileSize - offset) {
-            return false;
+    // The start of the block where the zeros that begin with the record frame at `offset` end, or
+    // nullopt unless they cover the frame's whole length field and reach the end of a block. No
+    // record is empty, so nothing synced starts here: the last synced commit ended here, and a
+    // power loss kept only the older version of the block.
+    std::optional<uint64_t> blockTailHoleEnd(uint64_t offset) {
+        const auto blockEnd = (offset / ZERO_BLOCK_SIZE + 1) * ZERO_BLOCK_SIZE;
+        if (blockEnd - offset < sizeof(uint64_t) || blockEnd > fileSize) {
+            return std::nullopt;
         }
-        const auto* tail = windowAt(offset, size);
-        return std::all_of(tail, tail + size, [](uint8_t byte) { return byte == 0; });
+        const auto nonZero = firstNonZeroByte(offset).value_or(fileSize);
+        if (nonZero < blockEnd) {
+            return std::nullopt;
+        }
+        return nonZero / ZERO_BLOCK_SIZE * ZERO_BLOCK_SIZE;
     }
 
 private:
@@ -1304,14 +1308,19 @@ WALFailure classifyWALFailure(FileInfo& fileInfo, main::ClientContext& clientCon
             return failure;
         }
     }
-    const auto after = tail.scanFramesAfter(failure.frameStart + frameSize);
+    auto after = tail.scanFramesAfter(failure.frameStart + frameSize);
+    const auto holeEnd = tail.blockTailHoleEnd(failure.frameStart);
+    if (holeEnd.has_value() && !after.checkpointRecord) {
+        // The scan steps over zeros in whole empty frames and can miss a record right after them.
+        after.checkpointRecord = tail.scanFramesAfter(*holeEnd).checkpointRecord;
+    }
     failure.checkpointFollows = after.checkpointRecord;
     if (enableChecksums &&
         tail.checksumMatches(failure.frameStart, frameSize - tail.getChecksumSize())) {
         failure.kind = WALFailureKind::UNREPLAYABLE_RECORD;
     } else if (after.checkpointRecord ||
                (after.intactRecord && !tail.overlapsZeroBlock(failure.frameStart, frameSize) &&
-                   !tail.isBlockTailHole(failure.frameStart))) {
+                   !holeEnd.has_value())) {
         failure.kind = WALFailureKind::DAMAGED_RECORD;
     }
     return failure;
