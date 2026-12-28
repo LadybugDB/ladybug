@@ -2155,6 +2155,46 @@ TEST_F(WalTest, UnevenZerosBeforeCheckpointRecordRefuseToOpen) {
     }
 }
 
+// Zeros of any length end where the next record starts, also when they stop inside a later block.
+TEST_F(WalTest, RecordAfterZerosOfAnyLengthIsFound) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0 || !systemConfig->enableChecksums) {
+        GTEST_SKIP();
+    }
+    commitTornTailTables(*conn);
+    conn.reset();
+    database.reset();
+    const auto walPath = lbug::storage::StorageUtils::getWALFilePath(databasePath);
+    const auto syncedWAL = readWALBytes(walPath);
+    const auto toBlockEnd = walBlockEnd(walPath) - syncedWAL.size();
+    ASSERT_GT(toBlockEnd, 64u);
+    const lbug::storage::BeginTransactionRecord ordinary;
+    const lbug::storage::CheckpointRecord checkpoint{
+        lbug::storage::WAL::CHECKPOINT_BUNDLE_FORMAT_VERSION};
+    const auto refusesToOpen = [&](uint64_t numZeros, const lbug::storage::WALRecord& record) {
+        std::filesystem::resize_file(walPath, syncedWAL.size());
+        appendZerosAndRecord(walPath, numZeros, record);
+        const auto damagedWAL = readWALBytes(walPath);
+        try {
+            createDBAndConn();
+        } catch (const Exception&) {
+            return readWALBytes(walPath) == damagedWAL;
+        }
+        EXPECT_EQ(tornTailTableCount(*conn), 3u);
+        EXPECT_TRUE(conn->query("CALL force_checkpoint_on_close=false")->isSuccess());
+        conn.reset();
+        database.reset();
+        return false;
+    };
+    for (const uint64_t numZeros : {8, 12, 16, 20, 31}) {
+        EXPECT_TRUE(refusesToOpen(numZeros, ordinary)) << numZeros;
+        EXPECT_TRUE(refusesToOpen(numZeros, checkpoint)) << numZeros;
+    }
+    for (const uint64_t intoNextBlock : {1, 16, 100}) {
+        EXPECT_FALSE(refusesToOpen(toBlockEnd + intoNextBlock, ordinary)) << intoNextBlock;
+        EXPECT_TRUE(refusesToOpen(toBlockEnd + intoNextBlock, checkpoint)) << intoNextBlock;
+    }
+}
+
 // Zeros that stop inside the block are not what a lost block leaves.
 TEST_F(WalTest, ZerosEndingInsideABlockRefuseToOpen) {
     if (inMemMode || systemConfig->checkpointThreshold == 0 || !systemConfig->enableChecksums) {
