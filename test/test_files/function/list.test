@@ -2333,6 +2333,17 @@ True
     RETURN list_has_all(ids, list_reverse(ids)), list_has_all(ids, ids + ['long-string-prefix-0'])
 ---- 1
 True|False
+-STATEMENT WITH range(1, 64) + [NULL] AS ids, [64, 64, 1] + range(1, 64) + [NULL] AS required
+    RETURN list_has_all(ids, required + [1, 1]), list_has_all(ids, required + [0]),
+           list_has_all(ids, [64, 0] + required)
+---- 1
+True|False|False
+-STATEMENT WITH CAST(range(1, 64), 'DOUBLE[]') AS ids, CAST('nan' AS DOUBLE) AS a,
+         CAST('-nan' AS DOUBLE) AS b, CAST(-0.0 AS DOUBLE) AS z
+    RETURN list_has_all(ids + [a, z], list_reverse(ids) + [b, 0.0]),
+           list_has_all(ids + [z], list_reverse(ids) + [b])
+---- 1
+True|False
 
 -CASE ListContainsStoredNullElements
 -STATEMENT CREATE NODE TABLE StoredLists(id INT64 PRIMARY KEY, l STRING[])
