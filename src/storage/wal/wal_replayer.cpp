@@ -1113,9 +1113,12 @@ public:
 
     // Whether the record frames after `offset` hold an intact record, and a CHECKPOINT record.
     // Frames are chained by their lengths; a run of zeros, as a zero-filled tail leaves, is a run
-    // of empty frames and is skipped at once.
+    // of empty frames and is skipped at once. A record right after the first run is found also when
+    // the run is not a whole number of empty frames; trying that at every run could take quadratic
+    // time.
     FramesAfter scanFramesAfter(uint64_t offset) {
         FramesAfter result;
+        bool isFirstZeroRun = true;
         const auto emptyFrameSize = sizeof(uint64_t) + checksumSize;
         while (offset < fileSize && !result.checkpointRecord) {
             const auto frameSize = recordFrameSize(offset);
@@ -1127,8 +1130,12 @@ public:
                 if (!nonZero.has_value()) {
                     break;
                 }
-                offset +=
-                    std::max<uint64_t>(1, (*nonZero - offset) / emptyFrameSize) * emptyFrameSize;
+                const auto record =
+                    isFirstZeroRun ? intactRecordAfterZeros(offset, *nonZero) : std::nullopt;
+                isFirstZeroRun = false;
+                offset = record.value_or(
+                    offset +
+                    std::max<uint64_t>(1, (*nonZero - offset) / emptyFrameSize) * emptyFrameSize);
                 continue;
             }
             const auto type = intactRecordType(offset, *frameSize);
@@ -1157,20 +1164,13 @@ public:
         return false;
     }
 
-    // The start of the block where the zeros that begin with the record frame at `offset` end, or
-    // nullopt unless they cover the frame's whole length field and reach the end of a block. No
-    // record is empty, so nothing synced starts here: the last synced commit ended here, and a
-    // power loss kept only the older version of the block.
-    std::optional<uint64_t> blockTailHoleEnd(uint64_t offset) {
+    // Whether zeros run from the record frame at `offset`, over its whole length field, to the end
+    // of the block. No record is empty, so nothing synced starts here: the last synced commit ended
+    // here, and a power loss kept only the older version of the block.
+    bool isBlockTailHole(uint64_t offset) {
         const auto blockEnd = (offset / ZERO_BLOCK_SIZE + 1) * ZERO_BLOCK_SIZE;
-        if (blockEnd - offset < sizeof(uint64_t) || blockEnd > fileSize) {
-            return std::nullopt;
-        }
-        const auto nonZero = firstNonZeroByte(offset).value_or(fileSize);
-        if (nonZero < blockEnd) {
-            return std::nullopt;
-        }
-        return nonZero / ZERO_BLOCK_SIZE * ZERO_BLOCK_SIZE;
+        return blockEnd - offset >= sizeof(uint64_t) && blockEnd <= fileSize &&
+               firstNonZeroByte(offset).value_or(fileSize) >= blockEnd;
     }
 
 private:
@@ -1197,6 +1197,19 @@ private:
             return type.value_or(WALRecordType::INVALID_RECORD);
         }
         return type;
+    }
+
+    // The start of an intact record right after zeros from `offset` to `nonZero`. The lowest bytes
+    // of its length can be zero too, so it starts up to 7 bytes before `nonZero`.
+    std::optional<uint64_t> intactRecordAfterZeros(uint64_t offset, uint64_t nonZero) {
+        const auto first = std::max(offset + 1, nonZero - std::min<uint64_t>(nonZero, 7));
+        for (auto start = first; start <= nonZero; start++) {
+            const auto frameSize = recordFrameSize(start);
+            if (frameSize.has_value() && intactRecordType(start, *frameSize).has_value()) {
+                return start;
+            }
+        }
+        return std::nullopt;
     }
 
     // The type of the record at `offset`, whose length prefix and payload take `recordSize` bytes,
@@ -1308,19 +1321,16 @@ WALFailure classifyWALFailure(FileInfo& fileInfo, main::ClientContext& clientCon
             return failure;
         }
     }
-    auto after = tail.scanFramesAfter(failure.frameStart + frameSize);
-    const auto holeEnd = tail.blockTailHoleEnd(failure.frameStart);
-    if (holeEnd.has_value() && !after.checkpointRecord) {
-        // The scan steps over zeros in whole empty frames and can miss a record right after them.
-        after.checkpointRecord = tail.scanFramesAfter(*holeEnd).checkpointRecord;
-    }
+    // An empty frame is part of a run of zeros, which the scan has to see from its start.
+    const bool isEmptyFrame = frameSize == sizeof(uint64_t) + tail.getChecksumSize();
+    const auto after = tail.scanFramesAfter(failure.frameStart + (isEmptyFrame ? 0 : frameSize));
     failure.checkpointFollows = after.checkpointRecord;
     if (enableChecksums &&
         tail.checksumMatches(failure.frameStart, frameSize - tail.getChecksumSize())) {
         failure.kind = WALFailureKind::UNREPLAYABLE_RECORD;
     } else if (after.checkpointRecord ||
                (after.intactRecord && !tail.overlapsZeroBlock(failure.frameStart, frameSize) &&
-                   !holeEnd.has_value())) {
+                   !tail.isBlockTailHole(failure.frameStart))) {
         failure.kind = WALFailureKind::DAMAGED_RECORD;
     }
     return failure;
