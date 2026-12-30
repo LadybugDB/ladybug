@@ -18,7 +18,11 @@ public:
         UNREACHABLE_CODE;
     }
 
-    inline std::unique_ptr<ParsedExpression> copy() const override { UNREACHABLE_CODE; }
+    std::unique_ptr<ParsedExpression> copy() const override {
+        auto result = std::make_unique<ParsedParameterExpression>(parameterName, rawName);
+        result->setAlias(alias);
+        return result;
+    }
 
 private:
     void serializeInternal(common::Serializer&) const override { UNREACHABLE_CODE; }
