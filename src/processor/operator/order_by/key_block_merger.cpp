@@ -197,6 +197,9 @@ bool KeyBlockMerger::compareTuplePtrWithStringCol(uint8_t* leftTuplePtr,
         auto rightStrColPtr = rightTuplePtr + strKeyColInfo.colOffsetInEncodedKeyBlock;
         if (OrderByKeyEncoder::isNullVal(leftStrColPtr, strKeyColInfo.isAscOrder) &&
             OrderByKeyEncoder::isNullVal(rightStrColPtr, strKeyColInfo.isAscOrder)) {
+            if (result != 0) {
+                return result > 0;
+            }
             lastComparedBytes =
                 strKeyColInfo.colOffsetInEncodedKeyBlock + strKeyColInfo.getEncodingSize();
             continue;

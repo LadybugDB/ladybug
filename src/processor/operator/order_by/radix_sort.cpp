@@ -178,7 +178,7 @@ void RadixSort::findStringTies(TieRange& keyBlockTie, uint8_t* keyBlockPtr,
             if (isIValNull && isJValNull) {
                 // If the left value and the right value are nulls, we can just continue on
                 // the next tuple.
-                jTupleInfoPtr += numBytesPerTuple;
+                jTuplePtr += numBytesPerTuple;
                 continue;
             } else if (isIValNull || isJValNull) {
                 // If only one value is null, we can just conclude that those two values are
@@ -193,7 +193,7 @@ void RadixSort::findStringTies(TieRange& keyBlockTie, uint8_t* keyBlockPtr,
                 bool isJStringLong = OrderByKeyEncoder::isLongStr(
                     jTuplePtr + keyColInfo.colOffsetInEncodedKeyBlock, keyColInfo.isAscOrder);
                 if (!isIStringLong && !isJStringLong) {
-                    jTupleInfoPtr += numBytesPerTuple;
+                    jTuplePtr += numBytesPerTuple;
                     continue;
                 } else if (isIStringLong != isJStringLong) {
                     break;

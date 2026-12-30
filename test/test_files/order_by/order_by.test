@@ -77,3 +77,25 @@
 ---- hash
 3000 tuples hashed to 43795e53c3e37d8457c383ee4db918af
 # the original output was all the numbers from 0 to 2999, inclusive, in ascending order
+
+-CASE OrderByNullStringSecondKey
+
+-LOG OrderByNullStringDescInt
+-STATEMENT CREATE NODE TABLE T(id INT64 PRIMARY KEY, s STRING);
+---- ok
+-STATEMENT UNWIND range(1, 10000) AS i CREATE (:T {id: i});
+---- ok
+-STATEMENT MATCH (t:T) RETURN t.id ORDER BY t.id DESC, t.s LIMIT 1;
+---- 1
+10000
+-STATEMENT MATCH (t:T) RETURN t.id ORDER BY t.id DESC, t.s SKIP 9998 LIMIT 1;
+---- 1
+2
+-STATEMENT MATCH (t:T) RETURN t.id ORDER BY t.id DESC, t.s SKIP 9999 LIMIT 1;
+---- 1
+1
+-STATEMENT MATCH (t:T) RETURN t.id ORDER BY t.id ASC, t.s SKIP 9999 LIMIT 1;
+---- 1
+10000
+-STATEMENT DROP TABLE T;
+---- ok
