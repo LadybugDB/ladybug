@@ -275,7 +275,7 @@ private:
 
 public:
     union Val {
-        constexpr Val() : booleanVal{false} {}
+        constexpr Val() : int128Val{0, 0} {}
         bool booleanVal;
         int128_t int128Val;
         int64_t int64Val;

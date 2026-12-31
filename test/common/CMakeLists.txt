@@ -4,6 +4,7 @@ add_lbug_test(types_test
         hash_test.cpp
         int128_test.cpp
         uint128_test.cpp
+        value_serialization_test.cpp
         date_test.cpp
         deserializer_test.cpp
         enum_to_string_test.cpp
