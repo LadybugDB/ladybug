@@ -120,7 +120,10 @@ sync:
 - a complete record that fails its checksum with no intact record after it, as when the unsynced
   end is zero-filled or stale;
 - a complete record that fails its checksum and overlaps an aligned, all-zero 4 KiB block, a hole
-  the file system can leave in the unsynced end while later frames survive.
+  the file system can leave in the unsynced end while later frames survive;
+- a run of zeros from the start of a record frame to the end of its 4 KiB block, covering at least
+  the frame's length field. No record is empty, so nothing synced starts there: this is a block
+  that held the end of the last synced commit and lost the bytes written to it afterwards.
 
 A checkpoint starts only after every earlier commit was synced, so damage before an intact
 `CHECKPOINT` record is not a torn tail. Any other failure refuses the open and leaves the WAL
@@ -139,9 +142,10 @@ recognized either: if the open is refused and no intact `CHECKPOINT` record foll
 advises truncating the WAL at it, and recovering from the truncated WAL replays the transactions
 that checkpoint already applied. A damaged record whose data holds an aligned 4 KiB block of zeros
 counts as a hole, so the records after it are dropped too. A power loss that leaves other damage
-before intact records, such as stale data or a hole smaller than 4 KiB, refuses the open. A failed
-read or allocation, including a full buffer pool, is not damage: the open fails with that error and
-the WAL is kept. With `throwOnWalReplayFailure` true, every failure refuses the open.
+before intact records, such as stale data, a hole smaller than 4 KiB inside a record, or one that
+leaves only part of a frame's length field in its block, refuses the open. A failed read or
+allocation, including a full buffer pool, is not damage: the open fails with that error and the WAL
+is kept. With `throwOnWalReplayFailure` true, every failure refuses the open.
 
 ## Checkpoint bundle format
 
