@@ -88,6 +88,10 @@ public:
     // execution. Mirrors what a freshly mapped plan would start with.
     void resetForReuse();
 
+    // Frees the groups of the finished execution. Unlike resetForReuse() this claims no memory:
+    // the first partition keeps its hash table, without storage, as the one resetForReuse() copies.
+    void releaseExecutionState();
+
     void scan(std::span<uint8_t*> entries, std::vector<common::ValueVector*>& keyVectors,
         common::offset_t startOffset, common::offset_t numRowsToScan,
         std::vector<uint32_t>& columnIndices);
@@ -227,6 +231,8 @@ public:
         sharedState->resetForReuse();
         PhysicalOperator::prepareForReuse(memoryManager);
     }
+
+    void releaseExecutionState() { sharedState->releaseExecutionState(); }
 
     // Note: The child must be preserved. PlanMapper attaches the aggregate pipeline below this
     // operator, and physical-plan caching relies on copy() producing a complete tree; dropping

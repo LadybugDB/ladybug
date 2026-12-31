@@ -99,6 +99,9 @@ public:
 
     void resize(uint64_t newSize);
     void clear();
+    // Frees the rows and hash slots of this table and its distinct tables. The table then serves
+    // only createEmptyCopy().
+    void releaseStorage();
     void resizeHashTableIfNecessary(uint32_t maxNumDistinctHashKeys);
 
     AggregateHashTable createEmptyCopy() const { return AggregateHashTable(*this); }
