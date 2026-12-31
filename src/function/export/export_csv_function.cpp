@@ -115,6 +115,8 @@ struct ExportCSVSharedState : public ExportFuncSharedState {
     void init(main::ClientContext& context, const ExportFuncBindData& bindData) override {
         fileInfo = VirtualFileSystem::GetUnsafe(context)->openFile(bindData.fileName,
             FileOpenFlags(FileFlags::WRITE | FileFlags::CREATE_AND_TRUNCATE_IF_EXISTS), &context);
+        // A cached plan reuses this state for every execution.
+        offset = 0;
         writeHeader(bindData);
     }
 
