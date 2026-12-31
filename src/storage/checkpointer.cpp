@@ -360,6 +360,7 @@ void Checkpointer::persistPartitionChildFiles() {
         writeDatabaseHeaderToStorage(clientContext, header, *sm);
         // Durable BEFORE the main database's commit point (see comment in checkpointer.h).
         sm->getShadowFile().flushAll(mainStorageManager->getOrInitDatabaseID(clientContext));
+        dataFH->getFileInfo()->syncFile();
     }
 }
 
@@ -577,6 +578,9 @@ void Checkpointer::beforeRollback() {}
 void Checkpointer::logCheckpointAndApplyShadowPages(bool walRotated_) {
     auto& shadowFile = mainStorageManager->getShadowFile();
     shadowFile.flushAll(mainStorageManager->getOrInitDatabaseID(clientContext));
+    // Newly allocated pages are written straight into the data file, not through the shadow file.
+    // They must be durable before the CHECKPOINT record, since recovery then drops the WAL.
+    mainStorageManager->getDataFH()->getFileInfo()->syncFile();
     auto* vfs = common::VirtualFileSystem::GetUnsafe(clientContext);
     vfs->syncParentDirectory(
         StorageUtils::getShadowFilePath(mainStorageManager->getDatabasePath()));
@@ -595,6 +599,7 @@ void Checkpointer::flushGraphShadowFiles() {
     for (const auto& target : checkpointTargets) {
         if (target.storageManager != mainStorageManager) {
             target.storageManager->getShadowFile().flushAll(ownerDatabaseID);
+            target.storageManager->getDataFH()->getFileInfo()->syncFile();
         }
     }
 }

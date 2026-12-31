@@ -10,7 +10,8 @@ the shadow apply or finds nothing left to do.
 
 The checkpointer keeps that ordering:
 
-1. Flush the main, graph, and partition shadow files and sync their shared parent directory.
+1. Flush the main, graph, and partition shadow files, sync each data file, and sync their shared
+   parent directory.
 2. Write and sync the main `CHECKPOINT` record.
 3. Apply the shadow pages to the data files.
 4. Retire the graph WALs, then the main WAL: truncate, sync, unlink, and sync the parent directory.

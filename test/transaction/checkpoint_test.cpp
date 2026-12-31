@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -723,6 +724,196 @@ public:
         Checkpointer::logCheckpointAndApplyShadowPages(walRotated);
     }
 };
+
+// Keeps a copy of a data file as of its last sync, which is all that a power loss is sure to leave.
+class SyncedCopyFileSystem final : public FileSystem {
+public:
+    SyncedCopyFileSystem(FileInfo& file, std::unique_ptr<FileInfo> delegate)
+        : file{file}, delegate{std::move(delegate)}, original{file.fileSystem} {
+        file.fileSystem = this;
+        copySynced();
+    }
+
+    ~SyncedCopyFileSystem() override { file.fileSystem = original; }
+
+    static std::string getSyncedPath(const std::string& path) { return path + ".synced"; }
+
+    void syncFile(const FileInfo&) const override {
+        delegate->syncFile();
+        copySynced();
+    }
+
+    // Later syncs belong to a time after the simulated power loss.
+    void stop() { stopped = true; }
+
+protected:
+    void readFromFile(FileInfo&, void* buffer, uint64_t numBytes,
+        uint64_t position) const override {
+        delegate->readFromFile(buffer, numBytes, position);
+    }
+
+    int64_t readFile(FileInfo&, void* buffer, size_t numBytes) const override {
+        return delegate->readFile(buffer, numBytes);
+    }
+
+    void writeFile(FileInfo&, const uint8_t* buffer, uint64_t numBytes,
+        uint64_t offset) const override {
+        delegate->writeFile(buffer, numBytes, offset);
+    }
+
+    int64_t seek(FileInfo&, uint64_t offset, int whence) const override {
+        return delegate->seek(offset, whence);
+    }
+
+    void truncate(FileInfo&, uint64_t size) const override { delegate->truncate(size); }
+
+    uint64_t getFileSize(const FileInfo&) const override { return delegate->getFileSize(); }
+
+private:
+    void copySynced() const {
+        if (!stopped) {
+            std::filesystem::copy_file(file.path, getSyncedPath(file.path),
+                std::filesystem::copy_options::overwrite_existing);
+        }
+    }
+
+    FileInfo& file;
+    std::unique_ptr<FileInfo> delegate;
+    FileSystem* original;
+    bool stopped = false;
+};
+
+// Fails after the CHECKPOINT record is durable, and tracks what was synced in every data file.
+class CheckpointerLosesPowerAfterRecord final : public Checkpointer {
+public:
+    explicit CheckpointerLosesPowerAfterRecord(main::ClientContext& context)
+        : Checkpointer(context) {}
+
+    bool checkpointStorage() override {
+        for (const auto& target : checkpointTargets) {
+            track(*target.storageManager);
+        }
+        for (auto* child : main::DatabaseManager::Get(clientContext)
+                               ->getPartitionStorageRegistry()
+                               ->getAllManagers()) {
+            track(*child);
+        }
+        return Checkpointer::checkpointStorage();
+    }
+
+    void logCheckpointAndApplyShadowPages(bool walRotated) override {
+        auto& shadow = *mainStorageManager->getShadowFile().getShadowingFH().getFileInfo();
+        FailSecondShadowRead failure{shadow, open(shadow.path)};
+        try {
+            Checkpointer::logCheckpointAndApplyShadowPages(walRotated);
+        } catch (...) {
+            for (auto& file : trackedFiles) {
+                file->stop();
+            }
+            throw;
+        }
+    }
+
+private:
+    std::unique_ptr<FileInfo> open(const std::string& path) const {
+        return VirtualFileSystem::GetUnsafe(clientContext)
+            ->openFile(path, FileOpenFlags{FileFlags::READ_ONLY | FileFlags::WRITE},
+                &clientContext);
+    }
+
+    void track(StorageManager& storageManager) {
+        auto& file = *storageManager.getDataFH()->getFileInfo();
+        trackedFiles.push_back(std::make_unique<SyncedCopyFileSystem>(file, open(file.path)));
+    }
+
+    std::vector<std::unique_ptr<SyncedCopyFileSystem>> trackedFiles;
+};
+
+class PowerLossAfterCheckpointRecordTest : public CheckpointRetryAfterFailureTest {
+public:
+    void run(const std::string& query) const {
+        auto res = conn->query(query);
+        ASSERT_TRUE(res->isSuccess()) << query << ": " << res->getErrorMessage();
+    }
+
+    void insertRows(const std::string& table, int64_t begin, int64_t end) const {
+        run(std::format("UNWIND range({}, {}) AS i CREATE (:{} {{id: i, name: 'name_' + "
+                        "CAST(i, 'STRING')}});",
+            begin, end - 1, table));
+    }
+
+    void checkRows(const std::string& table, int64_t count) const {
+        auto res =
+            conn->query(std::format("MATCH (n:{}) RETURN n.id, n.name ORDER BY n.id;", table));
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        for (auto i = 0; i < count; i++) {
+            ASSERT_TRUE(res->hasNext()) << i;
+            auto row = res->getNext();
+            ASSERT_EQ(row->getValue(0)->getValue<int64_t>(), i);
+            ASSERT_EQ(row->getValue(1)->getValue<std::string>(), std::format("name_{}", i));
+        }
+        ASSERT_FALSE(res->hasNext());
+    }
+
+    // Reopens the database with only the synced content of each data file.
+    void losePowerAndReopen() {
+        failCheckpointWith<CheckpointerLosesPowerAfterRecord>();
+        conn.reset();
+        database.reset();
+        const auto directory = std::filesystem::path{databasePath}.parent_path();
+        std::vector<std::filesystem::path> syncedFiles;
+        for (const auto& entry : std::filesystem::directory_iterator{directory}) {
+            if (entry.path().extension() == ".synced") {
+                syncedFiles.push_back(entry.path());
+            }
+        }
+        ASSERT_FALSE(syncedFiles.empty());
+        for (const auto& synced : syncedFiles) {
+            auto dataFile = synced;
+            std::filesystem::rename(synced, dataFile.replace_extension());
+        }
+        createDBAndConn();
+    }
+};
+
+TEST_F(PowerLossAfterCheckpointRecordTest, MainDataFile) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    insertRows("test", 0, 1000);
+    checkpoint();
+    insertRows("test", 1000, 3000);
+    losePowerAndReopen();
+    checkRows("test", 3000);
+}
+
+TEST_F(PowerLossAfterCheckpointRecordTest, PartitionDataFiles) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    run("CREATE NODE TABLE parted(id INT64 PRIMARY KEY, name STRING) PARTITION BY HASH(id) "
+        "PARTITIONS 3;");
+    insertRows("parted", 0, 1000);
+    checkpoint();
+    insertRows("parted", 1000, 3000);
+    losePowerAndReopen();
+    checkRows("parted", 3000);
+}
+
+TEST_F(PowerLossAfterCheckpointRecordTest, GraphDataFile) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    run("CREATE GRAPH other ANY;");
+    run("USE GRAPH other;");
+    run("CREATE NODE TABLE inner(id INT64 PRIMARY KEY, name STRING);");
+    insertRows("inner", 0, 1000);
+    checkpoint();
+    insertRows("inner", 1000, 3000);
+    losePowerAndReopen();
+    run("USE GRAPH other;");
+    checkRows("inner", 3000);
+}
 
 TEST_F(CheckpointRetryAfterFailureTest, PartialShadowApplyRejectsPKReadsUntilReopen) {
     if (inMemMode || systemConfig->checkpointThreshold == 0) {
