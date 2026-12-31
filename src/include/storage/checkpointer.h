@@ -71,6 +71,7 @@ public:
 
 protected:
     virtual bool checkpointStorage();
+    void syncCommitsUnlessRotated();
     virtual void serializeCatalogAndMetadata(DatabaseHeader& databaseHeader,
         bool hasStorageChanges);
     virtual void writeDatabaseHeader(const DatabaseHeader& header);

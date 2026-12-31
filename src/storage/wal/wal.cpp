@@ -1,5 +1,8 @@
 #include "storage/wal/wal.h"
 
+#include <chrono>
+#include <iostream>
+
 #include "common/exception/runtime.h"
 #include "common/file_system/file_info.h"
 #include "common/file_system/virtual_file_system.h"
@@ -38,7 +41,9 @@ WAL::WAL(const std::string& dbPath, bool readOnly, bool enableChecksums, Virtual
       inMemory{main::DBConfig::isDBPathInMemory(dbPath)}, readOnly{readOnly}, vfs{vfs},
       storageManager{storageManager}, enableChecksums(enableChecksums) {}
 
-WAL::~WAL() {}
+WAL::~WAL() {
+    stopBackgroundSync();
+}
 
 void WAL::logCommittedWAL(LocalWAL& localWAL, main::ClientContext* context,
     uint64_t& commitSequence, uint64_t* blockStart) {
@@ -50,6 +55,15 @@ void WAL::logCommittedWAL(LocalWAL& localWAL, main::ClientContext* context,
     std::unique_lock lck{mtx};
     throwIfPoisonedNoLock();
     initWriter(context);
+#ifdef __SINGLE_THREADED__
+    const auto syncInBackground = false;
+#else
+    const auto syncInBackground = context->getDBConfig()->asynchronousCommit;
+#endif
+    if (syncInBackground) {
+        // Starting the thread can fail, which must fail the commit before its records are written.
+        startBackgroundSyncNoLock();
+    }
     if (blockStart != nullptr) {
         // No checksum entry is open between records, so the writer's size is the file offset of
         // the block's first record, the offset WALReplayer::dryReplay reads back for it.
@@ -59,6 +73,15 @@ void WAL::logCommittedWAL(LocalWAL& localWAL, main::ClientContext* context,
     DASSERT(blockStart == nullptr ||
             serializer->getWriter()->getSize() == *blockStart + localWAL.getSize());
     commitSequence = ++appendedCommitSequence;
+    if (syncInBackground) {
+        writeOrFailNoLock([&] { serializer->getWriter()->flush(); });
+        // The thread waits for work only while every commit is synced, so only the first commit
+        // after that has to wake it.
+        if (appendedCommitSequence == durableCommitSequence + 1) {
+            backgroundSyncCV.notify_one();
+        }
+        return;
+    }
     waitForDurabilityNoLock(commitSequence, lck);
 }
 
@@ -76,6 +99,23 @@ void WAL::logAbort(uint64_t abortedBlockStart) {
     }
     addNewWALRecordNoLock(AbortRecord{abortedBlockStart});
     flushAndSyncNoLock();
+}
+
+void WAL::syncCommits() {
+    std::unique_lock lck{mtx};
+    throwIfPoisonedNoLock();
+    waitForDurabilityNoLock(appendedCommitSequence, lck);
+}
+
+void WAL::setBackgroundSyncInterval(std::chrono::milliseconds interval) {
+    std::unique_lock lck{mtx};
+    backgroundSyncInterval = interval;
+    backgroundSyncCV.notify_one();
+}
+
+std::chrono::milliseconds WAL::getBackgroundSyncInterval() {
+    std::unique_lock lck{mtx};
+    return backgroundSyncInterval;
 }
 
 void WAL::logAndFlushCheckpoint(main::ClientContext* context) {
@@ -113,6 +153,8 @@ bool WAL::rotateForCheckpoint(main::ClientContext* /*context*/) {
     if (!serializer && !vfs->fileOrPathExists(walPath)) {
         return false;
     }
+    waitForSyncInProgressNoLock(lck);
+    throwIfPoisonedNoLock();
     if (serializer) {
         flushAndSyncNoLock();
         durableCommitSequence = appendedCommitSequence;
@@ -242,6 +284,7 @@ void WAL::retireFrozenWAL() {
 
 void WAL::retireActiveWAL() {
     std::unique_lock lck{mtx};
+    waitForSyncInProgressNoLock(lck);
     throwIfPoisonedNoLock();
     fileInfo.reset();
     serializer.reset();
@@ -282,6 +325,7 @@ void WAL::retireFileNoLock(const std::string& path, const char* walName) {
 
 void WAL::reset() {
     std::unique_lock lck{mtx};
+    waitForSyncInProgressNoLock(lck);
     durableCommitSequence = appendedCommitSequence;
     syncInProgress = false;
     groupCommitCV.notify_all();
@@ -301,7 +345,12 @@ void WAL::waitForDurabilityNoLock(uint64_t commitSequence, std::unique_lock<std:
         }
         syncInProgress = true;
         try {
-            syncAppendedCommitsNoLock(lck);
+            // Another thread can poison the WAL while this one syncs unlocked (a failed ABORT
+            // record write, for one), which discards the buffered records; they must not count as
+            // durable.
+            while (!poisoned && durableCommitSequence < appendedCommitSequence) {
+                syncOnceNoLock(lck);
+            }
         } catch (...) {
             // Syncing for the group, this thread also writes the commits appended after its own.
             // When that fails, its own commit is durable already, so it still succeeds. Every
@@ -316,30 +365,85 @@ void WAL::waitForDurabilityNoLock(uint64_t commitSequence, std::unique_lock<std:
     }
 }
 
-void WAL::syncAppendedCommitsNoLock(std::unique_lock<std::mutex>& lck) {
-    // Another thread can poison the WAL while this one syncs unlocked (a failed ABORT record write,
-    // for one), which discards the buffered records; they must not count as durable.
-    while (!poisoned && durableCommitSequence < appendedCommitSequence) {
-        const auto targetSequence = appendedCommitSequence;
-        const auto syncParentDirectory = !activeWALDirectorySynced;
-        writeOrFailNoLock([&] { serializer->getWriter()->flush(); });
-        auto* fileToSync = fileInfo.get();
-        lck.unlock();
-        try {
-            fileToSync->syncFile();
-            if (syncParentDirectory) {
-                vfs->syncParentDirectory(walPath);
-            }
-        } catch (...) {
-            lck.lock();
-            failNoLock("sync");
-        }
-        lck.lock();
+void WAL::syncOnceNoLock(std::unique_lock<std::mutex>& lck) {
+    const auto targetSequence = appendedCommitSequence;
+    const auto syncParentDirectory = !activeWALDirectorySynced;
+    writeOrFailNoLock([&] { serializer->getWriter()->flush(); });
+    auto* fileToSync = fileInfo.get();
+    lck.unlock();
+    try {
+        fileToSync->syncFile();
         if (syncParentDirectory) {
-            activeWALDirectorySynced = true;
+            vfs->syncParentDirectory(walPath);
         }
-        durableCommitSequence = targetSequence;
-        groupCommitCV.notify_all();
+    } catch (...) {
+        lck.lock();
+        failNoLock("sync");
+    }
+    lck.lock();
+    if (syncParentDirectory) {
+        activeWALDirectorySynced = true;
+    }
+    durableCommitSequence = targetSequence;
+    groupCommitCV.notify_all();
+}
+
+void WAL::waitForSyncInProgressNoLock(std::unique_lock<std::mutex>& lck) {
+    groupCommitCV.wait(lck, [&]() { return !syncInProgress; });
+}
+
+void WAL::startBackgroundSyncNoLock() {
+    if (!backgroundSyncThread.joinable()) {
+        backgroundSyncThread = std::thread([this] { runBackgroundSync(); });
+    }
+}
+
+// Lets later commits join the sync.
+void WAL::waitForSyncIntervalNoLock(std::unique_lock<std::mutex>& lck) {
+    const auto start = std::chrono::steady_clock::now();
+    while (!stopBackgroundSyncRequested &&
+           std::chrono::steady_clock::now() < start + backgroundSyncInterval) {
+        backgroundSyncCV.wait_until(lck, start + backgroundSyncInterval);
+    }
+}
+
+void WAL::runBackgroundSync() {
+    std::unique_lock lck{mtx};
+    const auto hasWork = [&]() {
+        return !poisoned && durableCommitSequence < appendedCommitSequence;
+    };
+    while (true) {
+        backgroundSyncCV.wait(lck, [&]() { return stopBackgroundSyncRequested || hasWork(); });
+        waitForSyncIntervalNoLock(lck);
+        waitForSyncInProgressNoLock(lck);
+        if (hasWork()) {
+            syncInProgress = true;
+            try {
+                syncOnceNoLock(lck);
+            } catch (const std::exception& e) {
+                // The WAL is poisoned, so the next write reports it; closing has no next write.
+                std::cerr << "Warning: syncing asynchronous commits failed, a power loss can lose "
+                             "the last ones: "
+                          << e.what() << std::endl;
+            }
+            syncInProgress = false;
+            groupCommitCV.notify_all();
+        }
+        // Commits that arrived during the sync still need one before closing.
+        if (stopBackgroundSyncRequested && !hasWork()) {
+            return;
+        }
+    }
+}
+
+void WAL::stopBackgroundSync() {
+    {
+        std::unique_lock lck{mtx};
+        stopBackgroundSyncRequested = true;
+    }
+    backgroundSyncCV.notify_one();
+    if (backgroundSyncThread.joinable()) {
+        backgroundSyncThread.join();
     }
 }
 

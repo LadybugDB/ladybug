@@ -117,6 +117,26 @@ struct AutoCheckpointSetting {
     static common::Value getSetting(const ClientContext* context);
 };
 
+// When true, a commit returns once its records are written to the operating system, and a
+// background thread syncs them. An OS crash or a power loss can then lose the last commits, a
+// process crash cannot.
+struct AsynchronousCommitSetting {
+    static constexpr auto name = "asynchronous_commit";
+    static constexpr auto inputType = common::LogicalTypeID::BOOL;
+    static void setContext(ClientContext* context, const common::Value& parameter);
+    static common::Value getSetting(const ClientContext* context);
+};
+
+// How long the background sync of asynchronous_commit waits for more commits to join, and so about
+// how much a power loss can lose.
+struct AsynchronousCommitIntervalSetting {
+    static constexpr auto name = "asynchronous_commit_interval_ms";
+    static constexpr auto inputType = common::LogicalTypeID::INT64;
+    static constexpr int64_t MAX_INTERVAL_MS = 5 * 60 * 1000;
+    static void setContext(ClientContext* context, const common::Value& parameter);
+    static common::Value getSetting(const ClientContext* context);
+};
+
 struct ForceCheckpointClosingDBSetting {
     static constexpr auto name = "force_checkpoint_on_close";
     static constexpr auto inputType = common::LogicalTypeID::BOOL;

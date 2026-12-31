@@ -1,10 +1,12 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "storage/wal/wal_record.h"
 
@@ -47,6 +49,11 @@ public:
     // file is open or the offset lies past its end: recovery matches an ABORT only within the
     // file of its COMMIT.
     void logAbort(uint64_t abortedBlockStart);
+    // Waits until every commit appended so far is synced, also the asynchronous ones.
+    void syncCommits();
+    // Also applies to a background sync that is already waiting.
+    void setBackgroundSyncInterval(std::chrono::milliseconds interval);
+    std::chrono::milliseconds getBackgroundSyncInterval();
     // Removes the pinned-checkpoint marker first, so it never vouches for a record whose shadow is
     // not applied yet.
     void logAndFlushCheckpoint(main::ClientContext* context);
@@ -101,7 +108,15 @@ private:
         }
     }
     void waitForDurabilityNoLock(uint64_t commitSequence, std::unique_lock<std::mutex>& lck);
-    void syncAppendedCommitsNoLock(std::unique_lock<std::mutex>& lck);
+    // Syncs the commits appended so far; releases the lock during the sync.
+    void syncOnceNoLock(std::unique_lock<std::mutex>& lck);
+    // The background thread syncs without being an active writer, so whoever closes the WAL file
+    // must first wait for that sync.
+    void waitForSyncInProgressNoLock(std::unique_lock<std::mutex>& lck);
+    void startBackgroundSyncNoLock();
+    void waitForSyncIntervalNoLock(std::unique_lock<std::mutex>& lck);
+    void runBackgroundSync();
+    void stopBackgroundSync();
     void flushAndSyncNoLock();
     void writeHeader(main::ClientContext& context);
     void removePinnedCheckpointMarkerNoLock(main::ClientContext* context);
@@ -135,6 +150,11 @@ private:
     // The file writer under serializer (the checksum writer wraps it when checksums are on).
     std::weak_ptr<common::BufferedFileWriter> fileWriter;
     bool enableChecksums;
+
+    std::condition_variable backgroundSyncCV;
+    std::thread backgroundSyncThread;
+    std::chrono::milliseconds backgroundSyncInterval{200};
+    bool stopBackgroundSyncRequested = false;
 };
 
 } // namespace storage

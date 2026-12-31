@@ -218,6 +218,14 @@ PageRange Checkpointer::serializeMetadata(const catalog::Catalog& catalog,
     return allocatedPages;
 }
 
+// Recovery relies on a checkpoint starting only after every earlier commit was synced. Rotating the
+// WAL syncs them.
+void Checkpointer::syncCommitsUnlessRotated() {
+    if (!walRotated) {
+        mainStorageManager->getWAL().syncCommits();
+    }
+}
+
 void Checkpointer::writeCheckpoint() {
     if (isInMemory) {
         return;
@@ -232,6 +240,7 @@ void Checkpointer::writeCheckpoint() {
         walRotatedByManager[target.storageManager] = rotated;
         walRotated = walRotated || rotated;
     }
+    syncCommitsUnlessRotated();
 
     auto databaseHeader = *mainStorageManager->getOrInitDatabaseHeader(clientContext);
     const auto oldStorageVersion = databaseHeader.storageVersion;
@@ -292,6 +301,7 @@ void Checkpointer::beginCheckpoint(common::transaction_t snapshotTimestamp,
         walRotatedByManager[target.storageManager] = rotated;
         walRotated = walRotated || rotated;
     }
+    syncCommitsUnlessRotated();
 
     checkpointHeader = *mainStorageManager->getOrInitDatabaseHeader(clientContext);
     const auto oldStorageVersion = checkpointHeader.storageVersion;
