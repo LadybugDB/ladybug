@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include "loaded_extension.h"
 #include "main/option.h"
 #include "storage/storage_extension.h"
@@ -45,10 +47,22 @@ public:
 
     void autoLoadLinkedExtensions(main::ClientContext* context);
 
+    // The LOAD arguments of the dynamically loaded extensions, in load order.
+    std::vector<std::string> getDynamicLoadPaths() const {
+        std::lock_guard lck{dynamicLoadPathsMtx};
+        return dynamicLoadPaths;
+    }
+    size_t getNumDynamicLoadPaths() const {
+        std::lock_guard lck{dynamicLoadPathsMtx};
+        return dynamicLoadPaths.size();
+    }
+
     LBUG_API static ExtensionManager* Get(const main::ClientContext& context);
 
 private:
     std::vector<LoadedExtension> loadedExtensions;
+    mutable std::mutex dynamicLoadPathsMtx;
+    std::vector<std::string> dynamicLoadPaths;
     std::unordered_map<std::string, main::ExtensionOption> extensionOptions;
     common::case_insensitive_map_t<std::unique_ptr<storage::StorageExtension>> storageExtensions;
     std::unordered_map<std::string, std::string> dataMap;
