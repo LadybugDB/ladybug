@@ -98,69 +98,161 @@
 ---- 1
 10000
 -LOG OrderByNullStringTiedLeadingKeyFlat
--STATEMENT UNWIND range(1, 10000) AS i WITH i % 10 AS k, CAST(NULL AS STRING) AS s RETURN k, s, i ORDER BY k, s, i LIMIT 5;
+-STATEMENT CALL threads=6
+---- ok
+-STATEMENT UNWIND range(1, 30000) AS i WITH i, i % 10 AS k, CAST(NULL AS STRING) AS s RETURN k, s, i ORDER BY k, s, i LIMIT 20;
 -CHECK_ORDER
----- 5
+---- 20
 0||10
 0||20
 0||30
 0||40
 0||50
+0||60
+0||70
+0||80
+0||90
+0||100
+0||110
+0||120
+0||130
+0||140
+0||150
+0||160
+0||170
+0||180
+0||190
+0||200
 -LOG OrderByNullStringTiedLeadingKeyFlatTail
--STATEMENT UNWIND range(1, 10000) AS i WITH i % 10 AS k, CAST(NULL AS STRING) AS s RETURN k, s, i ORDER BY k, s, i SKIP 9995 LIMIT 5;
+-STATEMENT UNWIND range(1, 30000) AS i WITH i, i % 10 AS k, CAST(NULL AS STRING) AS s RETURN k, s, i ORDER BY k, s, i SKIP 29995 LIMIT 5;
 -CHECK_ORDER
 ---- 5
-9||9959
-9||9969
-9||9979
-9||9989
-9||9999
+9||29959
+9||29969
+9||29979
+9||29989
+9||29999
 -LOG OrderByNullStringTiedLeadingKeyNode
 -STATEMENT CREATE NODE TABLE T2(k INT64, s STRING, id INT64, PRIMARY KEY(id));
 ---- ok
--STATEMENT UNWIND range(1, 10000) AS i CREATE (:T2 {k: i % 10, id: i});
+-STATEMENT UNWIND range(1, 30000) AS i CREATE (:T2 {k: i % 10, id: 30000 - i});
 ---- ok
--STATEMENT MATCH (t:T2) RETURN t.k, t.s, t.id ORDER BY t.k, t.s, t.id LIMIT 5;
+-STATEMENT MATCH (t:T2) RETURN t.k, t.s, t.id ORDER BY t.k, t.s, t.id LIMIT 20;
 -CHECK_ORDER
----- 5
+---- 20
+0||0
 0||10
 0||20
 0||30
 0||40
 0||50
--STATEMENT MATCH (t:T2) RETURN t.k, t.s, t.id ORDER BY t.k, t.s, t.id SKIP 9995 LIMIT 5;
+0||60
+0||70
+0||80
+0||90
+0||100
+0||110
+0||120
+0||130
+0||140
+0||150
+0||160
+0||170
+0||180
+0||190
+-STATEMENT MATCH (t:T2) RETURN t.k, t.s, t.id ORDER BY t.k, t.s, t.id SKIP 29995 LIMIT 5;
 -CHECK_ORDER
 ---- 5
-9||9959
-9||9969
-9||9979
-9||9989
-9||9999
+9||29951
+9||29961
+9||29971
+9||29981
+9||29991
+-LOG OrderByDualNullStringTiedLeadingKeyNode
+-STATEMENT CREATE NODE TABLE T4(k INT64, s STRING, s2 STRING, id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND range(1, 30000) AS i CREATE (:T4 {k: i % 10, id: 30000 - i});
+---- ok
+-STATEMENT MATCH (t:T4) RETURN t.k, t.s, t.s2, t.id ORDER BY t.k, t.s, t.s2, t.id LIMIT 20;
+-CHECK_ORDER
+---- 20
+0|||0
+0|||10
+0|||20
+0|||30
+0|||40
+0|||50
+0|||60
+0|||70
+0|||80
+0|||90
+0|||100
+0|||110
+0|||120
+0|||130
+0|||140
+0|||150
+0|||160
+0|||170
+0|||180
+0|||190
 -LOG OrderByShortStringTiedLeadingKeyFlat
--STATEMENT UNWIND range(1, 10000) AS i WITH i % 10 AS k, 'ab' AS s RETURN k, s, i ORDER BY k, s, i LIMIT 5;
+-STATEMENT UNWIND range(1, 30000) AS i WITH i, i % 10 AS k, 'ab' AS s RETURN k, s, i ORDER BY k, s, i LIMIT 20;
 -CHECK_ORDER
----- 5
+---- 20
 0|ab|10
 0|ab|20
 0|ab|30
 0|ab|40
 0|ab|50
+0|ab|60
+0|ab|70
+0|ab|80
+0|ab|90
+0|ab|100
+0|ab|110
+0|ab|120
+0|ab|130
+0|ab|140
+0|ab|150
+0|ab|160
+0|ab|170
+0|ab|180
+0|ab|190
+0|ab|200
 -LOG OrderByShortStringTiedLeadingKeyNode
 -STATEMENT CREATE NODE TABLE T3(k INT64, s STRING, id INT64, PRIMARY KEY(id));
 ---- ok
--STATEMENT UNWIND range(1, 10000) AS i CREATE (:T3 {k: i % 10, s: 'ab', id: i});
+-STATEMENT UNWIND range(1, 30000) AS i CREATE (:T3 {k: i % 10, s: 'ab', id: 30000 - i});
 ---- ok
--STATEMENT MATCH (t:T3) RETURN t.k, t.s, t.id ORDER BY t.k, t.s, t.id LIMIT 5;
+-STATEMENT MATCH (t:T3) RETURN t.k, t.s, t.id ORDER BY t.k, t.s, t.id LIMIT 20;
 -CHECK_ORDER
----- 5
+---- 20
+0|ab|0
 0|ab|10
 0|ab|20
 0|ab|30
 0|ab|40
 0|ab|50
+0|ab|60
+0|ab|70
+0|ab|80
+0|ab|90
+0|ab|100
+0|ab|110
+0|ab|120
+0|ab|130
+0|ab|140
+0|ab|150
+0|ab|160
+0|ab|170
+0|ab|180
+0|ab|190
 -STATEMENT DROP TABLE T2;
 ---- ok
 -STATEMENT DROP TABLE T3;
+---- ok
+-STATEMENT DROP TABLE T4;
 ---- ok
 -STATEMENT DROP TABLE T;
 ---- ok
