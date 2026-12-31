@@ -1437,7 +1437,7 @@ void NodeTable::rollbackCheckpoint() {
 
 void NodeTable::finalizeCheckpoint(main::ClientContext& context) {
     commitCheckpointedEpoch();
-    // Publish ONLY the primary-key index's staged checkpoint. Other indexes (e.g. extension
+    // Publish only the hash primary-key index's staged checkpoint. Other indexes (e.g. extension
     // HNSW/FTS indexes) define Index::finalize for their own explicit flows with a live
     // transaction; invoking it here post-commit crashes (no active transaction), and main
     // never calls it from the checkpoint path.
@@ -1445,6 +1445,17 @@ void NodeTable::finalizeCheckpoint(main::ClientContext& context) {
     if (pkHolder && pkHolder->isLoaded() &&
         pkHolder->getIndex()->getIndexInfo().indexType == PrimaryKeyIndex::TYPE_NAME) {
         pkHolder->getIndex()->cast<PrimaryKeyIndex>().finalize(&context);
+    }
+    // An ART index keeps the page range it had before the checkpoint until it is told the
+    // checkpoint committed. Left in place, a later failed checkpoint would restore that range
+    // in rollbackCheckpoint. Index has no virtual for this, so the ART indexes are found by type.
+    for (const auto& indexHolder : getVisibleIndexHolders(nullptr)) {
+        if (!indexHolder->isLoaded()) {
+            continue;
+        }
+        if (auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(indexHolder->getIndex())) {
+            artIndex->finalizeCheckpoint();
+        }
     }
 }
 

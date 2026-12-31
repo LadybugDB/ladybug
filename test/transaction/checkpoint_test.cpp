@@ -421,6 +421,38 @@ TEST_F(CheckpointRetryAfterFailureTest, RetrySucceedsWithNewWrites) {
     checkNodes(200);
 }
 
+TEST_F(CheckpointRetryAfterFailureTest, FailedCheckpointKeepsPagesOfUnchangedArtIndex) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    const auto indexPage = [&]() {
+        auto res = conn->query("CALL storage_info('test') WHERE column_name = 'test_name_idx' "
+                               "RETURN start_page_idx;");
+        EXPECT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        return res->hasNext() ? res->getNext()->getValue(0)->toString() : "no index";
+    };
+    insertNodes(0, 100);
+    ASSERT_TRUE(
+        conn->query("CREATE ART INDEX test_name_idx FOR (n:test) ON (n.name);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE other(id INT64 PRIMARY KEY);")->isSuccess());
+    checkpoint();
+    // The index moves to new pages and the pages of the first checkpoint become free.
+    ASSERT_TRUE(conn->query("MATCH (a:test {id: 1}) SET a.name = 'changed';")->isSuccess());
+    checkpoint();
+    const auto pageBeforeFailure = indexPage();
+    ASSERT_NE(pageBeforeFailure, "no index");
+    failCheckpoint();
+    EXPECT_EQ(indexPage(), pageBeforeFailure);
+    // The next checkpoint leaves the index alone and writes the other table to free pages.
+    ASSERT_TRUE(conn->query("UNWIND range(1, 5000) AS i CREATE (:other {id: i});")->isSuccess());
+    checkpoint();
+    createDBAndConn();
+    auto res = conn->query("MATCH (a:test) WHERE a.name = 'changed' RETURN a.id;");
+    ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    ASSERT_TRUE(res->hasNext());
+    EXPECT_EQ(res->getNext()->getValue(0)->getValue<int64_t>(), 1);
+}
+
 TEST_F(CheckpointRetryAfterFailureTest, RetryFailsWithNewWritesThenReopen) {
     if (inMemMode || systemConfig->checkpointThreshold == 0) {
         GTEST_SKIP();
