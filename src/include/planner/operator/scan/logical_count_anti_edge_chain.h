@@ -48,7 +48,10 @@ struct LogicalCountAntiEdgeChainPrintInfo final : OPPrintInfo {
  *
  *   count = T - A - S
  *   T = sum over chain rows (n1,n2) of degChainN0(n1)*D(n2)             (all tuples)
- *   A = sum over anti-edge rows (n0,n2) of N'(n0,n2)*D(n2)              (anti-edge present)
+ *   A = sum over anti-edge rows (n0,n2) of N'(n0,n2)*D(n2)              (anti-edge present;
+ *                                                                        without n0=n2 when
+ *                                                                        the id<> filter is
+ *                                                                        present)
  *   S = sum over mid nodes n1, nodes p of multN0(p)*multN2(p)*D(p)      (n0=n2 tuples; only
  *                                                                        when the id<> filter
  *                                                                        is present)

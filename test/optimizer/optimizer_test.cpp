@@ -2778,10 +2778,10 @@ TEST_F(OptimizerTest, CountReachableDistinctNodesPastLastRelNodeGroup) {
 // INNER-over-MARK plan with the prefix chain rooted at the middle-node scan (see
 // tryRewriteAntiEdgeChainCount). On a tiny fixture the join orderer never produces that
 // shape — everything plans at cardinality 1 — so operator presence cannot be asserted
-// deterministically here; firing itself was validated by hand on an LSQB-scale database.
-// Instead these tests pin both sides of the storage gate directly: native tables satisfy
-// the nativeness condition the fast path requires (and answer the query correctly),
-// while icebug-disk tables fail it (and keep the regular plan).
+// deterministically on it; CountsSelfLoopsOnce uses a larger graph and does assert it.
+// The tests on the tiny fixture pin both sides of the storage gate directly: native
+// tables satisfy the nativeness condition the fast path requires (and answer the query
+// correctly), while icebug-disk tables fail it (and keep the regular plan).
 class AntiEdgeChainStorageGateTest : public StatsOptimizerTest {
 public:
     // The LSQB q9 shape the rewrite targets: two undirected hops either side of a middle
@@ -2897,6 +2897,41 @@ TEST_F(AntiEdgeChainStorageGateTest, SkipsIcebugDiskTables) {
     auto plan = getRoot(kAntiEdgeChainQuery);
     ASSERT_FALSE(OptimizerTest::hasOperatorType(plan->getLastOperator().get(),
         planner::LogicalOperatorType::COUNT_ANTI_EDGE_CHAIN));
+}
+
+// A walk whose outer nodes are one node with a self-loop is excluded by the id inequality and by
+// the anti-edge, and must be taken out of the count once. `x.id >= 0` holds for every row and
+// keeps the general plan.
+TEST_F(AntiEdgeChainStorageGateTest, CountsSelfLoopsOnce) {
+    for (const auto& statement : {
+             "CREATE NODE TABLE U(id INT64 PRIMARY KEY);",
+             "CREATE REL TABLE F(FROM U TO U);",
+             "UNWIND range(0, 1999) AS i CREATE (:U {id: i});",
+             "UNWIND range(1, 10) AS k MATCH (x:U), (y:U) WHERE y.id = (x.id + k * k) % 2000 "
+             "CREATE (x)-[:F]->(y);",
+             "MATCH (x:U) WHERE x.id % 3 = 0 CREATE (x)-[:F]->(x);",
+         }) {
+        auto result = conn->query(statement);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    for (const std::string pattern : {
+             "(a:U)<-[:F]-(b:U)-[:F]->(c:U)-[:F]->(x:U) WHERE NOT EXISTS {MATCH (a)-[:F]->(c)}",
+             "(a:U)-[:F]->(b:U)-[:F]->(c:U)-[:F]->(x:U) WHERE NOT EXISTS {MATCH (a)<-[:F]-(c)}",
+             "(a:U)-[:F]-(b:U)-[:F]-(c:U)-[:F]->(x:U) WHERE NOT EXISTS {MATCH (a)-[:F]-(c)}",
+         }) {
+        const auto match = "MATCH " + pattern + " AND id(a) <> id(c) ";
+        auto plan = getRoot("EXPLAIN LOGICAL " + match + "RETURN count(*);");
+        ASSERT_TRUE(OptimizerTest::hasOperatorType(plan->getLastOperator().get(),
+            planner::LogicalOperatorType::COUNT_ANTI_EDGE_CHAIN))
+            << pattern;
+        auto expected = conn->query(match + "AND x.id >= 0 RETURN count(*);");
+        ASSERT_TRUE(expected->isSuccess()) << expected->getErrorMessage();
+        auto result = conn->query(match + "RETURN count(*);");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(expected->getNext()->getValue(0)->getValue<int64_t>(),
+            result->getNext()->getValue(0)->getValue<int64_t>())
+            << pattern;
+    }
 }
 
 // Icebug-disk tables carry a default hash index that does not enforce the key of their files, so

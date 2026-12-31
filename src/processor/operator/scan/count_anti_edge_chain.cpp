@@ -272,7 +272,8 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
     // enumerated in direction antiEdgeDir, the number of chain tuples through it is
     // N'(n0,n2) = sum over mid nodes x of multRevN0(n0,x) * multRevN2(n2,x), weighted by
     // D(n2). Computed by stamping n2's rev(chainN2Dir) list once per n2 and scanning each row
-    // partner n0's rev(chainN0Dir) list against the stamps.
+    // partner n0's rev(chainN0Dir) list against the stamps. Rows with n0 = n2 are left out
+    // when hasNotEquals is set.
     int64_t A = 0;
     {
         std::vector<uint32_t> stampPass(midVecSize, 0);
@@ -317,6 +318,10 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
                 for (auto i = partners.offsets[n2]; i < partners.offsets[n2 + 1]; ++i) {
                     const auto n0 = partners.nbrs[i];
                     if (partnerPass[n0] == partnerPassEpoch) {
+                        continue;
+                    }
+                    // Step 4 already took out the tuples with n0 = n2.
+                    if (hasNotEquals && n0 == n2) {
                         continue;
                     }
                     partnerPass[n0] = partnerPassEpoch;
