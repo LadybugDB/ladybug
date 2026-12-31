@@ -16,6 +16,8 @@ namespace lbug {
 namespace planner {
 
 void Planner::planUpdatingClause(const BoundUpdatingClause& updatingClause, LogicalPlan& plan) {
+    // Set only after the clause is planned: what it reads itself is read before its writes.
+    FinallyWrapper markUpdate{[&] { hasPlannedUpdate = true; }};
     switch (updatingClause.getClauseType()) {
     case ClauseType::INSERT: {
         planInsertClause(updatingClause, plan);
@@ -43,6 +45,14 @@ void Planner::planInsertClause(const BoundUpdatingClause& updatingClause, Logica
     if (plan.isEmpty()) { // E.g. CREATE (a:Person {age:20})
         appendDummyScan(plan);
     } else {
+        // The path of a CREATE reads the properties of the nodes bound before it.
+        for (auto& unwound : unwoundNodes) {
+            if (insertClause.hasPathOver(*unwound.node)) {
+                auto properties = getProperties(*unwound.node);
+                appendUnwoundNodeProperties(unwound, {properties.begin(), properties.end()},
+                    false /* onlyRead */, plan);
+            }
+        }
         appendAccumulate(plan);
     }
     if (insertClause.hasNodeInfo()) {

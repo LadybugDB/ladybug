@@ -95,7 +95,7 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapQueryPrimaryKeyLookup(
         lookup.getKey()->toString(), alias, lookup.getProperties());
     return std::make_unique<QueryPrimaryKeyLookup>(std::move(tables), std::move(scanInfo),
         std::move(tableInfos), std::move(keyEvaluator), mapOperator(child), getOperatorID(),
-        std::move(printInfo));
+        std::move(printInfo), lookup.getKeepUnmatched());
 }
 
 } // namespace processor

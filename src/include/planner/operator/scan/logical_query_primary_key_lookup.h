@@ -19,10 +19,10 @@ public:
     LogicalQueryPrimaryKeyLookup(std::vector<common::table_id_t> tableIDs,
         std::shared_ptr<binder::Expression> nodeID, binder::expression_vector properties,
         std::shared_ptr<binder::Expression> key, f_group_pos outputGroupPos,
-        std::shared_ptr<LogicalOperator> child, bool batchKeys = false)
+        std::shared_ptr<LogicalOperator> child, bool batchKeys = false, bool keepUnmatched = false)
         : LogicalOperator{type_, std::move(child)}, tableIDs{std::move(tableIDs)},
           nodeID{std::move(nodeID)}, properties{std::move(properties)}, key{std::move(key)},
-          outputGroupPos{outputGroupPos}, batchKeys{batchKeys} {
+          outputGroupPos{outputGroupPos}, batchKeys{batchKeys}, keepUnmatched{keepUnmatched} {
         DASSERT(!this->tableIDs.empty());
     }
 
@@ -37,6 +37,7 @@ public:
     const std::shared_ptr<binder::Expression>& getKey() const { return key; }
     f_group_pos getOutputGroupPos() const { return outputGroupPos; }
     bool getBatchKeys() const { return batchKeys; }
+    bool getKeepUnmatched() const { return keepUnmatched; }
 
     // The child groups that must be flat before the lookup runs. With batchKeys the key's own
     // group stays unflat so one call probes a whole vector of keys; otherwise (and for keys the
@@ -49,7 +50,7 @@ public:
 
     std::unique_ptr<LogicalOperator> copy() override {
         return make_unique<LogicalQueryPrimaryKeyLookup>(tableIDs, nodeID, properties, key,
-            outputGroupPos, children[0]->copy(), batchKeys);
+            outputGroupPos, children[0]->copy(), batchKeys, keepUnmatched);
     }
 
 private:
@@ -66,6 +67,9 @@ private:
     // primary key, including its correlated OPTIONAL MATCH form). Other lookups (lookup joins,
     // late property fetch, seeded chains) keep today's flatten-all runtime shape.
     bool batchKeys;
+    // A row whose key has no match is kept, with NULL properties. Set only on a lookup keyed by
+    // the node ID itself, so such a row keeps its node ID.
+    bool keepUnmatched;
 };
 
 } // namespace planner

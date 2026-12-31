@@ -77,6 +77,7 @@ struct ScanTableInfo {
     virtual void initScanState(storage::TableScanState& scanState,
         const std::vector<common::ValueVector*>& outVectors, main::ClientContext* context) = 0;
 
+    bool castsColumns() const { return hasColumnCaster; }
     void castColumns();
 
 protected:

@@ -82,6 +82,20 @@ std::unique_ptr<BoundReadingClause> Binder::bindMatchClause(const ReadingClause&
     return boundMatch;
 }
 
+// A node that UNWIND takes out of a list is in scope as a variable, and the node a pattern binds
+// to that name is kept as its replacement.
+bool Binder::isBoundBefore(const Expression& pattern, const BinderScope& scopeBeforeClause) {
+    if (scopeBeforeClause.contains(pattern)) {
+        return true;
+    }
+    if (!ExpressionUtil::isNodePattern(pattern)) {
+        return false;
+    }
+    auto name = pattern.constCast<NodeExpression>().getVariableName();
+    return scopeBeforeClause.contains(name) && scopeBeforeClause.hasNodeReplacement(name) &&
+           scopeBeforeClause.getNodeReplacement(name).get() == &pattern;
+}
+
 // On the rows an OPTIONAL MATCH pads, its path variables are NULL. A path gets that from a node or
 // rel the clause binds, which the padding nulls, but a path that is only a node bound before the
 // clause has none. Such a path is replaced in scope by one that also reads a flag, which the
@@ -98,7 +112,7 @@ std::shared_ptr<Expression> Binder::bindMatchedFlag(
         // bindPatternElement rejects a path name that is already in scope.
         auto& path = scope.getExpression(pathName)->constCast<PathExpression>();
         DASSERT(!scopeBeforeClause.contains(path));
-        if (path.getNumChildren() != 1 || !scopeBeforeClause.contains(*path.getChild(0))) {
+        if (path.getNumChildren() != 1 || !isBoundBefore(*path.getChild(0), scopeBeforeClause)) {
             continue;
         }
         if (flag == nullptr) {

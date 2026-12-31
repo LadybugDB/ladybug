@@ -35,7 +35,7 @@ void LogicalProjection::computeFactorizedSchema() {
             } else {
                 groupPos = SchemaUtils::getLeadingGroupPos(dependentGroupPos, *childSchema);
             }
-            schema->insertToGroupAndScopeMayRepeat(expression, groupPos);
+            schema->insertToGroupAndScopeMayRepeat(getOutput(expression), groupPos);
         }
     }
 }
@@ -58,7 +58,7 @@ void LogicalProjection::computeFlatSchema() {
             }
             schema->insertToScopeMayRepeat(childExpr, 0);
         } else {
-            schema->insertToGroupAndScopeMayRepeat(expression, 0);
+            schema->insertToGroupAndScopeMayRepeat(getOutput(expression), 0);
         }
     }
 }
