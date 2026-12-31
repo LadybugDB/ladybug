@@ -7,6 +7,7 @@
 #include <optional>
 #include <unordered_set>
 
+#include "binder/binder.h"
 #include "binder/expression/expression_util.h"
 #include "binder/expression/lambda_expression.h"
 #include "binder/expression/literal_expression.h"
@@ -944,9 +945,14 @@ bool FilterPushDownOptimizer::alwaysReplansKeyList(table_id_t tableID) const {
            PlannerKnobs::MAX_REPLAN_SHARE_OF_SCAN * estimateInListScanCost(numRows, 1);
 }
 
+static bool isCast(const Expression& expression) {
+    return expression.expressionType == ExpressionType::FUNCTION &&
+           expression.constCast<ScalarFunctionExpression>().isCast();
+}
+
 // A parameter, or a cast of one.
 static bool isParameter(const Expression& expression) {
-    if (expression.expressionType == ExpressionType::FUNCTION && expression.getNumChildren() > 0) {
+    if (isCast(expression)) {
         return isParameter(*expression.getChild(0));
     }
     return expression.expressionType == ExpressionType::PARAMETER;
@@ -957,7 +963,7 @@ static bool isParameter(const Expression& expression) {
 static void markParameterBakedIntoPlan(const Expression& keys) {
     if (keys.expressionType == ExpressionType::PARAMETER) {
         keys.constCast<ParameterExpression>().markBakedIntoPlan();
-    } else if (keys.expressionType == ExpressionType::FUNCTION && keys.getNumChildren() > 0) {
+    } else if (isCast(keys)) {
         markParameterBakedIntoPlan(*keys.getChild(0));
     }
 }
@@ -1139,28 +1145,101 @@ static bool isListContains(const Expression& expression) {
     return name == function::ListContainsFunction::name || name == function::ListHasFunction::name;
 }
 
-// Pops `n.property IN <constant list>` for which canUseIndex(property, list) holds and returns the
-// list as index keys of the property's type.
+static void collectOrOperands(const std::shared_ptr<Expression>& expression,
+    expression_vector& operands) {
+    if (expression->expressionType != ExpressionType::OR) {
+        operands.push_back(expression);
+        return;
+    }
+    for (auto& child : expression->getChildren()) {
+        collectOrOperands(child, operands);
+    }
+}
+
+struct KeyListComparison {
+    std::shared_ptr<Expression> property;
+    // The keys as the query gives them, and as index keys of the property's type.
+    std::shared_ptr<Expression> list;
+    std::shared_ptr<Expression> keys;
+};
+
+static std::optional<KeyListComparison> getInListComparison(const Expression& predicate,
+    const Expression& nodeID) {
+    if (!isListContains(predicate)) {
+        return std::nullopt;
+    }
+    auto list = predicate.getChild(0);
+    auto element = IndexKeyUtil::stripWideningCasts(predicate.getChild(1));
+    if (!isNodeProperty(*element, nodeID) || !isConstantExpression(list) ||
+        list->getDataType().getLogicalTypeID() != LogicalTypeID::LIST) {
+        return std::nullopt;
+    }
+    auto keys = IndexKeyUtil::castToKeyListType(list, element->getDataType());
+    if (keys == nullptr) {
+        return std::nullopt;
+    }
+    return KeyListComparison{element, list, keys};
+}
+
+// `n.pk = c1 OR n.pk = c2 OR ...` on the table's primary key as the key list [c1, c2, ...]. A
+// NULL constant matches no row, as a NULL key does.
+static std::optional<KeyListComparison> getEqualityDisjunction(
+    const std::shared_ptr<Expression>& predicate, const Expression& nodeID, table_id_t tableID,
+    main::ClientContext* context) {
+    if (predicate->expressionType != ExpressionType::OR) {
+        return std::nullopt;
+    }
+    expression_vector operands;
+    collectOrOperands(predicate, operands);
+    std::shared_ptr<Expression> property;
+    expression_vector keys;
+    for (auto& operand : operands) {
+        if (operand->expressionType != ExpressionType::EQUALS) {
+            return std::nullopt;
+        }
+        auto lhs = IndexKeyUtil::stripWideningCasts(operand->getChild(0));
+        auto rhs = operand->getChild(1);
+        if (!isNodeProperty(*lhs, nodeID)) {
+            lhs = IndexKeyUtil::stripWideningCasts(operand->getChild(1));
+            rhs = operand->getChild(0);
+        }
+        if (!isNodeProperty(*lhs, nodeID) ||
+            !lhs->constCast<PropertyExpression>().isPrimaryKey(tableID) ||
+            !isConstantExpression(rhs) || (property != nullptr && !(*lhs == *property))) {
+            return std::nullopt;
+        }
+        auto key = IndexKeyUtil::castToKeyType(rhs, lhs->getDataType());
+        if (key == nullptr) {
+            return std::nullopt;
+        }
+        property = lhs;
+        keys.push_back(std::move(key));
+    }
+    auto binder = Binder(context);
+    auto list = binder.getExpressionBinder()->bindScalarFunctionExpression(keys,
+        function::ListCreationFunction::name);
+    return KeyListComparison{property, list, list};
+}
+
+// Pops `n.property IN <constant list>`, or an OR of equalities between the primary key and
+// constants, for which canUseIndex(property, list) holds and returns the list as index keys of the
+// property's type.
 static std::shared_ptr<Expression> popInListComparison(PredicateSet& predicateSet,
-    const Expression& nodeID,
+    const Expression& nodeID, table_id_t tableID, main::ClientContext* context,
     const std::function<bool(const PropertyExpression&, const Expression&)>& canUseIndex) {
     auto& predicates = predicateSet.nonEqualityPredicates;
     for (auto i = 0u; i < predicates.size(); ++i) {
-        if (!isListContains(*predicates[i])) {
-            continue;
+        auto comparison = getInListComparison(*predicates[i], nodeID);
+        if (!comparison.has_value()) {
+            comparison = getEqualityDisjunction(predicates[i], nodeID, tableID, context);
         }
-        auto list = predicates[i]->getChild(0);
-        auto element = IndexKeyUtil::stripWideningCasts(predicates[i]->getChild(1));
-        if (!isNodeProperty(*element, nodeID) || !isConstantExpression(list) ||
-            list->getDataType().getLogicalTypeID() != LogicalTypeID::LIST) {
-            continue;
-        }
-        auto keys = IndexKeyUtil::castToKeyListType(list, element->getDataType());
-        if (keys == nullptr || !canUseIndex(element->constCast<PropertyExpression>(), *list)) {
+        if (!comparison.has_value() ||
+            !canUseIndex(comparison->property->constCast<PropertyExpression>(),
+                *comparison->list)) {
             continue;
         }
         predicates.erase(predicates.begin() + i);
-        return keys;
+        return comparison->keys;
     }
     return nullptr;
 }
@@ -1222,7 +1301,7 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
             const auto isHashIndex =
                 pkIndex == nullptr || pkIndex->getIndexInfo().indexType !=
                                           storage::ArtPrimaryKeyIndex::getIndexType().typeName;
-            primaryKeyList = popInListComparison(predicateSet, *nodeID,
+            primaryKeyList = popInListComparison(predicateSet, *nodeID, tableIDs[0], context,
                 [&](const PropertyExpression& property, const Expression& list) {
                     if (!property.isPrimaryKey(tableIDs[0])) {
                         return false;

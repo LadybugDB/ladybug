@@ -11,6 +11,7 @@
 #include "common/exception/runtime.h"
 #include "common/type_utils.h"
 #include "common/types/value/nested.h"
+#include "function/list/vector_list_functions.h"
 #include "function/struct/vector_struct_functions.h"
 #include <format>
 
@@ -506,6 +507,9 @@ Value ExpressionUtil::evaluateAsLiteralValue(const Expression& expr) {
 uint64_t ExpressionUtil::getNumKeys(const Expression& keys) {
     if (keys.expressionType == ExpressionType::FUNCTION) {
         const auto& function = keys.constCast<ScalarFunctionExpression>();
+        if (function.getFunction().name == function::ListCreationFunction::name) {
+            return function.getNumChildren();
+        }
         return function.isCast() ? getNumKeys(*function.getChild(0)) : 1;
     }
     if (keys.expressionType != ExpressionType::LITERAL &&

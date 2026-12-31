@@ -4505,6 +4505,92 @@ TEST_F(OptimizerTest, InListIndexScanTest) {
         "Filter()S(d)");
 }
 
+TEST_F(OptimizerTest, OrOfEqualitiesIndexScan) {
+    auto plan = [&](const std::string& predicate) {
+        return getEncodedPlan("MATCH (a:person) WHERE " + predicate + " RETURN a.fName;");
+    };
+    ASSERT_EQ(plan("a.ID = 0 OR a.ID = 2"), "IndexScan(a)");
+    ASSERT_EQ(plan("a.ID = 0 OR 2 = a.ID OR a.ID = 3"), "IndexScan(a)");
+    ASSERT_EQ(plan("(a.ID = 0 OR a.ID = 2) AND a.age > 30"), "Filter()IndexScan(a)");
+    // Another property, a non-constant or a non-equality operand: no single key list.
+    ASSERT_EQ(plan("a.ID = 0 OR a.age = 35"), "Filter()S(a)");
+    ASSERT_EQ(plan("a.ID = 0 OR a.ID = a.age"), "Filter()S(a)");
+    ASSERT_EQ(plan("a.ID = 0 OR a.ID > 5"), "Filter()S(a)");
+    ASSERT_EQ(plan("NOT (a.ID = 0 OR a.ID = 2)"), "Filter()S(a)");
+    // As for IN, not through a secondary ART index (#1318).
+    ASSERT_TRUE(
+        conn->query("CREATE ART INDEX person_fname FOR (a:person) ON (a.fName);")->isSuccess());
+    ASSERT_EQ(plan("a.fName = 'Alice' OR a.fName = 'Bob'"), "Filter()S(a)");
+    // The filter is pushed through the projection of the key.
+    ASSERT_EQ(getEncodedPlan("MATCH (a:person) WITH a.ID AS k WHERE k = 0 OR k = 2 RETURN k;"),
+        "IndexScan(a)");
+    // The binder casts the constants to these key types.
+    for (const auto& [type, predicate] : std::vector<std::pair<std::string, std::string>>{
+             {"SERIAL", "k.id = 1 OR k.id = 3"}, {"STRING", "k.id = 'a' OR k.id = 'b'"},
+             {"UUID", "k.id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' OR "
+                      "k.id = UUID('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12')"},
+             {"INT8", "k.id = 1 OR k.id = 300"}}) {
+        ASSERT_TRUE(
+            conn->query(std::format("CREATE NODE TABLE or_{0}(id {0}, PRIMARY KEY(id));", type))
+                ->isSuccess());
+        const auto query = std::format("MATCH (k:or_{}) WHERE {} RETURN k.id;", type, predicate);
+        EXPECT_EQ(getEncodedPlan(query), "IndexScan(k)") << query;
+    }
+
+    auto prepared = conn->prepare("MATCH (a:person) WHERE a.ID = $x OR a.ID = $y RETURN count(*);");
+    auto count = [&](common::Value x, common::Value y) {
+        std::unordered_map<std::string, std::unique_ptr<common::Value>> params;
+        params["x"] = std::make_unique<common::Value>(std::move(x));
+        params["y"] = std::make_unique<common::Value>(std::move(y));
+        auto result = conn->executeWithParams(prepared.get(), std::move(params));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return result->getNext()->getValue(0)->getValue<int64_t>();
+    };
+    ASSERT_EQ(count(common::Value(int64_t{0}), common::Value(int64_t{2})), 2);
+    // The number of keys doesn't depend on the parameters, so one plan serves every execution.
+    auto* cached = conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+        prepared->getName());
+    EXPECT_EQ(planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan), "IndexScan(a)");
+    EXPECT_FALSE(cached->hasBakedParameters);
+    ASSERT_EQ(count(common::Value(int64_t{3}), common::Value(int64_t{3})), 1);
+    ASSERT_EQ(count(common::Value(int64_t{5}),
+                  common::Value::createNullValue(common::LogicalType::INT64())),
+        1);
+    ASSERT_EQ(count(common::Value(int64_t{1000}), common::Value(int64_t{7})), 1);
+
+    // Parameters wider than the key are converted when the lookup runs; one outside the key's
+    // range matches nothing.
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE narrow_or(id INT32, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("UNWIND range(1, 5) AS i CREATE (:narrow_or {id: i});")->isSuccess());
+    prepared = conn->prepare("MATCH (a:narrow_or) WHERE a.id = $x OR a.id = $y RETURN count(*);");
+    ASSERT_EQ(count(common::Value(int64_t{2}), common::Value(int64_t{4})), 2);
+    cached = conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+        prepared->getName());
+    EXPECT_EQ(planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan), "IndexScan(a)");
+    ASSERT_EQ(count(common::Value(int64_t{2}), common::Value(int64_t{5000000000})), 1);
+}
+
+TEST_F(OptimizerTest, IndexScanCostGuardOrOfEqualities) {
+    ASSERT_TRUE(conn->query("CALL threads=4;")->isSuccess());
+    ASSERT_TRUE(conn->query("CALL enable_default_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE artpk(id INT64, v INT64, PRIMARY KEY(id));")->isSuccess());
+    ASSERT_TRUE(conn->query("COPY artpk FROM (UNWIND range(0, 99999) AS i RETURN i, i % 10);")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE ART INDEX artpk_id FOR (a:artpk) ON (a.id);")->isSuccess());
+    auto plan = [&](int64_t numTerms) {
+        std::string predicate = "a.id = 1";
+        for (int64_t i = 2; i <= numTerms; ++i) {
+            predicate += std::format(" OR a.id = {}", i);
+        }
+        return getEncodedPlan("MATCH (a:artpk) WHERE " + predicate + " RETURN a.v;");
+    };
+    // The terms are costed as the keys of an IN list.
+    ASSERT_EQ(plan(20), "IndexScan(a)");
+    ASSERT_EQ(plan(800), "Filter()S(a)");
+}
+
 TEST_F(OptimizerTest, InListIndexScanFollowsDroppedIndexes) {
     ASSERT_TRUE(conn->query("CREATE NODE TABLE indexed_in(id INT64, u INT64, PRIMARY KEY(id));")
                     ->isSuccess());
@@ -4528,6 +4614,30 @@ TEST_F(OptimizerTest, InListIndexScanFollowsDroppedIndexes) {
     ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
     ASSERT_TRUE(conn->query("DROP INDEX indexed_in._PK;")->isSuccess());
     ASSERT_EQ(execute(*preparedByKey), "Filter()S(n)");
+}
+
+TEST_F(OptimizerTest, OrOfEqualitiesIndexScanFollowsDroppedIndexes) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE indexed_or(id INT64, u INT64, PRIMARY KEY(id));")
+                    ->isSuccess());
+    ASSERT_TRUE(
+        conn->query("UNWIND range(1, 10) AS i CREATE (:indexed_or {id: i, u: i});")->isSuccess());
+    auto prepared = conn->prepare("MATCH (n:indexed_or) WHERE n.id = $x OR n.id = $y RETURN n.u;");
+    // Executes the statement and returns the plan it ran with.
+    auto execute = [&]() {
+        auto result = conn->execute(prepared.get(), std::make_pair(std::string("x"), int64_t{2}),
+            std::make_pair(std::string("y"), int64_t{3}));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        EXPECT_EQ(result->getNumTuples(), 2u);
+        auto* cached =
+            conn->getClientContext()->getCachedPreparedStatementManager().getCachedStatement(
+                prepared->getName());
+        return planner::LogicalPlanUtil::encodeJoin(*cached->logicalPlan);
+    };
+    ASSERT_EQ(execute(), "IndexScan(n)");
+    // The cached plan isn't baked, so only the dropped index makes the next execution re-plan.
+    ASSERT_TRUE(conn->query("CALL enable_in_memory_hash_index=false;")->isSuccess());
+    ASSERT_TRUE(conn->query("DROP INDEX indexed_or._PK;")->isSuccess());
+    ASSERT_EQ(execute(), "Filter()S(n)");
 }
 
 TEST_F(OptimizerTest, PostLimitLateMaterializationSingleLabel) {

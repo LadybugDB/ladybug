@@ -86,6 +86,118 @@
 2
 4
 
+-CASE OrOfEqualities
+-STATEMENT CREATE NODE TABLE Q (ID INT64, u INT64, v INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 20) AS i CREATE (:Q {ID: i, u: i % 4, v: i % 5});
+---- ok
+-STATEMENT MATCH (q:Q) WHERE q.ID = 5 OR q.ID = 2 OR 9 = q.ID OR q.ID = 2 RETURN q.ID ORDER BY q.ID;
+---- 3
+2
+5
+9
+-STATEMENT MATCH (q:Q) WHERE q.ID = 3 OR q.ID = NULL OR q.ID = 300 RETURN q.ID;
+---- 1
+3
+-STATEMENT MATCH (q:Q) WHERE q.ID = NULL OR q.ID = NULL RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH (q:Q) WHERE (q.ID = 1 OR q.ID = 2) AND q.v = 2 RETURN q.ID;
+---- 1
+2
+-STATEMENT MATCH (q:Q) WHERE (q.ID = 1 OR q.ID = 2) AND (q.ID = 2 OR q.ID = 3) RETURN q.ID;
+---- 1
+2
+-STATEMENT MATCH (q:Q) WHERE q.ID = 1 OR q.u = 3 RETURN q.ID ORDER BY q.ID;
+---- 6
+1
+3
+7
+11
+15
+19
+-STATEMENT MATCH (q:Q) WHERE NOT (q.ID = 1 OR q.ID = 2) RETURN count(*);
+---- 1
+18
+-STATEMENT MATCH (q:Q) WHERE NOT (q.ID = 1 OR q.ID = NULL) RETURN count(*);
+---- 1
+0
+-STATEMENT MATCH (a:Q), (b:Q) WHERE (a.ID = 1 OR a.ID = 2) AND (b.ID = 2 OR b.ID = 30) RETURN a.ID, b.ID ORDER BY a.ID;
+---- 2
+1|2
+2|2
+-STATEMENT OPTIONAL MATCH (q:Q) WHERE q.ID = 100 OR q.ID = 200 RETURN q.ID;
+---- 1
+
+-STATEMENT MATCH (q:Q) WHERE q.ID = 4 OR q.ID = 6 SET q.v = 100 RETURN q.ID, q.v ORDER BY q.ID;
+---- 2
+4|100
+6|100
+-STATEMENT MATCH (q:Q) WHERE q.ID = 4 OR q.ID = 6 OR q.ID = 8 DELETE q;
+---- ok
+-STATEMENT MATCH (q:Q) WHERE q.ID = 4 OR q.ID = 5 OR q.ID = 6 RETURN q.ID;
+---- 1
+5
+-LOG NarrowKeys
+-STATEMENT CREATE NODE TABLE N (ID INT32, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 5) AS i CREATE (:N {ID: i});
+---- ok
+-STATEMENT MATCH (n:N) WHERE n.ID = 2 OR n.ID = 5000000000 OR n.ID = 4 RETURN n.ID ORDER BY n.ID;
+---- 2
+2
+4
+-LOG SerialKeys
+-STATEMENT CREATE NODE TABLE S (ID SERIAL, name STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT UNWIND range(1, 5) AS i CREATE (:S {name: 'n' + cast(i AS STRING)});
+---- ok
+-STATEMENT MATCH (s:S) WHERE s.ID = 1 OR s.ID = 3 OR s.ID = 30 RETURN s.name ORDER BY s.name;
+---- 2
+n2
+n4
+-LOG StringKeys
+-STATEMENT CREATE NODE TABLE T (ID STRING, PRIMARY KEY(ID));
+---- ok
+-STATEMENT CREATE (:T {ID: 'a'}), (:T {ID: 'b'}), (:T {ID: 'c'});
+---- ok
+-STATEMENT MATCH (t:T) WHERE t.ID = 'c' OR t.ID = 'a' OR t.ID = 'z' RETURN t.ID ORDER BY t.ID;
+---- 2
+a
+c
+-LOG UncommittedRows
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:Q {ID: 50, u: 0, v: 0});
+---- ok
+-STATEMENT MATCH (q:Q) WHERE q.ID = 50 OR q.ID = 1 RETURN q.ID ORDER BY q.ID;
+---- 2
+1
+50
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (q:Q) WHERE q.ID = 50 OR q.ID = 1 RETURN q.ID;
+---- 1
+1
+
+-CASE OrOfEqualitiesArtPrimaryKeyAfterCheckpoint
+-SKIP_IN_MEM
+-STATEMENT CALL enable_default_hash_index=false;
+---- ok
+-STATEMENT CREATE NODE TABLE D (ID INT64, g INT64, PRIMARY KEY(ID));
+---- ok
+-STATEMENT COPY D FROM (UNWIND range(1, 1000) AS i RETURN i, i % 10);
+---- ok
+-STATEMENT CREATE ART INDEX d_pk FOR (d:D) ON (d.ID);
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-RELOADDB
+-STATEMENT MATCH (d:D) WHERE d.ID = 3 OR d.ID = 999 OR d.ID = 2000 RETURN d.ID, d.g ORDER BY d.ID;
+---- 2
+3|3
+999|9
+
 -CASE FloatingPointKeysReturnTheScanResults
 -STATEMENT CALL enable_default_hash_index=false;
 ---- ok
