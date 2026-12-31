@@ -37,6 +37,52 @@ struct MinMaxFunction {
     }
 
     template<class OP>
+    static void updateStates(uint8_t* const* states, uint32_t stateOffset,
+        common::ValueVector* input, const common::SelectionVector* /*selVector*/,
+        uint64_t /*multiplicity*/, common::InMemOverflowBuffer* overflowBuffer) {
+        const auto* data = reinterpret_cast<const T*>(input->getData());
+        const auto& selVector = input->state->getSelVector();
+        const auto selSize = selVector.getSelSize();
+        auto updateOne = [&](uint32_t pos) {
+            auto* state = reinterpret_cast<MinMaxState*>(states[pos] + stateOffset);
+            const T& val = data[pos];
+            if (state->isNull) {
+                state->setVal(val, overflowBuffer);
+                state->isNull = false;
+            } else {
+                uint8_t compare_result = 0;
+                OP::template operation<T, T>(val, state->val, compare_result,
+                    nullptr /* leftVector */, nullptr /* rightVector */);
+                if (compare_result) {
+                    state->setVal(val, overflowBuffer);
+                }
+            }
+        };
+        if (input->hasNoNullsGuarantee()) {
+            if (selVector.isUnfiltered()) {
+                for (common::sel_t i = 0; i < selSize; ++i) {
+                    updateOne(i);
+                }
+            } else {
+                const auto& selected = selVector.getSelectedPositions();
+                for (common::sel_t i = 0; i < selSize; ++i) {
+                    updateOne(selected[i]);
+                }
+            }
+        } else {
+            input->forEachNonNull(updateOne);
+        }
+    }
+
+    template<class OP>
+    static void combineStates(uint8_t* const* dstStates, uint8_t* const* srcStates,
+        uint64_t numTuples, uint32_t stateOffset, common::InMemOverflowBuffer* overflowBuffer) {
+        for (uint64_t i = 0; i < numTuples; ++i) {
+            combine<OP>(dstStates[i] + stateOffset, srcStates[i] + stateOffset, overflowBuffer);
+        }
+    }
+
+    template<class OP>
     static void updateSingleValue(MinMaxState* state, common::ValueVector* input, uint32_t pos,
         common::InMemOverflowBuffer* overflowBuffer) {
         T val = input->getValue<T>(pos);

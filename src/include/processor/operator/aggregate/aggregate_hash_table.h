@@ -270,9 +270,12 @@ protected:
     std::unique_ptr<uint64_t[]> noMatchIdxes;
     std::unique_ptr<uint64_t[]> entryIdxesToInitialize;
     std::unique_ptr<HashSlot*[]> hashSlotsToUpdateAggState;
+    std::unique_ptr<uint8_t*[]> entriesToUpdateAggState;
+    std::unique_ptr<uint8_t*[]> srcEntriesToMerge;
 
     std::vector<common::LogicalType> payloadTypes;
     std::vector<function::AggregateFunction> aggregateFunctions;
+    bool hasNonDistinctAgg = false;
 
     //! special handling of distinct aggregate
     std::vector<std::unique_ptr<AggregateHashTable>> distinctHashTables;

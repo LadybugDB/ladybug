@@ -19,6 +19,29 @@ struct CountFunction : public BaseCountFunction {
         addToCount(state_, multiplicity);
     }
 
+    static void updateStates(uint8_t* const* states, uint32_t stateOffset,
+        common::ValueVector* input, const common::SelectionVector* /*selVector*/,
+        uint64_t multiplicity, common::InMemOverflowBuffer* /*overflowBuffer*/) {
+        DASSERT(input != nullptr);
+        const auto& selVector = input->state->getSelVector();
+        const auto selSize = selVector.getSelSize();
+        if (input->hasNoNullsGuarantee()) {
+            if (selVector.isUnfiltered()) {
+                for (common::sel_t i = 0; i < selSize; ++i) {
+                    addToCount(states[i] + stateOffset, multiplicity);
+                }
+            } else {
+                const auto& selected = selVector.getSelectedPositions();
+                for (common::sel_t i = 0; i < selSize; ++i) {
+                    addToCount(states[selected[i]] + stateOffset, multiplicity);
+                }
+            }
+        } else {
+            input->forEachNonNull(
+                [&](auto pos) { addToCount(states[pos] + stateOffset, multiplicity); });
+        }
+    }
+
     static void paramRewriteFunc(binder::expression_vector& arguments);
 
     static function_set getFunctionSet();

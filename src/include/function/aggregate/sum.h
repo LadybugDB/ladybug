@@ -36,10 +36,56 @@ struct SumFunction {
         updateSingleValue(state, input, pos, multiplicity);
     }
 
+    static void updateStates(uint8_t* const* states, uint32_t stateOffset,
+        common::ValueVector* input, const common::SelectionVector* /*selVector*/,
+        uint64_t multiplicity, common::InMemOverflowBuffer* /*overflowBuffer*/) {
+        const auto* data = reinterpret_cast<const INPUT_TYPE*>(input->getData());
+        const auto& selVector = input->state->getSelVector();
+        const auto selSize = selVector.getSelSize();
+        auto updateOne = [&](uint32_t pos) {
+            auto* state = reinterpret_cast<SumState<RESULT_TYPE>*>(states[pos] + stateOffset);
+            const INPUT_TYPE val = data[pos];
+            if (state->isNull) {
+                state->sum = val;
+                state->isNull = false;
+            } else {
+                Add::operation(state->sum, val, state->sum);
+            }
+        };
+        if (multiplicity == 1) {
+            if (input->hasNoNullsGuarantee()) {
+                if (selVector.isUnfiltered()) {
+                    for (common::sel_t i = 0; i < selSize; ++i) {
+                        updateOne(i);
+                    }
+                } else {
+                    const auto& selected = selVector.getSelectedPositions();
+                    for (common::sel_t i = 0; i < selSize; ++i) {
+                        updateOne(selected[i]);
+                    }
+                }
+            } else {
+                input->forEachNonNull(updateOne);
+            }
+        } else {
+            input->forEachNonNull([&](auto pos) {
+                auto* state = reinterpret_cast<SumState<RESULT_TYPE>*>(states[pos] + stateOffset);
+                updateSingleValue(state, input, pos, multiplicity);
+            });
+        }
+    }
+
+    static void combineStates(uint8_t* const* dstStates, uint8_t* const* srcStates,
+        uint64_t numTuples, uint32_t stateOffset, common::InMemOverflowBuffer* overflowBuffer) {
+        for (uint64_t i = 0; i < numTuples; ++i) {
+            combine(dstStates[i] + stateOffset, srcStates[i] + stateOffset, overflowBuffer);
+        }
+    }
+
     static void updateSingleValue(SumState<RESULT_TYPE>* state, common::ValueVector* input,
         uint32_t pos, uint64_t multiplicity) {
         INPUT_TYPE val = input->getValue<INPUT_TYPE>(pos);
-        for (auto j = 0u; j < multiplicity; ++j) {
+        for (uint64_t j = 0; j < multiplicity; ++j) {
             if (state->isNull) {
                 state->sum = val;
                 state->isNull = false;

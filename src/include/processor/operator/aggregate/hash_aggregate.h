@@ -3,6 +3,7 @@
 #include <sys/types.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -48,20 +49,75 @@ public:
         std::vector<common::LogicalType> payloadTypes);
 
     void appendTuples(const FactorizedTable& factorizedTable, ft_col_offset_t hashOffset) override {
-        auto numBytesPerTuple = factorizedTable.getTableSchema()->getNumBytesPerTuple();
-        for (ft_tuple_idx_t tupleIdx = 0; tupleIdx < factorizedTable.getNumTuples(); tupleIdx++) {
-            auto tuple = factorizedTable.getTuple(tupleIdx);
-            // Tuples are packed without alignment padding; use memcpy for the hash load.
+        const auto numTuples = factorizedTable.getNumTuples();
+        if (numTuples == 0) {
+            return;
+        }
+        const auto numBytesPerTuple = factorizedTable.getTableSchema()->getNumBytesPerTuple();
+        const auto numPartitions = globalPartitions.size();
+        if (numPartitions == 1 || shiftForPartitioning >= 64) {
+            if (numTuples <= 32) {
+                for (ft_tuple_idx_t tupleIdx = 0; tupleIdx < numTuples; tupleIdx++) {
+                    auto* tuple = factorizedTable.getTuple(tupleIdx);
+                    globalPartitions[0].queue->appendTuple(std::span(tuple, numBytesPerTuple));
+                }
+                return;
+            }
+            std::vector<const uint8_t*> tuples;
+            tuples.reserve(numTuples);
+            for (ft_tuple_idx_t tupleIdx = 0; tupleIdx < numTuples; tupleIdx++) {
+                tuples.push_back(factorizedTable.getTuple(tupleIdx));
+            }
+            globalPartitions[0].queue->appendTuples(tuples, numBytesPerTuple);
+            return;
+        }
+        const bool isPow2 = (numPartitions & (numPartitions - 1)) == 0;
+        const size_t mask = numPartitions - 1;
+        // Avoid heap allocations for tiny flushes (e.g. low-cardinality queries on many cores).
+        if (numTuples <= numPartitions * 2) {
+            for (ft_tuple_idx_t tupleIdx = 0; tupleIdx < numTuples; tupleIdx++) {
+                auto* tuple = factorizedTable.getTuple(tupleIdx);
+                common::hash_t hash;
+                memcpy(&hash, tuple + hashOffset, sizeof(common::hash_t));
+                const auto shifted = hash >> shiftForPartitioning;
+                const auto partitionIdx = isPow2 ? (shifted & mask) : (shifted % numPartitions);
+                globalPartitions[partitionIdx].queue->appendTuple(
+                    std::span(tuple, numBytesPerTuple));
+            }
+            return;
+        }
+        // Counting-sort scatter into a single contiguous buffer (O(1) allocations regardless of
+        // numPartitions) so each partition queue is flushed in one batch.
+        DASSERT(numTuples <= std::numeric_limits<uint32_t>::max());
+        std::vector<uint32_t> counts(numPartitions, 0);
+        std::vector<uint32_t> partIdx(numTuples);
+        for (ft_tuple_idx_t tupleIdx = 0; tupleIdx < numTuples; tupleIdx++) {
+            const auto* tuple = factorizedTable.getTuple(tupleIdx);
             common::hash_t hash;
             memcpy(&hash, tuple + hashOffset, sizeof(common::hash_t));
-            // shiftForPartitioning is 64 when there is a single partition
-            // (64 - bit_width(0)); shifting a 64-bit value by 64 is UB, and the
-            // partition index is trivially 0 in that case.
-            const auto partitionIdx = shiftForPartitioning >= 64 ?
-                                          0 :
-                                          (hash >> shiftForPartitioning) % globalPartitions.size();
-            auto& partition = globalPartitions[partitionIdx];
-            partition.queue->appendTuple(std::span(tuple, numBytesPerTuple));
+            const auto shifted = hash >> shiftForPartitioning;
+            const auto p =
+                static_cast<uint32_t>(isPow2 ? (shifted & mask) : (shifted % numPartitions));
+            partIdx[tupleIdx] = p;
+            counts[p]++;
+        }
+        std::vector<uint32_t> offsets(numPartitions);
+        uint32_t running = 0;
+        for (size_t p = 0; p < numPartitions; ++p) {
+            offsets[p] = running;
+            running += counts[p];
+        }
+        std::vector<uint32_t> writePos = offsets;
+        std::vector<const uint8_t*> scattered(numTuples);
+        for (ft_tuple_idx_t tupleIdx = 0; tupleIdx < numTuples; tupleIdx++) {
+            scattered[writePos[partIdx[tupleIdx]]++] = factorizedTable.getTuple(tupleIdx);
+        }
+        for (size_t p = 0; p < numPartitions; ++p) {
+            if (counts[p] > 0) {
+                globalPartitions[p].queue->appendTuples(
+                    std::span<const uint8_t* const>(scattered.data() + offsets[p], counts[p]),
+                    numBytesPerTuple);
+            }
         }
     }
 

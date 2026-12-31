@@ -22,6 +22,8 @@ static void getMinMaxFunction(std::string name, function_set& set) {
                         MinMaxFunction<T>::template updatePos<FUNC>,
                         MinMaxFunction<T>::template combine<FUNC>, MinMaxFunction<T>::finalize,
                         isDistinct);
+                    func->updateStatesFunc = MinMaxFunction<T>::template updateStates<FUNC>;
+                    func->combineStatesFunc = MinMaxFunction<T>::template combineStates<FUNC>;
                 },
                 [](auto) { UNREACHABLE_CODE; });
             set.push_back(std::move(func));

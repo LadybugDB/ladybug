@@ -33,6 +33,17 @@ using aggr_update_pos_function_t = std::function<void(uint8_t* state, common::Va
 using aggr_combine_function_t = std::function<void(uint8_t* state, uint8_t* otherState,
     common::InMemOverflowBuffer* overflowBuffer)>;
 using aggr_finalize_function_t = std::function<void(uint8_t* state)>;
+// Batch update kernel for grouped aggregation.
+// Contract: when `input != nullptr`, kernels read active positions from
+// `input->state->getSelVector()` (and `selVector`, if non-null, must match it).
+// When `input == nullptr` (e.g. COUNT(*)), `selVector` must be non-null and supplies the active
+// positions.
+using aggr_update_states_function_t = void (*)(uint8_t* const* states, uint32_t stateOffset,
+    common::ValueVector* input, const common::SelectionVector* selVector, uint64_t multiplicity,
+    common::InMemOverflowBuffer* overflowBuffer);
+using aggr_combine_states_function_t = void (*)(uint8_t* const* dstStates,
+    uint8_t* const* srcStates, uint64_t numTuples, uint32_t stateOffset,
+    common::InMemOverflowBuffer* overflowBuffer);
 
 struct AggregateFunction final : public ScalarOrAggregateFunction {
     bool isDistinct;
@@ -42,6 +53,8 @@ struct AggregateFunction final : public ScalarOrAggregateFunction {
     aggr_update_pos_function_t updatePosFunc;
     aggr_combine_function_t combineFunc;
     aggr_finalize_function_t finalizeFunc;
+    aggr_update_states_function_t updateStatesFunc = nullptr;
+    aggr_combine_states_function_t combineStatesFunc = nullptr;
     std::unique_ptr<AggregateState> initialNullAggregateState;
     // Rewrite aggregate on NODE/REL, e.g. COUNT(a) -> COUNT(a._id)
     param_rewrite_function_t paramRewriteFunc;
@@ -88,6 +101,40 @@ struct AggregateFunction final : public ScalarOrAggregateFunction {
         return combineFunc(state, otherState, overflowBuffer);
     }
 
+    void updateStates(uint8_t* const* states, uint32_t stateOffset, common::ValueVector* input,
+        const common::SelectionVector* selVector, uint64_t multiplicity,
+        common::InMemOverflowBuffer* overflowBuffer) const {
+        DASSERT(input == nullptr ?
+                    selVector != nullptr :
+                    (selVector == nullptr || selVector == &input->state->getSelVector()));
+        if (updateStatesFunc != nullptr) {
+            updateStatesFunc(states, stateOffset, input, selVector, multiplicity, overflowBuffer);
+            return;
+        }
+        if (input == nullptr) {
+            DASSERT(selVector != nullptr);
+            selVector->forEach([&](auto pos) {
+                updatePosFunc(states[pos] + stateOffset, nullptr, multiplicity, 0 /* dummy pos */,
+                    overflowBuffer);
+            });
+        } else {
+            input->forEachNonNull([&](auto pos) {
+                updatePosFunc(states[pos] + stateOffset, input, multiplicity, pos, overflowBuffer);
+            });
+        }
+    }
+
+    void combineStates(uint8_t* const* dstStates, uint8_t* const* srcStates, uint64_t numTuples,
+        uint32_t stateOffset, common::InMemOverflowBuffer* overflowBuffer) const {
+        if (combineStatesFunc != nullptr) {
+            combineStatesFunc(dstStates, srcStates, numTuples, stateOffset, overflowBuffer);
+            return;
+        }
+        for (uint64_t i = 0; i < numTuples; ++i) {
+            combineFunc(dstStates[i] + stateOffset, srcStates[i] + stateOffset, overflowBuffer);
+        }
+    }
+
     void finalizeState(uint8_t* state) const { return finalizeFunc(state); }
 
     bool isFunctionDistinct() const { return isDistinct; }
@@ -101,10 +148,17 @@ struct AggregateFunctionUtils {
     static std::unique_ptr<AggregateFunction> getAggFunc(std::string name,
         common::LogicalTypeID inputType, common::LogicalTypeID resultType, bool isDistinct,
         param_rewrite_function_t paramRewriteFunc = nullptr) {
-        return std::make_unique<AggregateFunction>(std::move(name),
+        auto func = std::make_unique<AggregateFunction>(std::move(name),
             std::vector<common::LogicalTypeID>{inputType}, resultType, T::initialize, T::updateAll,
             T::updatePos, T::combine, T::finalize, isDistinct, nullptr /* bindFunc */,
             paramRewriteFunc);
+        if constexpr (requires { T::updateStates; }) {
+            func->updateStatesFunc = T::updateStates;
+        }
+        if constexpr (requires { T::combineStates; }) {
+            func->combineStatesFunc = T::combineStates;
+        }
+        return func;
     }
 
     template<template<typename, typename> class FunctionType>
