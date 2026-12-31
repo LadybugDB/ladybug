@@ -1272,6 +1272,34 @@ TEST_F(ApiTest, ParameterOnlyPredicateFilters) {
     ASSERT_EQ(boolResult->getNumTuples(), 0u);
 }
 
+// Regression test for issue #2057: binding a lambda copies its parsed body, which was not
+// implemented for parameters. Each statement runs with several values, so a value kept from an
+// earlier execution would fail too.
+TEST_F(ApiTest, ParameterInsideListLambda) {
+    const std::string lists = "UNWIND range(0, 4) AS i WITH [i, i + 1] AS xs WHERE ";
+    const std::vector<int64_t> values{0, 2, 9, 2};
+    const std::vector<std::pair<std::string, std::vector<std::string>>> cases{
+        {lists + "ANY(x IN xs WHERE x = $n) RETURN count(*)", {"1", "2", "0", "2"}},
+        {lists + "ALL(x IN xs WHERE x > $n) RETURN count(*)", {"4", "2", "0", "2"}},
+        {lists + "NONE(x IN xs WHERE x = $n) RETURN count(*)", {"4", "3", "5", "3"}},
+        {lists + "SINGLE(x IN xs WHERE x = $n) RETURN count(*)", {"1", "2", "0", "2"}},
+        {"RETURN list_filter([1, 2, 3], x -> x > $n)", {"[1,2,3]", "[3]", "[]", "[3]"}},
+        {"RETURN list_transform([1, 2, 3], x -> x + $n)",
+            {"[1,2,3]", "[3,4,5]", "[10,11,12]", "[3,4,5]"}}};
+    for (const auto& [query, expected] : cases) {
+        auto statement = conn->prepare(query);
+        ASSERT_TRUE(statement->isSuccess()) << query << ": " << statement->getErrorMessage();
+        for (auto i = 0u; i < values.size(); ++i) {
+            auto result =
+                conn->execute(statement.get(), std::make_pair(std::string("n"), values[i]));
+            ASSERT_TRUE(result->isSuccess()) << query << ": " << result->getErrorMessage();
+            ASSERT_EQ(std::vector<std::string>{expected[i]},
+                TestHelper::convertResultToString(*result))
+                << query << " with n = " << values[i];
+        }
+    }
+}
+
 // The same predicate placed after a WITH that projects only a constant. This gated a MATCH below
 // it and used to terminate the process rather than return rows.
 TEST_F(ApiTest, ParameterOnlyPredicateAfterConstantWith) {
