@@ -8436,6 +8436,50 @@ TEST_F(ReviewFixesTest, RecoverSecondaryArtIndexCreatedAfterLastCheckpoint) {
     EXPECT_FALSE(result->hasNext());
 }
 
+TEST_F(ReviewFixesTest, RecoverSecondaryArtIndexAfterSet) {
+    if (inMemMode) {
+        GTEST_SKIP();
+    }
+
+    for (const auto& statement : {
+             "CALL auto_checkpoint=false;",
+             "CALL force_checkpoint_on_close=false;",
+             "CREATE NODE TABLE art_set(id INT64 PRIMARY KEY, name STRING);",
+             "CREATE ART INDEX art_set_name_idx FOR (n:art_set) ON (n.name);",
+             "UNWIND range(1, 3) AS i CREATE (:art_set {id: i, name: 'old'});",
+             "CHECKPOINT;",
+             "MATCH (n:art_set {id: 1}) SET n.name = 'new';",
+             "MATCH (n:art_set {id: 2}) SET n.name = NULL;",
+             "BEGIN TRANSACTION;",
+             "CREATE (:art_set {id: 4, name: 'old'});",
+             "MATCH (n:art_set {id: 4}) SET n.name = 'new';",
+             "COMMIT;",
+         }) {
+        auto result = conn->query(statement);
+        ASSERT_TRUE(result->isSuccess()) << statement << ": " << result->getErrorMessage();
+    }
+
+    const auto idsWithName = [&](const std::string& name) {
+        const auto query = "MATCH (n:art_set) WHERE n.name = '" + name + "' RETURN n.id";
+        EXPECT_NE(conn->query("EXPLAIN " + query)->toString().find("Index: ART"),
+            std::string::npos);
+        auto result = conn->query(query + " ORDER BY n.id;");
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        std::vector<int64_t> ids;
+        while (result->hasNext()) {
+            ids.push_back(result->getNext()->getValue(0)->getValue<int64_t>());
+        }
+        return ids;
+    };
+    // The first reopen replays the WAL, the second reads the index a checkpoint wrote.
+    for (auto i = 0; i < 2; i++) {
+        createDBAndConn();
+        EXPECT_EQ(idsWithName("new"), (std::vector<int64_t>{1, 4}));
+        EXPECT_EQ(idsWithName("old"), (std::vector<int64_t>{3}));
+        ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    }
+}
+
 TEST_F(ReviewFixesTest, BulkArtIndexUsesBlockingCheckpointInsteadOfPhysicalWAL) {
     if (inMemMode) {
         GTEST_SKIP();

@@ -25,6 +25,7 @@ void WALReplayer::replayNodeUpdateRecord(const WALRecord& walRecord) const {
         *nodeIDVector, *updateRecord.ownedPropertyVector);
     DASSERT(transaction::Transaction::Get(clientContext) &&
             transaction::Transaction::Get(clientContext)->isRecovery());
+    table.initUpdateState(&clientContext, *updateState);
     table.update(transaction::Transaction::Get(clientContext), *updateState);
 }
 
