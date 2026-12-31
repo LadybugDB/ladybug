@@ -154,7 +154,7 @@ void NodeGroup::merge(Transaction*, std::unique_ptr<ChunkedNodeGroup> chunkedGro
 }
 
 void NodeGroup::initializeScanState(const Transaction* transaction, TableScanState& state) const {
-    const auto lock = chunkedGroups.lock();
+    const auto lock = chunkedGroups.sharedLock();
     initializeScanState(transaction, lock, state);
 }
 
@@ -179,6 +179,23 @@ static void initializeScanStateForChunkedGroup(const TableScanState& state,
 }
 
 void NodeGroup::initializeScanState(const Transaction*, const SharedMutexUniqLock& lock,
+    TableScanState& state) const {
+    auto& nodeGroupScanState = *state.nodeGroupScanState;
+    nodeGroupScanState.chunkedGroupIdx = 0;
+    nodeGroupScanState.numCheckpoints = numCheckpoints;
+    nodeGroupScanState.resetEarlyFilterBackoff();
+    ChunkedNodeGroup* firstChunkedGroup = chunkedGroups.getFirstGroup(lock);
+    // A concurrent rollback can clear a trailing group in place; scan() then reports it empty.
+    if (firstChunkedGroup == nullptr) {
+        return;
+    }
+    // A sub-node-group morsel may start after the first row of the group.
+    nodeGroupScanState.nextRowToScan =
+        std::max(firstChunkedGroup->getStartRowIdx(), state.scanStartRowInGroup);
+    initializeScanStateForChunkedGroup(state, firstChunkedGroup);
+}
+
+void NodeGroup::initializeScanState(const Transaction*, const SharedLock& lock,
     TableScanState& state) const {
     auto& nodeGroupScanState = *state.nodeGroupScanState;
     nodeGroupScanState.chunkedGroupIdx = 0;
@@ -227,8 +244,9 @@ void NodeGroup::refreshScanStateIfCheckpointed(const SharedLock& lock,
 }
 
 NodeGroupScanResult NodeGroup::scan(const Transaction* transaction, TableScanState& state) const {
-    // TODO(Guodong): Move the locked part of figuring out the chunked group to initScan.
-    const auto lock = chunkedGroups.lock();
+    // Use a shared lock so multiple worker threads scanning sub-node-group morsels of the same
+    // NodeGroup can read concurrently instead of serializing on chunkedGroups.
+    const auto lock = chunkedGroups.sharedLock();
     refreshScanStateIfCheckpointed(lock, state);
     auto& nodeGroupScanState = *state.nodeGroupScanState;
     if (nodeGroupScanState.chunkedGroupIdx >= chunkedGroups.getNumGroups(lock)) {
@@ -316,12 +334,12 @@ NodeGroupScanResult NodeGroup::scan(Transaction* transaction, TableScanState& st
     }
     NodeGroupScanResult scanResult;
     if (state.outputVectors.size() == 0) {
-        DASSERT(scanInternal(chunkedGroups.lock(), transaction, state, startOffsetInGroup,
+        DASSERT(scanInternal(chunkedGroups.sharedLock(), transaction, state, startOffsetInGroup,
                     numRowsToScan) == NodeGroupScanResult(startOffsetInGroup, numRowsToScan));
         scanResult = NodeGroupScanResult{startOffsetInGroup, numRowsToScan};
     } else {
-        scanResult = scanInternal(chunkedGroups.lock(), transaction, state, startOffsetInGroup,
-            numRowsToScan);
+        scanResult = scanInternal(chunkedGroups.sharedLock(), transaction, state,
+            startOffsetInGroup, numRowsToScan);
     }
     // The chunk scan applies the mask itself, but scanInternal can return before reaching it
     // (rows before the group's first row), leaving the pre-check's selection over the whole
@@ -337,9 +355,8 @@ NodeGroupScanResult NodeGroup::scan(Transaction* transaction, TableScanState& st
     return scanResult;
 }
 
-NodeGroupScanResult NodeGroup::scanInternal(const SharedMutexUniqLock& lock,
-    Transaction* transaction, TableScanState& state, offset_t startOffsetInGroup,
-    offset_t numRowsToScan) const {
+NodeGroupScanResult NodeGroup::scanInternal(const SharedLock& lock, Transaction* transaction,
+    TableScanState& state, offset_t startOffsetInGroup, offset_t numRowsToScan) const {
     // Only meant for scanning once
     DASSERT(numRowsToScan <= DEFAULT_VECTOR_CAPACITY);
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <numeric>
 
@@ -135,8 +136,16 @@ public:
     // responsible for making sure all the parameters are valid.
     void scan(std::span<common::ValueVector*> vectors, ft_tuple_idx_t tupleIdx,
         uint64_t numTuplesToScan) const {
-        std::vector<uint32_t> colIdxes(tableSchema.getNumColumns());
-        iota(colIdxes.begin(), colIdxes.end(), 0);
+        const auto numCols = tableSchema.getNumColumns();
+        constexpr uint32_t STACK_COL_CAPACITY = 64;
+        if (numCols <= STACK_COL_CAPACITY) {
+            std::array<uint32_t, STACK_COL_CAPACITY> colIdxes;
+            std::iota(colIdxes.begin(), colIdxes.begin() + numCols, 0u);
+            scan(vectors, tupleIdx, numTuplesToScan, std::span<uint32_t>(colIdxes.data(), numCols));
+            return;
+        }
+        std::vector<uint32_t> colIdxes(numCols);
+        std::iota(colIdxes.begin(), colIdxes.end(), 0u);
         scan(vectors, tupleIdx, numTuplesToScan, colIdxes);
     }
     bool isEmpty() const { return getNumTuples() == 0; }
@@ -235,8 +244,6 @@ public:
     }
 
 private:
-    void setOverflowColNull(uint8_t* nullBuffer, ft_col_idx_t colIdx, ft_tuple_idx_t tupleIdx);
-
     uint64_t computeNumTuplesToAppend(
         const std::vector<common::ValueVector*>& vectorsToAppend) const;
 
@@ -250,6 +257,8 @@ private:
         return std::make_pair(tupleIdx / numFlatTuplesPerBlock, tupleIdx % numFlatTuplesPerBlock);
     }
 
+    template<typename Callback>
+    void allocateFlatTupleBlocks(uint64_t numTuplesToAppend, Callback&& onBlock);
     std::vector<BlockAppendingInfo> allocateFlatTupleBlocks(uint64_t numTuplesToAppend);
     uint8_t* allocateUnflatTupleBlock(uint32_t numBytes);
     void copyFlatVectorToFlatColumn(const common::ValueVector& vector,
@@ -279,6 +288,9 @@ private:
         common::ValueVector& vector, common::sel_t pos) const;
     void readFlatColToUnflatVector(uint8_t** tuplesToRead, ft_col_idx_t colIdx,
         common::ValueVector& vector, uint64_t numTuplesToRead) const;
+    void readFlatColContiguousToUnflatVector(ft_block_idx_t startBlockIdx,
+        ft_block_offset_t startOffsetInBlock, ft_col_idx_t colIdx, common::ValueVector& vector,
+        uint64_t numTuplesToRead) const;
     void readFlatCol(uint8_t** tuplesToRead, ft_col_idx_t colIdx, common::ValueVector& vector,
         uint64_t numTuplesToRead) const;
 
