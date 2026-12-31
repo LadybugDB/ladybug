@@ -575,6 +575,44 @@ TEST_F(OptimizerTest, RelScanFiltersNeighboursByMask) {
     }
 }
 
+// A node found through a secondary index is as selective as one found by a filter: both ends of
+// the search get their mask, so it runs between the two nodes instead of from every node.
+TEST_F(OptimizerTest, SecondaryIndexScanMasksShortestPathEnds) {
+    for (auto stmt : {
+             "CREATE NODE TABLE IdxP(id INT64, u INT64, PRIMARY KEY(id));",
+             "CREATE REL TABLE IdxK(FROM IdxP TO IdxP);",
+             "COPY IdxP FROM (UNWIND range(0, 19999) AS i RETURN i, i);",
+             "COPY IdxK FROM (UNWIND range(0, 19998) AS i RETURN i, i + 1);",
+             "CREATE ART INDEX idxp_u FOR (p:IdxP) ON (p.u);",
+         }) {
+        auto result = conn->query(stmt);
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    const std::string query = "MATCH (a:IdxP)-[e:IdxK* SHORTEST 1..30]-(b:IdxP) "
+                              "WHERE a.u = 1 AND b.u = 20 RETURN length(e)";
+    auto plan = TestRunner::getLogicalPlan(query, *conn);
+    std::vector<planner::LogicalOperator*> scans;
+    collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::SCAN_NODE_TABLE,
+        scans);
+    ASSERT_EQ(std::ranges::count_if(scans,
+                  [](planner::LogicalOperator* scan) {
+                      return scan->constCast<planner::LogicalScanNodeTable>().getScanType() ==
+                             planner::LogicalScanNodeTableType::SECONDARY_INDEX_SCAN;
+                  }),
+        2);
+    std::vector<planner::LogicalOperator*> maskers;
+    collectOperators(plan->getLastOperator().get(), planner::LogicalOperatorType::SEMI_MASKER,
+        maskers);
+    for (const auto* key : {"a._ID", "b._ID"}) {
+        EXPECT_TRUE(std::ranges::any_of(maskers, [&](planner::LogicalOperator* masker) {
+            return masker->getExpressionsForPrinting() == key;
+        })) << key;
+    }
+    auto result = conn->query(query);
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    EXPECT_EQ(TestHelper::convertResultToString(*result), std::vector<std::string>{"19"});
+}
+
 // A prepared statement keeps its physical plan, and with it the semi masks, which were created
 // for the tables as they were then.
 TEST_F(OptimizerTest, CachedPlanMasksNodesAddedAfterIt) {
