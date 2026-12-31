@@ -106,8 +106,10 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapHashJoin(const LogicalOperator*
     auto buildPrintInfo = std::make_unique<HashJoinBuildPrintInfo>(buildKeys, payloads);
     auto hashJoinBuild = std::make_unique<HashJoinBuild>(PhysicalOperatorType::HASH_JOIN_BUILD,
         sharedState, std::move(buildInfo), std::move(buildSidePrevOperator), getOperatorID(),
-        buildPrintInfo->copy());
+        buildPrintInfo->copy(), true /* deferBuildHashSlots */);
     hashJoinBuild->setDescriptor(std::make_unique<ResultSetDescriptor>(buildSchema));
+    auto hashJoinFinalize = std::make_unique<HashJoinFinalize>(sharedState,
+        std::move(hashJoinBuild), getOperatorID(), OPPrintInfo::EmptyInfo());
     // Create probe
     std::vector<DataPos> probeKeysDataPos;
     for (auto& probeKey : probeKeys) {
@@ -129,7 +131,7 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapHashJoin(const LogicalOperator*
     auto hashJoinProbe = make_unique<HashJoinProbe>(sharedState, hashJoin->getJoinType(),
         hashJoin->requireFlatProbeKeys(), probeDataInfo, std::move(probeSidePrevOperator),
         getOperatorID(), probePrintInfo->copy());
-    hashJoinProbe->addChild(std::move(hashJoinBuild));
+    hashJoinProbe->addChild(std::move(hashJoinFinalize));
     if (hashJoin->getSIPInfo().direction == SIPDirection::PROBE_TO_BUILD) {
         mapSIPJoin(hashJoinProbe.get());
     }

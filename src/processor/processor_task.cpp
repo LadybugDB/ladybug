@@ -5,6 +5,7 @@
 #include "main/database.h"
 #include "main/settings.h"
 #include "processor/execution_context.h"
+#include "processor/operator/hash_join/hash_join_build.h"
 #include "processor/operator/order_by/order_by_merge.h"
 #include "processor/operator/scan/scan_node_table.h"
 #include "processor/operator/table_function_call.h"
@@ -46,6 +47,12 @@ void ProcessorTask::narrowToSingleMorselSource() {
         }
         return;
     }
+    if (op->getOperatorType() == PhysicalOperatorType::HASH_JOIN_FINALIZE) {
+        if (op->ptrCast<HashJoinFinalize>()->getNumTupleDataBlocks() <= 1) {
+            setSingleThreadedTask();
+        }
+        return;
+    }
     if (op->getOperatorType() != PhysicalOperatorType::TABLE_FUNCTION_CALL) {
         return;
     }
@@ -67,7 +74,9 @@ void ProcessorTask::run() {
         sink->initGlobalState(executionContext);
         sharedStateInitialized = true;
     }
-    auto taskRoot = sink->copy();
+    auto taskRoot = sink->getOperatorType() == PhysicalOperatorType::HASH_JOIN_FINALIZE ?
+                        sink->ptrCast<HashJoinFinalize>()->copyForTask() :
+                        sink->copy();
     lck.unlock();
     // Reuse the DataChunk / ValueVector / value-buffer allocations across
     // executions of the same prepared statement. The old code allocated a

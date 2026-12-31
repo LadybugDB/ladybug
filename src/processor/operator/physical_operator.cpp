@@ -76,6 +76,8 @@ std::string PhysicalOperatorUtils::operatorTypeToString(PhysicalOperatorType ope
         return "GROUPED_REACHABLE_COUNT";
     case PhysicalOperatorType::HASH_JOIN_BUILD:
         return "HASH_JOIN_BUILD";
+    case PhysicalOperatorType::HASH_JOIN_FINALIZE:
+        return "HASH_JOIN_FINALIZE";
     case PhysicalOperatorType::HASH_JOIN_PROBE:
         return "HASH_JOIN_PROBE";
     case PhysicalOperatorType::IMPORT_DATABASE:
