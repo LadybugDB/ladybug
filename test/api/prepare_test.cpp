@@ -1272,6 +1272,56 @@ TEST_F(ApiTest, ParameterOnlyPredicateFilters) {
     ASSERT_EQ(boolResult->getNumTuples(), 0u);
 }
 
+// Regression test for issue #2049: with a single-value right side, OR wrote its selected positions
+// into the buffer it was still reading after an earlier filter, so a row came back twice and
+// another was lost.
+TEST_F(ApiTest, OrWithFlatRightSideAfterFilter) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE Doc(id INT64, year INT64, draft BOOL, PRIMARY "
+                            "KEY(id));")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE Reader(id INT64, admin BOOL, PRIMARY KEY(id));")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE REL TABLE Sees(FROM Reader TO Doc);")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:Doc {id: 1, year: 2026, draft: true}), "
+                            "(:Doc {id: 2, year: 2019, draft: false}), "
+                            "(:Doc {id: 3, year: 2026, draft: false}), "
+                            "(:Doc {id: 4, year: 2018, draft: false}), "
+                            "(:Reader {id: 1, admin: true}), (:Reader {id: 2, admin: false});")
+                    ->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (r:Reader), (d:Doc) CREATE (r)-[:Sees]->(d);")->isSuccess());
+
+    const std::string match =
+        "MATCH (d:Doc) WHERE NOT d.draft AND (d.year = $year OR $year IS NULL) ";
+    auto statement = conn->prepare(match + "RETURN d.id ORDER BY d.id");
+    ASSERT_TRUE(statement->isSuccess()) << statement->getErrorMessage();
+    auto all = conn->execute(statement.get(),
+        std::make_pair(std::string("year"), Value::createNullValue(LogicalType::INT64())));
+    ASSERT_TRUE(all->isSuccess()) << all->getErrorMessage();
+    ASSERT_EQ((std::vector<std::string>{"2", "3", "4"}), TestHelper::convertResultToString(*all));
+    auto one = conn->execute(statement.get(), std::make_pair(std::string("year"), (int64_t)2018));
+    ASSERT_TRUE(one->isSuccess()) << one->getErrorMessage();
+    ASSERT_EQ(std::vector<std::string>{"4"}, TestHelper::convertResultToString(*one));
+
+    // The right side is a property of the other node, for an admin and for a non-admin.
+    const std::string sees = "MATCH (r:Reader)-[:Sees]->(d:Doc) WHERE d.id > 1 AND ";
+    for (const std::string condition :
+        {"(d.year > 2020 OR r.admin)", "(r.admin OR d.year > 2020)"}) {
+        auto result = conn->query(sees + condition + " RETURN r.id, d.id ORDER BY r.id, d.id;");
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ((std::vector<std::string>{"1|2", "1|3", "1|4", "2|3"}),
+            TestHelper::convertResultToString(*result))
+            << condition;
+    }
+
+    auto remove = conn->prepare(match + "DETACH DELETE d");
+    ASSERT_TRUE(remove->isSuccess()) << remove->getErrorMessage();
+    auto removed = conn->execute(remove.get(),
+        std::make_pair(std::string("year"), Value::createNullValue(LogicalType::INT64())));
+    ASSERT_TRUE(removed->isSuccess()) << removed->getErrorMessage();
+    ASSERT_EQ(std::vector<std::string>{"1"},
+        TestHelper::convertResultToString(*conn->query("MATCH (d:Doc) RETURN d.id;")));
+}
+
 // The same predicate placed after a WITH that projects only a constant. This gated a MATCH below
 // it and used to terminate the process rather than return rows.
 TEST_F(ApiTest, ParameterOnlyPredicateAfterConstantWith) {

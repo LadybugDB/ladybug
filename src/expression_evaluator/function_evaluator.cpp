@@ -175,16 +175,27 @@ bool FunctionExpressionEvaluator::selectShortCircuitBoolean(SelectionVector& sel
     const auto& leftSel = leftVec->state->getSelVector();
     const auto fullSelSize = leftSel.getSelSize();
     if (rightFlat) {
-        auto outBuf = selVector.getMutableBuffer();
+        // selVector can share its buffer with leftSel (e.g. after an earlier filter), so it is only
+        // written once leftSel is no longer needed.
         sel_t numTrue = 0;
         bool hasNull = false;
         for (auto i = 0u; i < fullSelSize; ++i) {
             const auto pos = leftSel[i];
             const bool isNull = leftVec->isNull(pos);
             hasNull |= isNull;
-            outBuf[numTrue] = pos;
             numTrue += (!isNull && leftVec->getValue<bool>(pos));
         }
+        auto selectLeftTrue = [&]() {
+            auto outBuf = selVector.getMutableBuffer();
+            sel_t numSelected = 0;
+            for (auto i = 0u; i < fullSelSize; ++i) {
+                const auto pos = leftSel[i];
+                outBuf[numSelected] = pos;
+                numSelected += (!leftVec->isNull(pos) && leftVec->getValue<bool>(pos));
+            }
+            selVector.setSelSize(numSelected);
+            return numSelected > 0;
+        };
         if (isAnd) {
             if (numTrue == 0 && !hasNull) {
                 selVector.setSelSize(0);
@@ -201,12 +212,10 @@ bool FunctionExpressionEvaluator::selectShortCircuitBoolean(SelectionVector& sel
                 selVector.setSelSize(0);
                 return false;
             }
-            selVector.setSelSize(numTrue);
-            return true;
+            return selectLeftTrue();
         }
         if (numTrue == fullSelSize) {
-            selVector.setSelSize(fullSelSize);
-            return fullSelSize > 0;
+            return copyAllPositions(leftSel, selVector);
         }
         rightEval->evaluate();
         auto* rightVec = rightEval->resultVector.get();
@@ -214,8 +223,7 @@ bool FunctionExpressionEvaluator::selectShortCircuitBoolean(SelectionVector& sel
         if (!rightVec->isNull(rPos) && rightVec->getValue<bool>(rPos)) {
             return copyAllPositions(leftSel, selVector);
         }
-        selVector.setSelSize(numTrue);
-        return numTrue > 0;
+        return selectLeftTrue();
     }
 
     rhsMask->setToFiltered();
