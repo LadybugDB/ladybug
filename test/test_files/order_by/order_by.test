@@ -97,5 +97,70 @@
 -STATEMENT MATCH (t:T) RETURN t.id ORDER BY t.id ASC, t.s SKIP 9999 LIMIT 1;
 ---- 1
 10000
+-LOG OrderByNullStringTiedLeadingKeyFlat
+-STATEMENT UNWIND range(1, 10000) AS i WITH i % 10 AS k, CAST(NULL AS STRING) AS s RETURN k, s, i ORDER BY k, s, i LIMIT 5;
+-CHECK_ORDER
+---- 5
+0||10
+0||20
+0||30
+0||40
+0||50
+-LOG OrderByNullStringTiedLeadingKeyFlatTail
+-STATEMENT UNWIND range(1, 10000) AS i WITH i % 10 AS k, CAST(NULL AS STRING) AS s RETURN k, s, i ORDER BY k, s, i SKIP 9995 LIMIT 5;
+-CHECK_ORDER
+---- 5
+9||9959
+9||9969
+9||9979
+9||9989
+9||9999
+-LOG OrderByNullStringTiedLeadingKeyNode
+-STATEMENT CREATE NODE TABLE T2(k INT64, s STRING, id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND range(1, 10000) AS i CREATE (:T2 {k: i % 10, id: i});
+---- ok
+-STATEMENT MATCH (t:T2) RETURN t.k, t.s, t.id ORDER BY t.k, t.s, t.id LIMIT 5;
+-CHECK_ORDER
+---- 5
+0||10
+0||20
+0||30
+0||40
+0||50
+-STATEMENT MATCH (t:T2) RETURN t.k, t.s, t.id ORDER BY t.k, t.s, t.id SKIP 9995 LIMIT 5;
+-CHECK_ORDER
+---- 5
+9||9959
+9||9969
+9||9979
+9||9989
+9||9999
+-LOG OrderByShortStringTiedLeadingKeyFlat
+-STATEMENT UNWIND range(1, 10000) AS i WITH i % 10 AS k, 'ab' AS s RETURN k, s, i ORDER BY k, s, i LIMIT 5;
+-CHECK_ORDER
+---- 5
+0|ab|10
+0|ab|20
+0|ab|30
+0|ab|40
+0|ab|50
+-LOG OrderByShortStringTiedLeadingKeyNode
+-STATEMENT CREATE NODE TABLE T3(k INT64, s STRING, id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND range(1, 10000) AS i CREATE (:T3 {k: i % 10, s: 'ab', id: i});
+---- ok
+-STATEMENT MATCH (t:T3) RETURN t.k, t.s, t.id ORDER BY t.k, t.s, t.id LIMIT 5;
+-CHECK_ORDER
+---- 5
+0|ab|10
+0|ab|20
+0|ab|30
+0|ab|40
+0|ab|50
+-STATEMENT DROP TABLE T2;
+---- ok
+-STATEMENT DROP TABLE T3;
+---- ok
 -STATEMENT DROP TABLE T;
 ---- ok
