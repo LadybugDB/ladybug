@@ -195,7 +195,7 @@ bool KeyBlockMerger::compareTuplePtrWithStringCol(uint8_t* leftTuplePtr,
         // If both sides are nulls, we can just continue to check the next string column.
         auto leftStrColPtr = leftTuplePtr + strKeyColInfo.colOffsetInEncodedKeyBlock;
         auto rightStrColPtr = rightTuplePtr + strKeyColInfo.colOffsetInEncodedKeyBlock;
-        if (OrderByKeyEncoder::isNullVal(leftStrColPtr, strKeyColInfo.isAscOrder) &&
+        if (result == 0 && OrderByKeyEncoder::isNullVal(leftStrColPtr, strKeyColInfo.isAscOrder) &&
             OrderByKeyEncoder::isNullVal(rightStrColPtr, strKeyColInfo.isAscOrder)) {
             lastComparedBytes =
                 strKeyColInfo.colOffsetInEncodedKeyBlock + strKeyColInfo.getEncodingSize();

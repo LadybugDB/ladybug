@@ -1,0 +1,17 @@
+-DATASET CSV empty
+--
+
+# Enough rows for several key blocks, which are sorted on their own and then merged.
+-CASE KeysBeforeNullStringsAreCompared
+-STATEMENT CREATE NODE TABLE T(id INT64 PRIMARY KEY, s STRING);
+---- ok
+-STATEMENT COPY T FROM (UNWIND range(1, 30000) AS i RETURN i, CASE WHEN i % 10 = 0 THEN 'a' ELSE NULL END);
+---- ok
+-LOG Descending
+-STATEMENT MATCH (t:T) WITH t.id AS id, t.s AS s ORDER BY id DESC, s SKIP 15000 RETURN count(*), min(id), max(id);
+---- 1
+15000|1|15000
+-LOG Ascending
+-STATEMENT MATCH (t:T) WITH t.id AS id, t.s AS s ORDER BY id, s DESC SKIP 15000 RETURN count(*), min(id), max(id);
+---- 1
+15000|15001|30000
