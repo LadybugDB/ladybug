@@ -154,6 +154,15 @@ public:
 
     static StorageManager* Get(const main::ClientContext& context);
 
+    // Whether a transaction open at a checkpoint may still read storage that the checkpoint with
+    // snapshot seenSnapshotTS first saw dropped. Every transaction that began after that snapshot
+    // sees the drop.
+    static bool mayReadDroppedStorage(common::transaction_t retentionHorizon,
+        common::transaction_t seenSnapshotTS) {
+        return retentionHorizon != common::INVALID_TRANSACTION &&
+               retentionHorizon <= seenSnapshotTS;
+    }
+
 private:
     void createNodeTable(catalog::NodeTableCatalogEntry* entry,
         main::ClientContext* context = nullptr);
@@ -161,7 +170,10 @@ private:
     void createRelTableGroup(catalog::RelGroupCatalogEntry* entry,
         main::ClientContext* context = nullptr);
 
-    void reclaimDroppedTables(const catalog::Catalog& catalog);
+    // Frees the storage of dropped tables that no open transaction can still read, and returns the
+    // pages of the rest and of the dropped table indexes still kept.
+    std::vector<PageRange> reclaimDroppedTables(const catalog::Catalog& catalog,
+        common::transaction_t snapshotTS, common::transaction_t retentionHorizon);
     // Reclaim on-disk pages of indexes dropped via DROP INDEX whose dropCommitTS < horizon.
     bool reclaimDroppedIndexes(common::transaction_t retentionHorizon);
     bool checkpointConstraintIndexes(main::ClientContext* context, const catalog::Catalog& catalog,
@@ -178,6 +190,9 @@ private:
     // Declared before `tables` so NodeTable destructors can safely unregister from indexRegistry.
     IndexRegistry indexRegistry;
     std::unordered_map<common::table_id_t, std::unique_ptr<Table>> tables;
+    // For each dropped table still in `tables`: the snapshot of the first checkpoint that saw it
+    // dropped. Only the checkpoint thread reads or writes it.
+    std::unordered_map<common::table_id_t, common::transaction_t> droppedTableSeenTS;
     MemoryManager& memoryManager;
     std::unique_ptr<WAL> wal;
     std::unique_ptr<ShadowFile> shadowFile;

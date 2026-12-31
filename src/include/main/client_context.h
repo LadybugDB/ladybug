@@ -233,10 +233,12 @@ private:
         return executeWithParams(preparedStatement, std::move(params), args...);
     }
 
+    // When planWentStale is given and the executing transaction sees a newer catalog than the
+    // cached plan, nothing runs: the flag is set and nullptr returned so the caller can rebind.
     std::unique_ptr<QueryResult> executeNoLock(PreparedStatement* preparedStatement,
         CachedPreparedStatement* cachedPreparedStatement,
         std::optional<uint64_t> queryID = std::nullopt, QueryConfig config = {},
-        bool cachePhysicalPlan = false);
+        bool cachePhysicalPlan = false, bool* planWentStale = nullptr);
     // Whether the cached-physical-plan fast path may be used for the given statement, per the
     // `enable_cached_prepared_statement` setting.
     bool isCachedPlanAllowedFor(const PreparedStatement& preparedStatement) const;

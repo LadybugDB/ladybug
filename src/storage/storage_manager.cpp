@@ -1,5 +1,7 @@
 #include "storage/storage_manager.h"
 
+#include <algorithm>
+
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/constraint_catalog_entry.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
@@ -21,6 +23,7 @@
 #include "storage/buffer_manager/memory_manager.h"
 #include "storage/checkpointer.h"
 #include "storage/index/art_index.h"
+#include "storage/page_manager.h"
 #include "storage/partition_storage_registry.h"
 #include "storage/storage_utils.h"
 #include "storage/storage_version_info.h"
@@ -32,6 +35,7 @@
 #include "storage/table/ice_disk_node_table.h"
 #include "storage/table/ice_disk_rel_table.h"
 #include "storage/table/node_table.h"
+#include "storage/table/page_reclaim_deferral.h"
 #include "storage/table/rel_table.h"
 #include "storage/unique_constraint_checker.h"
 #include "storage/wal/wal_replayer.h"
@@ -53,6 +57,30 @@ Table* resolvePartitionTable(main::ClientContext* context, table_id_t tableID) {
             "Checkpoint failed: partition table with id {} not found.", std::to_string(tableID)));
     }
     return sm->getTable(tableID);
+}
+
+bool isDropped(const Table& table, const Catalog& catalog) {
+    switch (table.getTableType()) {
+    case TableType::NODE:
+        return !catalog.containsTable(&DUMMY_CHECKPOINT_TRANSACTION, table.getTableID(), true);
+    case TableType::REL: {
+        const auto& relTable = table.cast<RelTable>();
+        const auto relGroupID = relTable.getRelGroupID();
+        if (!catalog.containsTable(&DUMMY_CHECKPOINT_TRANSACTION, relGroupID, true)) {
+            return true;
+        }
+        const auto relGroupEntry =
+            catalog.getTableCatalogEntry(&DUMMY_CHECKPOINT_TRANSACTION, relGroupID);
+        // A pair dropped and added back is a new table with another oid.
+        const auto* info = relGroupEntry->cast<RelGroupCatalogEntry>().getRelEntryInfo(
+            relTable.getFromNodeTableID(), relTable.getToNodeTableID());
+        return info == nullptr || info->oid != relTable.getTableID();
+    }
+    case TableType::UNKNOWN:
+    case TableType::FOREIGN:
+        return false;
+    }
+    UNREACHABLE_CODE;
 }
 } // namespace
 
@@ -469,43 +497,47 @@ bool StorageManager::reclaimDroppedIndexes(transaction_t retentionHorizon) {
     return reclaimed;
 }
 
-void StorageManager::reclaimDroppedTables(const Catalog& catalog) {
-    std::unique_lock lck{mtx};
+std::vector<PageRange> StorageManager::reclaimDroppedTables(const Catalog& catalog,
+    transaction_t snapshotTS, transaction_t retentionHorizon) {
+    // A deferral would keep a pointer to the stack-local collector.
+    PageReclaimDeferralScope noDeferral{nullptr};
+    struct PageCollector final : PageAllocator {
+        explicit PageCollector(FileHandle* fileHandle) : PageAllocator{fileHandle} {}
+        PageRange allocatePageRange(page_idx_t) override { UNREACHABLE_CODE; }
+        void freePageRange(PageRange block) override { pages.push_back(block); }
+        std::vector<PageRange> pages;
+    } retained{dataFH};
+    auto& pageManager = *dataFH->getPageManager();
     std::vector<table_id_t> droppedTables;
-    for (const auto& [tableID, table] : tables) {
-        switch (table->getTableType()) {
-        case TableType::NODE: {
-            if (!catalog.containsTable(&DUMMY_CHECKPOINT_TRANSACTION, tableID, true)) {
-                table->reclaimStorage(*dataFH->getPageManager());
-                droppedTables.push_back(tableID);
+    {
+        // Shared is enough: the write gate keeps DDL out until the checkpoint ends, so only this
+        // thread changes `tables` and `droppedTableSeenTS`. Readers only look up tables, and none
+        // can reach one freed here.
+        std::shared_lock lck{mtx};
+        for (const auto& [tableID, table] : tables) {
+            if (!isDropped(*table, catalog)) {
+                continue;
             }
-        } break;
-        case TableType::REL: {
-            auto& relTable = table->cast<RelTable>();
-            auto relGroupID = relTable.getRelGroupID();
-            if (!catalog.containsTable(&DUMMY_CHECKPOINT_TRANSACTION, relGroupID, true)) {
-                table->reclaimStorage(*dataFH->getPageManager());
-                droppedTables.push_back(tableID);
+            const auto seenSnapshotTS =
+                droppedTableSeenTS.try_emplace(tableID, snapshotTS).first->second;
+            if (mayReadDroppedStorage(retentionHorizon, seenSnapshotTS)) {
+                table->reclaimStorage(retained);
             } else {
-                auto relGroupEntry =
-                    catalog.getTableCatalogEntry(&DUMMY_CHECKPOINT_TRANSACTION, relGroupID);
-                if (!relGroupEntry->cast<RelGroupCatalogEntry>().getRelEntryInfo(
-                        relTable.getFromNodeTableID(), relTable.getToNodeTableID())) {
-                    table->reclaimStorage(*dataFH->getPageManager());
-                    droppedTables.push_back(tableID);
-                }
+                table->reclaimStorage(pageManager);
+                droppedTables.push_back(tableID);
             }
-        }
-        default: {
-            // DO NOTHING.
-        }
         }
     }
+    // Dropped indexes that reclaimDroppedIndexes kept for older transactions.
+    indexRegistry.reclaimAllRetiredTableIndexesStorage(retained);
+    std::unique_lock lck{mtx};
     for (auto tableID : droppedTables) {
         tables.erase(tableID);
+        droppedTableSeenTS.erase(tableID);
         ColumnarTableHookRegistry::unbindTableHooks(this, tableID);
         clearCachedPlannerTableStats(tableID);
     }
+    return std::move(retained.pages);
 }
 
 bool StorageManager::checkpoint(main::ClientContext* context, const Catalog& catalog,
@@ -553,12 +585,14 @@ bool StorageManager::checkpoint(main::ClientContext* context, const Catalog& cat
         checkpointConstraintIndexes(context, catalog, pageAllocator, INVALID_TRANSACTION) ||
         hasChanges;
     hasChanges = reclaimDroppedIndexes(INVALID_TRANSACTION) || hasChanges;
-    reclaimDroppedTables(catalog);
+    dataFH->getPageManager()->setRetainedFreePages(
+        reclaimDroppedTables(catalog, INVALID_TRANSACTION, INVALID_TRANSACTION));
     // Remove partition children (and their files) whose catalog entry is gone. Only the main
     // storage manager may sweep the registry: attached/graph catalogs don't contain the
     // partition table IDs and would treat every live partition as orphaned.
     if (this == context->getDatabase()->getStorageManager()) {
-        PartitionStorageRegistry::Get(context)->dropAllNotInCatalog(context, catalog);
+        PartitionStorageRegistry::Get(context)->dropAllNotInCatalog(context, catalog,
+            INVALID_TRANSACTION, INVALID_TRANSACTION);
         PartitionStorageRegistry::Get(context)->reconcilePaths(context, catalog);
     }
     return hasChanges;
@@ -620,10 +654,14 @@ bool StorageManager::checkpoint(main::ClientContext* context, const Catalog& cat
     hasChanges = checkpointConstraintIndexes(context, catalog, pageAllocator, retentionHorizon) ||
                  hasChanges;
     hasChanges = reclaimDroppedIndexes(retentionHorizon) || hasChanges;
-    reclaimDroppedTables(catalog);
+    // A dropped table or index stays in memory while a transaction that began before the drop may
+    // still scan it. Its pages go to the free list on disk now, so a crash does not leak them.
+    dataFH->getPageManager()->setRetainedFreePages(
+        reclaimDroppedTables(catalog, snapshotTxn.getStartTS(), retentionHorizon));
     // See the other overload: registry sweeps are main-storage-manager only.
     if (this == context->getDatabase()->getStorageManager()) {
-        PartitionStorageRegistry::Get(context)->dropAllNotInCatalog(context, catalog);
+        PartitionStorageRegistry::Get(context)->dropAllNotInCatalog(context, catalog,
+            snapshotTxn.getStartTS(), retentionHorizon);
         PartitionStorageRegistry::Get(context)->reconcilePaths(context, catalog);
     }
     return hasChanges;
