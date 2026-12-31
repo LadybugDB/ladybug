@@ -4,6 +4,7 @@
 #include <limits>
 #include <optional>
 #include <typeinfo>
+#include <unordered_set>
 
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
@@ -339,11 +340,7 @@ bool RollbackPKDeleter::processScanOutput(main::ClientContext* context,
         if (!found) {
             continue;
         }
-        if (auto* artIndex = dynamic_cast<ArtPrimaryKeyIndex*>(index)) {
-            artIndex->discardPrimaryKeyOffset(&scannedVector, pos, indexedOffset);
-        } else {
-            index->discardPrimaryKeyAt(&scannedVector, pos);
-        }
+        index->discardPrimaryKeyOffset(&scannedVector, pos, indexedOffset);
     }
     return true;
 }
@@ -1029,6 +1026,10 @@ std::pair<offset_t, offset_t> NodeTable::appendToLastNodeGroup(Transaction* tran
         chunkedGroup, pageAllocator);
     if (transaction != nullptr) {
         transaction->markUncommittedNodeCopy(this);
+        if (res.second > 0) {
+            transaction->recordUncommittedNodeCopy(this, versionRecordHandler.getOwnerCatalog(),
+                res.first, res.second);
+        }
     }
     invalidateInMemPKIndex();
     return res;
@@ -1042,6 +1043,337 @@ DataChunk NodeTable::constructDataChunkForColumns(const std::vector<column_id_t>
         types.push_back(columns[columnID]->getDataType().copy());
     }
     return constructDataChunk(memoryManager, std::move(types));
+}
+
+namespace {
+
+template<typename T>
+struct PKSetTraits {
+    using Stored = T;
+    struct Hash {
+        size_t operator()(const T& value) const { return HashIndexUtils::hash(value); }
+    };
+    struct Equal {
+        bool operator()(const T& a, const T& b) const { return HashIndexUtils::keysEqual(a, b); }
+    };
+    using Set = std::unordered_set<Stored, Hash, Equal>;
+
+    static T extract(const ValueVector* vector, uint64_t pos) { return vector->getValue<T>(pos); }
+    static void insert(Set& set, const T& value) { set.insert(value); }
+};
+
+template<>
+struct PKSetTraits<string_t> {
+    using Stored = std::string;
+    struct Hash {
+        using is_transparent = void;
+        size_t operator()(std::string_view value) const { return HashIndexUtils::hash(value); }
+        size_t operator()(const std::string& value) const {
+            return HashIndexUtils::hash(std::string_view{value});
+        }
+    };
+    struct Equal {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const { return a == b; }
+    };
+    using Set = std::unordered_set<Stored, Hash, Equal>;
+
+    static std::string_view extract(const ValueVector* vector, uint64_t pos) {
+        return vector->getValue<string_t>(pos).getAsStringView();
+    }
+    static void insert(Set& set, std::string_view value) { set.emplace(value); }
+};
+
+void coalesceCopyRanges(std::vector<UncommittedNodeCopyRange>& ranges) {
+    if (ranges.size() <= 1) {
+        return;
+    }
+    std::sort(ranges.begin(), ranges.end(),
+        [](const auto& a, const auto& b) { return a.startOffset < b.startOffset; });
+    size_t writeIdx = 0;
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        auto& cur = ranges[writeIdx];
+        const auto& next = ranges[i];
+        if (next.startOffset <= cur.startOffset + cur.numRows) {
+            const auto end =
+                std::max(cur.startOffset + cur.numRows, next.startOffset + next.numRows);
+            cur.numRows = end - cur.startOffset;
+        } else {
+            ranges[++writeIdx] = next;
+        }
+    }
+    ranges.resize(writeIdx + 1);
+}
+
+bool isOffsetInSortedRanges(const std::vector<UncommittedNodeCopyRange>& ranges, offset_t offset) {
+    if (ranges.empty()) {
+        return false;
+    }
+    auto it = std::upper_bound(ranges.begin(), ranges.end(), offset,
+        [](offset_t off, const auto& r) { return off < r.startOffset; });
+    if (it == ranges.begin()) {
+        return false;
+    }
+    --it;
+    return offset < it->startOffset + it->numRows;
+}
+
+} // namespace
+
+void NodeTable::validatePrimaryKeysBeforeCommit(const Transaction& transaction,
+    LocalNodeTable* localNodeTable,
+    std::vector<UncommittedNodeCopyRange> uncommittedCopyRanges) const {
+    const bool hasLocalRows = localNodeTable != nullptr && localNodeTable->getNumTotalRows() > 0;
+    const bool hasCopyRows = !uncommittedCopyRanges.empty();
+    if (transaction.isRecovery() || transaction.getCommitTS() == INVALID_TRANSACTION ||
+        (!hasLocalRows && !hasCopyRows)) {
+        return;
+    }
+    // If no commit landed between this transaction's snapshot and its own commit, its insert
+    // checks already covered every committed row. Otherwise re-check against the latest state.
+    if (transaction.getCommitTS() <= transaction.getStartTS() + 1) {
+        return;
+    }
+    coalesceCopyRanges(uncommittedCopyRanges);
+
+    // The view sees every earlier committed row (up to commitTS - 1) plus this transaction's own
+    // deletes (and its uncommitted COPY appends in nodeGroups, which are excluded via
+    // uncommittedCopyRanges). Using commitTS - 1 ensures any in-memory PK index reused or built
+    // here never claims to cover this transaction's upcoming commitTS.
+    Transaction committedView(TransactionType::WRITE, transaction.getID(),
+        transaction.getCommitTS() - 1, transaction.getClientContext());
+
+    auto forEachLocalPK = [&](auto&& onKey) {
+        if (!hasLocalRows) {
+            return;
+        }
+        auto dataChunk = constructDataChunkForColumns({pkColumnID});
+        std::vector<ValueVector*> outVectors = {&dataChunk.getValueVectorMutable(0)};
+        auto scanState = std::make_unique<NodeTableScanState>(nullptr, outVectors, dataChunk.state);
+        scanState->source = TableScanSource::UNCOMMITTED;
+        scanState->setToTable(&transaction, const_cast<NodeTable*>(this), {pkColumnID}, {});
+        auto& localGroups = localNodeTable->getNodeGroups();
+        for (node_group_idx_t groupIdx = 0; groupIdx < localGroups.getNumNodeGroups(); ++groupIdx) {
+            auto* nodeGroup = localGroups.getNodeGroupNoLock(groupIdx);
+            if (nodeGroup->getNumChunkedGroups() == 0) {
+                continue;
+            }
+            scanState->nodeGroup = nodeGroup;
+            scanState->nodeGroupIdx = groupIdx;
+            nodeGroup->initializeScanState(&transaction, *scanState);
+            while (true) {
+                scanState->resetOutVectors();
+                const auto scanResult = nodeGroup->scan(&transaction, *scanState);
+                if (scanResult == NODE_GROUP_SCAN_EMPTY_RESULT) {
+                    break;
+                }
+                auto* pkVector = scanState->outputVectors[0];
+                const auto& selVector = pkVector->state->getSelVector();
+                for (auto i = 0u; i < selVector.getSelSize(); ++i) {
+                    const auto pos = selVector[i];
+                    if (pkVector->isNull(pos)) {
+                        throw RuntimeException(ExceptionMessage::nullPKException());
+                    }
+                    onKey(pkVector, pos);
+                }
+            }
+        }
+    };
+
+    auto forEachCopyPK = [&](auto&& onKey) {
+        if (!hasCopyRows) {
+            return;
+        }
+        auto dataChunk = constructDataChunkForColumns({pkColumnID});
+        std::vector<ValueVector*> outVectors = {&dataChunk.getValueVectorMutable(0)};
+        auto scanState = std::make_unique<NodeTableScanState>(nullptr, outVectors, dataChunk.state);
+        scanState->source = TableScanSource::COMMITTED;
+        scanState->setToTable(&transaction, const_cast<NodeTable*>(this), {pkColumnID}, {});
+        for (const auto& range : uncommittedCopyRanges) {
+            offset_t curOffset = range.startOffset;
+            const offset_t endOffset = range.startOffset + range.numRows;
+            while (curOffset < endOffset) {
+                const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(curOffset);
+                const auto groupStartOffset = StorageUtils::getStartOffsetOfNodeGroup(nodeGroupIdx);
+                const auto groupEndOffset = groupStartOffset + StorageConfig::NODE_GROUP_SIZE;
+                const auto sliceEnd = std::min(endOffset, groupEndOffset);
+                const auto pinnedGroup = nodeGroups->getNodeGroupShared(nodeGroupIdx);
+                if (pinnedGroup != nullptr && pinnedGroup->getNumChunkedGroups() > 0) {
+                    scanState->nodeGroup = pinnedGroup.get();
+                    scanState->nodeGroupIdx = nodeGroupIdx;
+                    scanState->scanStartRowInGroup = curOffset - groupStartOffset;
+                    scanState->scanEndRowInGroup = sliceEnd - groupStartOffset;
+                    pinnedGroup->initializeScanState(&transaction, *scanState);
+                    while (true) {
+                        scanState->resetOutVectors();
+                        const auto scanResult = pinnedGroup->scan(&transaction, *scanState);
+                        if (scanResult == NODE_GROUP_SCAN_EMPTY_RESULT) {
+                            break;
+                        }
+                        auto* pkVector = scanState->outputVectors[0];
+                        const auto& selVector = pkVector->state->getSelVector();
+                        for (auto i = 0u; i < selVector.getSelSize(); ++i) {
+                            const auto pos = selVector[i];
+                            if (pkVector->isNull(pos)) {
+                                throw RuntimeException(ExceptionMessage::nullPKException());
+                            }
+                            onKey(pkVector, pos);
+                        }
+                    }
+                }
+                curOffset = sliceEnd;
+            }
+        }
+    };
+
+    // Do not publish an ephemeral validation index into the shared inMemPKIndex cache: if this
+    // transaction is committing COPY rows (or later aborts), a cache entry built from the
+    // pre-publication snapshot would miss this transaction's COPY rows.
+    const auto target = getPKLookupTarget(&committedView, false /* allowPublishInMemPKIndex */);
+    if (target.pkIndex != nullptr || target.inMemPKIndex != nullptr) {
+        ShadowFile::PairedReadScope pairedReadScope{target.pairedReadShadowFile};
+        if (hasLocalRows) {
+            forEachLocalPK([&](ValueVector* pkVector, uint64_t pos) {
+                offset_t existingOffset = INVALID_OFFSET;
+                if (lookupPKWithTarget(&committedView, target, pkVector, pos, existingOffset)) {
+                    throw RuntimeException(ExceptionMessage::duplicatePKException(
+                        pkVector->getAsValue(pos)->toString()));
+                }
+            });
+        }
+        if (hasCopyRows) {
+            auto isCommittedOtherRow = [&](offset_t offset) {
+                return !isOffsetInSortedRanges(uncommittedCopyRanges, offset) &&
+                       isRowVisible(&committedView, offset, &target,
+                           true /* missingRowIsCorruptIndex */);
+            };
+            forEachCopyPK([&](ValueVector* pkVector, uint64_t pos) {
+                offset_t existingOffset = INVALID_OFFSET;
+                const bool found = target.pkIndex != nullptr ?
+                                       target.pkIndex->lookupPrimaryKey(&committedView, pkVector,
+                                           pos, existingOffset, isCommittedOtherRow) :
+                                       target.inMemPKIndex->lookup(pkVector, pos, existingOffset,
+                                           isCommittedOtherRow);
+                if (found) {
+                    throw RuntimeException(ExceptionMessage::duplicatePKException(
+                        pkVector->getAsValue(pos)->toString()));
+                }
+            });
+        }
+        return;
+    }
+
+    // Index-less fallback: hash-join staged keys against committed rows in a single pass
+    // (O(N + M) time, O(min(N, M)) memory) instead of scanning committed groups per staged row.
+    auto forEachCommittedOtherPK = [&](auto&& onKey) {
+        auto dataChunk = constructDataChunkForColumns({pkColumnID});
+        std::vector<ValueVector*> outVectors = {&dataChunk.getValueVectorMutable(0)};
+        auto scanState = std::make_unique<NodeTableScanState>(nullptr, outVectors, dataChunk.state);
+        scanState->source = TableScanSource::COMMITTED;
+        scanState->setToTable(&committedView, const_cast<NodeTable*>(this), {pkColumnID}, {});
+        const auto numNodeGroups = nodeGroups->getNumNodeGroups();
+        for (node_group_idx_t groupIdx = 0; groupIdx < numNodeGroups; ++groupIdx) {
+            const auto pinnedGroup = nodeGroups->getNodeGroupShared(groupIdx);
+            if (pinnedGroup == nullptr) {
+                break;
+            }
+            if (pinnedGroup->getNumChunkedGroups() == 0) {
+                continue;
+            }
+            scanState->nodeGroup = pinnedGroup.get();
+            scanState->nodeGroupIdx = groupIdx;
+            pinnedGroup->initializeScanState(&committedView, *scanState);
+            while (true) {
+                scanState->resetOutVectors();
+                const auto scanResult = pinnedGroup->scan(&committedView, *scanState);
+                if (scanResult == NODE_GROUP_SCAN_EMPTY_RESULT) {
+                    break;
+                }
+                auto* pkVector = scanState->outputVectors[0];
+                const auto& selVector = pkVector->state->getSelVector();
+                const auto baseOffset =
+                    StorageUtils::getStartOffsetOfNodeGroup(groupIdx) + scanResult.startRow;
+                for (auto i = 0u; i < selVector.getSelSize(); ++i) {
+                    const auto pos = selVector[i];
+                    if (pkVector->isNull(pos)) {
+                        continue;
+                    }
+                    if (isOffsetInSortedRanges(uncommittedCopyRanges, baseOffset + pos)) {
+                        continue;
+                    }
+                    onKey(pkVector, pos);
+                }
+            }
+        }
+    };
+
+    offset_t numCopyRows = 0;
+    for (const auto& range : uncommittedCopyRanges) {
+        numCopyRows += range.numRows;
+    }
+    const offset_t numLocalRows = hasLocalRows ? localNodeTable->getNumTotalRows() : 0;
+    const offset_t numStagedRows = numLocalRows + numCopyRows;
+    const offset_t totalGroupRows = nodeGroups->getNumTotalRows();
+    const offset_t numOtherRows = totalGroupRows > numCopyRows ? totalGroupRows - numCopyRows : 0;
+
+    const auto pkPhysicalType = getColumn(pkColumnID).getDataType().getPhysicalType();
+    TypeUtils::visit(
+        pkPhysicalType,
+        [&]<IndexHashable T>(T) {
+            using Traits = PKSetTraits<T>;
+            if (numStagedRows <= numOtherRows) {
+                typename Traits::Set stagedKeys;
+                stagedKeys.reserve(numStagedRows);
+                auto collectStaged = [&](ValueVector* pkVector, uint64_t pos) {
+                    const auto key = Traits::extract(pkVector, pos);
+                    if (stagedKeys.contains(key)) {
+                        throw RuntimeException(ExceptionMessage::duplicatePKException(
+                            pkVector->getAsValue(pos)->toString()));
+                    }
+                    Traits::insert(stagedKeys, key);
+                };
+                forEachLocalPK(collectStaged);
+                forEachCopyPK(collectStaged);
+                if (stagedKeys.empty()) {
+                    return;
+                }
+                forEachCommittedOtherPK([&](ValueVector* pkVector, uint64_t pos) {
+                    if (stagedKeys.contains(Traits::extract(pkVector, pos))) {
+                        throw RuntimeException(ExceptionMessage::duplicatePKException(
+                            pkVector->getAsValue(pos)->toString()));
+                    }
+                });
+            } else {
+                typename Traits::Set committedKeys;
+                committedKeys.reserve(numOtherRows);
+                if (numOtherRows > 0) {
+                    forEachCommittedOtherPK([&](ValueVector* pkVector, uint64_t pos) {
+                        Traits::insert(committedKeys, Traits::extract(pkVector, pos));
+                    });
+                }
+                if (hasLocalRows) {
+                    forEachLocalPK([&](ValueVector* pkVector, uint64_t pos) {
+                        const auto key = Traits::extract(pkVector, pos);
+                        if (committedKeys.contains(key)) {
+                            throw RuntimeException(ExceptionMessage::duplicatePKException(
+                                pkVector->getAsValue(pos)->toString()));
+                        }
+                        if (hasCopyRows) {
+                            Traits::insert(committedKeys, key);
+                        }
+                    });
+                }
+                if (hasCopyRows) {
+                    forEachCopyPK([&](ValueVector* pkVector, uint64_t pos) {
+                        if (committedKeys.contains(Traits::extract(pkVector, pos))) {
+                            throw RuntimeException(ExceptionMessage::duplicatePKException(
+                                pkVector->getAsValue(pos)->toString()));
+                        }
+                    });
+                }
+            }
+        },
+        [&](auto) { UNREACHABLE_CODE; });
 }
 
 void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEntry,
@@ -1144,7 +1476,7 @@ void NodeTable::commit(main::ClientContext* context, TableCatalogEntry* tableEnt
         }
         std::shared_ptr<InMemPKHashIndex> updated;
         if (existing != nullptr && canUseInMemPKIndex() && commitTS != INVALID_TRANSACTION &&
-            commitTS != 0 &&
+            commitTS != 0 && !transaction->hasUncommittedNodeCopyRanges(this) &&
             existing->getDeltaSize() + localNodeTable.getNumTotalRows() <=
                 InMemPKHashIndex::MAX_DELTA_ENTRIES) {
             const auto newVersion =
@@ -1781,7 +2113,7 @@ bool NodeTable::tryEvictInMemPKIndex() const {
 }
 
 std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transaction* transaction,
-    main::ClientContext* clientContext) const {
+    main::ClientContext* clientContext, bool allowPublish) const {
     if (!canUseInMemPKIndex() || transaction == nullptr ||
         transaction->hasInMemPKBuildFailed(this)) {
         return nullptr;
@@ -1839,6 +2171,10 @@ std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transa
             return inMemPKIndex;
         }
     }
+    if (!allowPublish) {
+        return InMemPKHashIndex::build(*this, memoryManager, transaction, ctx, version,
+            transaction->getStartTS(), false /* useCallerTrx */);
+    }
     std::lock_guard buildLock{inMemPKBuildMtx};
     const auto versionBeforeBuild = inMemPKMutationVersion.load(std::memory_order_acquire);
     // A commit may have landed while this thread waited for the build lock.
@@ -1872,8 +2208,8 @@ std::shared_ptr<InMemPKHashIndex> NodeTable::getOrBuildInMemPKIndex(const Transa
     return built;
 }
 
-NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(
-    const transaction::Transaction* transaction) const {
+NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(const transaction::Transaction* transaction,
+    bool allowPublishInMemPKIndex) const {
     PKLookupTarget target;
     if (auto holder = tryGetPrimaryKeyIndexHolder(transaction); holder && holder->isLoaded()) {
         auto* pkIdx = holder->getIndex();
@@ -1886,7 +2222,8 @@ NodeTable::PKLookupTarget NodeTable::getPKLookupTarget(
         return target;
     }
     if (canUseInMemPKIndex()) {
-        target.inMemPKIndex = getOrBuildInMemPKIndex(transaction);
+        target.inMemPKIndex = getOrBuildInMemPKIndex(transaction, nullptr /* clientContext */,
+            allowPublishInMemPKIndex);
     }
     return target;
 }

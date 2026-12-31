@@ -12,6 +12,9 @@
 #include "storage/optimistic_allocator.h"
 
 namespace lbug {
+namespace catalog {
+class Catalog;
+} // namespace catalog
 namespace main {
 class ClientContext;
 } // namespace main
@@ -122,6 +125,10 @@ private:
 private:
     main::ClientContext& clientContext;
     std::unordered_map<LocalTableKey, std::unique_ptr<LocalTable>, LocalTableKeyHash> tables;
+    // Captures the exact owning Catalog* for each non-main graph local table so commit-time
+    // validation and publication verify catalog identity under the graph registry lock rather
+    // than dereferencing a table whose graph was concurrently dropped (or recreated by name).
+    std::unordered_map<LocalTableKey, catalog::Catalog*, LocalTableKeyHash> tableOwnerCatalogs;
     // Unified set of every table this transaction has registered as a writer of (covers inserts,
     // updates, and deletes uniformly; every entry is unregistered in ~LocalStorage()).
     std::unordered_set<LocalTableKey, LocalTableKeyHash> modifiedTables;

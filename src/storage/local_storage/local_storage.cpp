@@ -2,6 +2,7 @@
 
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/node_table_catalog_entry.h"
+#include "common/exception/binder.h"
 #include "common/exception/catalog.h"
 #include "common/exception/runtime.h"
 #include "common/string_utils.h"
@@ -167,6 +168,7 @@ LocalTable* LocalStorage::getOrCreateLocalTable(Table& table) {
                 ->withGraphCatalog(key.ownerCatalogName, [&](catalog::Catalog* ownerCatalog) {
                     tables[key] = makeLocalTable(ownerCatalog, transaction, key, table, mm,
                         *transactionManager, this, alreadyRegistered);
+                    tableOwnerCatalogs[key] = ownerCatalog;
                 });
         }
         modifiedTables.insert(key);
@@ -371,31 +373,89 @@ void LocalStorage::rollbackConstraintChanges() {
 
 void LocalStorage::commit() {
     committedNodeStartOffsets.clear();
+    auto transaction = transaction::Transaction::Get(clientContext);
+    // Catalog read, table resolution, validation, and commit for graph-owned tables must run
+    // under one hold of the graph registry's shared lock so a concurrent DROP GRAPH cannot
+    // destroy the owner catalog (or recreate a different graph under the same name) mid-commit.
+    const auto runWithOwnerCatalog = [&](const LocalTableKey& key,
+                                         const std::function<void(catalog::Catalog*)>& action) {
+        if (key.ownerCatalogName.empty()) {
+            action(getMainCatalog(clientContext));
+            return;
+        }
+        auto* dbManager = main::DatabaseManager::Get(clientContext);
+        if (const auto it = tableOwnerCatalogs.find(key); it != tableOwnerCatalogs.end()) {
+            if (dbManager == nullptr ||
+                !dbManager->withGraphCatalogIfAlive(it->second, [&]() { action(it->second); })) {
+                throw common::BinderException{
+                    std::format("No graph named {}.", key.ownerCatalogName)};
+            }
+            return;
+        }
+        dbManager->withGraphCatalog(key.ownerCatalogName, action);
+    };
+    // Re-check staged primary keys against the latest committed state before mutating committed
+    // table storage, so a concurrent writer that committed the same key after this transaction's
+    // snapshot causes a clean commit-time abort with zero partial state applied.
+    if (transaction != nullptr && !transaction->isRecovery()) {
+        auto copyRangesByTable = transaction->getUncommittedNodeCopyRanges();
+        for (auto& [key, localTable] : tables) {
+            if (localTable->getTableType() == TableType::NODE &&
+                localTable->getNumTotalRows() > 0) {
+                runWithOwnerCatalog(key, [&](catalog::Catalog* ownerCatalog) {
+                    if (!ownerCatalog->containsTable(transaction, key.tableID)) {
+                        if (!key.ownerCatalogName.empty()) {
+                            throw common::BinderException{
+                                std::format("No graph named {}.", key.ownerCatalogName)};
+                        }
+                        return;
+                    }
+                    const auto* nodeTable = storage::PartitionStorageRegistry::resolveNodeTableByID(
+                        &clientContext, key.tableID, ownerCatalog);
+                    if (nodeTable == nullptr) {
+                        return;
+                    }
+                    std::vector<transaction::UncommittedNodeCopyRange> copyRanges;
+                    if (auto it = copyRangesByTable.find(nodeTable);
+                        it != copyRangesByTable.end()) {
+                        copyRanges = std::move(it->second.ranges);
+                        copyRangesByTable.erase(it);
+                    }
+                    nodeTable->validatePrimaryKeysBeforeCommit(*transaction,
+                        &localTable->cast<LocalNodeTable>(), std::move(copyRanges));
+                });
+            }
+        }
+        for (auto& [nodeTable, copyEntry] : copyRangesByTable) {
+            if (copyEntry.ranges.empty()) {
+                continue;
+            }
+            const auto validateCopy = [&]() {
+                nodeTable->validatePrimaryKeysBeforeCommit(*transaction,
+                    nullptr /* localNodeTable */, std::move(copyEntry.ranges));
+            };
+            if (copyEntry.ownerCatalog == nullptr) {
+                validateCopy();
+            } else if (auto* dbManager = main::DatabaseManager::Get(clientContext)) {
+                dbManager->withGraphCatalogIfAlive(copyEntry.ownerCatalog, validateCopy);
+            }
+        }
+    }
     // Re-check all staged UNIQUE constraint insertions against the latest committed ART indexes
     // under the commit publication lock before mutating committed table storage. A concurrent
     // writer conflict aborts cleanly with zero partial state applied.
     validateConstraintDeltasBeforeCommit();
-    auto transaction = transaction::Transaction::Get(clientContext);
     const auto commitNodeKey = [&](const LocalTableKey& key) {
         auto* localTable = tables.at(key).get();
         if (localTable->getNumTotalRows() == 0) {
             return;
         }
-        // Catalog read, table resolution, and the commit below must run under one
-        // hold of the graph registry's shared lock: a concurrent DROP GRAPH must not
-        // destroy the owner catalog while staged graph data is being committed.
-        const auto commitInto = [&](catalog::Catalog* ownerCatalog) {
+        runWithOwnerCatalog(key, [&](catalog::Catalog* ownerCatalog) {
             const auto tableEntry = ownerCatalog->getTableCatalogEntry(transaction, key.tableID);
             const auto table = storage::PartitionStorageRegistry::resolveNodeTableByID(
                 &clientContext, key.tableID, ownerCatalog);
             table->commit(&clientContext, tableEntry, localTable);
-        };
-        if (key.ownerCatalogName.empty()) {
-            commitInto(getMainCatalog(clientContext));
-        } else {
-            main::DatabaseManager::Get(clientContext)
-                ->withGraphCatalog(key.ownerCatalogName, commitInto);
-        }
+        });
     };
     // Pass 1: Commit node tables carrying direct-maintenance indexes (e.g. FTSIndex) first.
     // Their commit-time index maintenance writes into internal node/rel tables in this
@@ -404,10 +464,17 @@ void LocalStorage::commit() {
     std::vector<LocalTableKey> directIndexNodeKeys;
     std::unordered_set<LocalTableKey, LocalTableKeyHash> committedNodeKeys;
     for (auto& [key, localTable] : tables) {
-        if (localTable->getTableType() == TableType::NODE && localTable->getNumTotalRows() > 0 &&
-            dynamic_cast_checked<const NodeTable&>(localTable->getTable())
-                .hasLoadedDirectInsertIndex(transaction)) {
-            directIndexNodeKeys.push_back(key);
+        if (localTable->getTableType() == TableType::NODE && localTable->getNumTotalRows() > 0) {
+            bool hasDirectIndex = false;
+            runWithOwnerCatalog(key, [&](catalog::Catalog* ownerCatalog) {
+                const auto* nodeTable = storage::PartitionStorageRegistry::resolveNodeTableByID(
+                    &clientContext, key.tableID, ownerCatalog);
+                hasDirectIndex =
+                    nodeTable != nullptr && nodeTable->hasLoadedDirectInsertIndex(transaction);
+            });
+            if (hasDirectIndex) {
+                directIndexNodeKeys.push_back(key);
+            }
         }
     }
     for (const auto& key : directIndexNodeKeys) {
@@ -434,20 +501,14 @@ void LocalStorage::commit() {
     }
     for (const auto& key : relKeys) {
         auto* localTable = tables.at(key).get();
-        const auto commitInto = [&](catalog::Catalog* ownerCatalog) {
+        runWithOwnerCatalog(key, [&](catalog::Catalog* ownerCatalog) {
             const auto table =
                 PartitionStorageRegistry::resolveOwnerStorageManager(&clientContext, ownerCatalog)
                     ->getTable(key.tableID);
             const auto tableEntry = ownerCatalog->getTableCatalogEntry(transaction,
                 table->cast<RelTable>().getRelGroupID());
             table->commit(&clientContext, tableEntry, localTable);
-        };
-        if (key.ownerCatalogName.empty()) {
-            commitInto(getMainCatalog(clientContext));
-        } else {
-            main::DatabaseManager::Get(clientContext)
-                ->withGraphCatalog(key.ownerCatalogName, commitInto);
-        }
+        });
     }
     for (auto& optimisticAllocator : optimisticAllocators) {
         optimisticAllocator->commit();

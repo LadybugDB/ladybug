@@ -759,6 +759,18 @@ void PrimaryKeyIndex::discardPrimaryKeyAt(ValueVector* keyVector, uint64_t pos) 
         [](auto) { UNREACHABLE_CODE; });
 }
 
+void PrimaryKeyIndex::discardPrimaryKeyOffset(ValueVector* keyVector, uint64_t pos,
+    offset_t offset) {
+    DASSERT(indexInfo.keyDataTypes.size() == 1);
+    if (keyVector->isNull(pos)) {
+        return;
+    }
+    TypeUtils::visit(
+        indexInfo.keyDataTypes[0],
+        [&]<IndexHashable T>(T) { discardLocal(keyVector->getValue<T>(pos), offset); },
+        [](auto) { UNREACHABLE_CODE; });
+}
+
 void PrimaryKeyIndex::checkpointInMemory() {
     // Publish the disk-array headers before the per-index slot state: updateLastPageOnDisk()
     // derives lastPageOnDisk from the read headers, so slots must observe the new headers.

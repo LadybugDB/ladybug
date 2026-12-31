@@ -161,7 +161,7 @@ public:
     // Removes a single (key, offset) entry without affecting other MVCC versions under the same
     // key (used when rolling back failed COPY/INSERT PK inserts).
     void discardPrimaryKeyOffset(common::ValueVector* keyVector, uint64_t pos,
-        common::offset_t offset);
+        common::offset_t offset) override;
     // Prunes dead or superseded (key, offset) entries during checkpoint. Returns true if any entry
     // was removed. When clearDeadFlag is true (e.g. unpinned checkpoint with no retention horizon),
     // clears mayHaveDeadEntries after pruning.

@@ -123,6 +123,9 @@ public:
     void deleteInternal(Key key) const { localStorage->deleteKey(key); }
     // Discards from local storage, but will not insert a deletion (used for rollbacks)
     bool discardLocal(Key key) const { return localStorage->discard(key); }
+    bool discardLocal(Key key, common::offset_t value) const {
+        return localStorage->discard(key, value);
+    }
 
     // For insertions, we first check in the local storage. There are three cases:
     // - the key is found in the local storage, return false;
@@ -580,9 +583,20 @@ public:
         return getTypedHashIndex(key)->discardLocal(key);
     }
 
+    bool discardLocal(common::string_t key, common::offset_t value) {
+        return discardLocal(key.getAsStringView(), value);
+    }
+    template<common::IndexHashable T>
+    inline bool discardLocal(T key, common::offset_t value) {
+        DASSERT(indexInfo.keyDataTypes[0] == common::TypeUtils::getPhysicalTypeIDForType<T>());
+        return getTypedHashIndex(key)->discardLocal(key, value);
+    }
+
     void delete_(common::ValueVector* keyVector);
     void discardPrimaryKey(common::ValueVector* keyVector) override;
     void discardPrimaryKeyAt(common::ValueVector* keyVector, uint64_t pos) override;
+    void discardPrimaryKeyOffset(common::ValueVector* keyVector, uint64_t pos,
+        common::offset_t offset) override;
 
     void checkpointInMemory() override;
     void checkpoint(main::ClientContext*, storage::PageAllocator& pageAllocator,

@@ -25,6 +25,7 @@ class NodeTableCatalogEntry;
 
 namespace transaction {
 class Transaction;
+struct UncommittedNodeCopyRange;
 } // namespace transaction
 
 namespace storage {
@@ -204,7 +205,8 @@ public:
         mutable const NodeGroup* visibleNodeGroup = nullptr;
         std::shared_ptr<IndexHolder> pkIndexHolder;
     };
-    PKLookupTarget getPKLookupTarget(const transaction::Transaction* transaction) const;
+    PKLookupTarget getPKLookupTarget(const transaction::Transaction* transaction,
+        bool allowPublishInMemPKIndex = true) const;
     // Non-native tables (Arrow, IceDisk, and out-of-tree ones such as Lance) override this
     // four-argument form; it resolves the target per call. Batch callers on native tables use
     // lookupPKWithTarget instead.
@@ -255,8 +257,8 @@ public:
     bool canUseInMemPKIndex() const;
     bool hasUsablePrimaryKeyIndex() const;
     std::shared_ptr<InMemPKHashIndex> getOrBuildInMemPKIndex(
-        const transaction::Transaction* transaction,
-        main::ClientContext* clientContext = nullptr) const;
+        const transaction::Transaction* transaction, main::ClientContext* clientContext = nullptr,
+        bool allowPublish = true) const;
     void invalidateInMemPKIndex(common::transaction_t commitTS = common::INVALID_TRANSACTION) const;
     void onCommittedVersionChange(common::transaction_t commitTS) const;
     bool tryEvictInMemPKIndex() const;
@@ -302,6 +304,12 @@ public:
 
     void commit(main::ClientContext* context, catalog::TableCatalogEntry* tableEntry,
         LocalTable* localTable) override;
+    // Re-check this transaction's staged primary keys (from LocalNodeTable and/or uncommitted
+    // COPY appends) against the latest committed state before publication, so a key committed
+    // by a concurrent writer after this transaction's snapshot cannot be inserted twice.
+    void validatePrimaryKeysBeforeCommit(const transaction::Transaction& transaction,
+        LocalNodeTable* localNodeTable,
+        std::vector<transaction::UncommittedNodeCopyRange> uncommittedCopyRanges = {}) const;
     bool checkpoint(main::ClientContext* context, catalog::TableCatalogEntry* tableEntry,
         PageAllocator& pageAllocator, const transaction::Transaction* snapshotTxn = nullptr,
         uint64_t epochWatermark = 0,
