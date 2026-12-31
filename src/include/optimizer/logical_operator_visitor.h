@@ -195,6 +195,8 @@ protected:
         return op;
     }
 
+    virtual void visitSemiMasker(planner::LogicalOperator*) {}
+
     virtual void visitUnion(planner::LogicalOperator* /*op*/) {}
     virtual std::shared_ptr<planner::LogicalOperator> visitUnionReplace(
         std::shared_ptr<planner::LogicalOperator> op) {

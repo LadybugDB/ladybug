@@ -270,3 +270,24 @@ Binder exception: Cannot set property ID in table person because it is used as p
 21
 25
 13
+
+-CASE MergeNodeRowsAfterUnusedAggregate
+-STATEMENT CREATE NODE TABLE tag(id INT32, PRIMARY KEY(id))
+---- ok
+-LOG ReturnsOneRowPerInputRow
+-STATEMENT UNWIND [1, 2] AS x UNWIND [1, 2, 3] AS y WITH x, y, count(*) AS c MERGE (t:tag {id: x}) RETURN t.id
+---- 6
+1
+1
+1
+2
+2
+2
+-LOG CollectedList
+-STATEMENT UNWIND [3, 4] AS x UNWIND [1, 2, 3] AS y WITH x, collect(y) AS ys, y MERGE (t:tag {id: x}) RETURN count(*)
+---- 1
+6
+-LOG MatchBeforeMerge
+-STATEMENT UNWIND [5, 6] AS x UNWIND [1, 2, 3] AS y WITH x, y, count(*) AS c OPTIONAL MATCH (s:tag {id: x}) MERGE (t:tag {id: x}) RETURN count(*)
+---- 1
+6
